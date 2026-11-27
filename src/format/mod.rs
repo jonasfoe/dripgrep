@@ -34,6 +34,7 @@ pub struct FileSearchOptions {
     pub scope: SearchScope,
     pub columns: Vec<String>,
     pub max_count: Option<u64>,
+    pub parallel: bool,
 }
 
 /// Search a single file according to `format` and emit [`SearchEvent::Match`] events.

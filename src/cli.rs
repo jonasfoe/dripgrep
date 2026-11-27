@@ -59,6 +59,10 @@ pub struct Cli {
     /// Respect .gitignore / .ignore rules (disabled by default).
     #[arg(long)]
     pub respect_gitignore: bool,
+
+    /// Number of worker threads (0 = automatic).
+    #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0)]
+    pub threads: usize,
 }
 
 impl Cli {
@@ -93,6 +97,7 @@ impl Cli {
             scope,
             columns: self.columns,
             max_count: self.max_count,
+            threads: self.threads,
         }
     }
 }

@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::types::Int32Type;
@@ -10,6 +11,7 @@ use arrow_array::{
 use arrow_ipc::writer::{FileWriter, StreamWriter};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -332,3 +334,135 @@ fn corrupt_file_emits_non_fatal_warning_and_continues() {
         .iter()
         .any(|ev| matches!(ev, SearchEvent::Warning { .. })));
 }
+
+fn write_multi_row_group_parquet(path: &Path, groups: usize) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("city", DataType::Utf8, false),
+    ]));
+
+    let file = File::create(path).expect("create multi-rg parquet");
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("parquet writer");
+
+    for g in 0..groups {
+        let base = (g * 4) as i64;
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![base, base + 1, base + 2, base + 3]));
+        let cities: ArrayRef = Arc::new(StringArray::from(vec![
+            format!("berlin-rg{g}-0"),
+            format!("paris-rg{g}-1"),
+            format!("berlin-rg{g}-2"),
+            format!("madrid-rg{g}-3"),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![ids, cities]).unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+
+    let check = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap();
+    assert_eq!(check.metadata().num_row_groups(), groups);
+}
+
+#[test]
+fn parquet_parallel_row_groups_preserve_row_offsets_and_order() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("multi_rg.parquet");
+    write_multi_row_group_parquet(&pq_path, 4);
+
+    let mut cfg_seq = SearchConfig::new("berlin", vec![pq_path.clone()]);
+    cfg_seq.threads = 1;
+    let seq_events = collect_events(&cfg_seq);
+
+    let mut cfg_par = SearchConfig::new("berlin", vec![pq_path]);
+    cfg_par.threads = 4;
+    let par_events = collect_events(&cfg_par);
+
+    assert_eq!(seq_events, par_events);
+
+    let rows: Vec<u64> = par_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { row, .. },
+                ..
+            } => Some(*row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+}
+
+#[test]
+fn parquet_parallel_row_groups_respect_max_count() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("multi_rg.parquet");
+    write_multi_row_group_parquet(&pq_path, 4);
+
+    let mut cfg = SearchConfig::new("berlin", vec![pq_path]);
+    cfg.threads = 4;
+    cfg.max_count = Some(3);
+
+    let events = collect_events(&cfg);
+    let value_matches: Vec<_> = events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                SearchEvent::Match {
+                    kind: MatchKind::Value { .. },
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(value_matches.len(), 3);
+}
+
+#[test]
+fn parallel_multi_file_search_does_not_interleave_events() {
+    let dir = tempdir().unwrap();
+    let batch = build_fixture_batch();
+    for i in 0..8 {
+        write_parquet(&dir.path().join(format!("file_{i}.parquet")), &batch);
+    }
+
+    let mut cfg_seq = SearchConfig::new("berlin|paris", vec![dir.path().to_path_buf()]);
+    cfg_seq.threads = 1;
+    let mut seq_events = Vec::new();
+    let seq_summary = search_paths(&cfg_seq, &mut |ev| seq_events.push(ev)).unwrap();
+
+    let mut cfg_par = SearchConfig::new("berlin|paris", vec![dir.path().to_path_buf()]);
+    cfg_par.threads = 4;
+    let mut par_events = Vec::new();
+    let par_summary = search_paths(&cfg_par, &mut |ev| par_events.push(ev)).unwrap();
+
+    assert_eq!(seq_summary, par_summary);
+    assert_eq!(par_summary.files_searched, 8);
+    assert_eq!(par_summary.total_matches, 16);
+
+    // Verify Begin -> Match* -> End contiguity per file (zero interleaving).
+    let mut active_file: Option<PathBuf> = None;
+    let mut seen_files: HashMap<PathBuf, usize> = HashMap::new();
+    for ev in &par_events {
+        match ev {
+            SearchEvent::Begin { path, .. } => {
+                assert!(active_file.is_none(), "nested Begin for {path:?}");
+                active_file = Some(path.clone());
+            }
+            SearchEvent::Match { path, .. } => {
+                assert_eq!(active_file.as_ref(), Some(path), "interleaved Match");
+                *seen_files.entry(path.clone()).or_insert(0) += 1;
+            }
+            SearchEvent::End { path, .. } => {
+                assert_eq!(active_file.as_ref(), Some(path), "interleaved End");
+                active_file = None;
+            }
+            SearchEvent::Warning { path, .. } => {
+                panic!("unexpected warning for {path:?}");
+            }
+        }
+    }
+    assert!(active_file.is_none());
+    assert_eq!(seen_files.len(), 8);
+}
+
