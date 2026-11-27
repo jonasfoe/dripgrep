@@ -1,0 +1,148 @@
+//! Command-line interface for `dripgrep` / `dg`.
+
+use std::io::{self, BufWriter};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use crate::SearchConfig;
+use crate::format::SearchScope;
+use crate::matcher::MatcherOptions;
+use crate::output::{OutputFormat, Printer};
+use crate::search_paths;
+use crate::walk::WalkOptions;
+
+/// ripgrep-inspired search for structured columnar data (Parquet and Arrow IPC).
+#[derive(Debug, Parser)]
+#[command(name = "dripgrep", version, about)]
+pub struct Cli {
+    /// Regular expression (or literal string with -F) to search for.
+    pub pattern: String,
+
+    /// Files or directories to search (defaults to current directory).
+    #[arg(default_value = ".")]
+    pub paths: Vec<PathBuf>,
+
+    /// Case-insensitive search.
+    #[arg(short = 'i', long)]
+    pub ignore_case: bool,
+
+    /// Case-insensitive unless the pattern contains uppercase characters.
+    #[arg(short = 'S', long)]
+    pub smart_case: bool,
+
+    /// Treat PATTERN as a literal string instead of a regular expression.
+    #[arg(short = 'F', long)]
+    pub fixed_strings: bool,
+
+    /// Search only schema (column names), skipping cell values.
+    #[arg(long, conflicts_with = "values_only")]
+    pub schema_only: bool,
+
+    /// Search only text cell values, skipping schema column names.
+    #[arg(long, conflicts_with = "schema_only")]
+    pub values_only: bool,
+
+    /// Restrict search to the specified column name (repeatable).
+    #[arg(short = 'c', long = "column", value_name = "NAME")]
+    pub columns: Vec<String>,
+
+    /// Stop searching a file after N matches.
+    #[arg(short = 'm', long = "max-count", value_name = "N")]
+    pub max_count: Option<u64>,
+
+    /// Emit streaming NDJSON events instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Respect .gitignore / .ignore rules (disabled by default).
+    #[arg(long)]
+    pub respect_gitignore: bool,
+}
+
+impl Cli {
+    /// Convert parsed CLI arguments into a [`SearchConfig`].
+    pub fn into_config(self) -> SearchConfig {
+        let scope = if self.schema_only {
+            SearchScope {
+                schema: true,
+                values: false,
+            }
+        } else if self.values_only {
+            SearchScope {
+                schema: false,
+                values: true,
+            }
+        } else {
+            SearchScope::default()
+        };
+
+        SearchConfig {
+            pattern: self.pattern,
+            paths: self.paths,
+            matcher: MatcherOptions {
+                ignore_case: self.ignore_case,
+                smart_case: self.smart_case,
+                fixed_strings: self.fixed_strings,
+            },
+            walk: WalkOptions {
+                respect_gitignore: self.respect_gitignore,
+                ..WalkOptions::default()
+            },
+            scope,
+            columns: self.columns,
+            max_count: self.max_count,
+        }
+    }
+}
+
+/// Parse CLI flags, run the search, and return an `rg`-style exit code:
+/// `0` if matches were found, `1` if no matches were found, `2` on error.
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    let output_format = if cli.json {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Human
+    };
+    let config = cli.into_config();
+
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let mut printer = Printer::new(
+        output_format,
+        BufWriter::new(stdout.lock()),
+        stderr.lock(),
+    );
+
+    let mut io_err: Option<io::Error> = None;
+    let res = search_paths(&config, &mut |event| {
+        if io_err.is_none()
+            && let Err(err) = printer.write_event(&event)
+        {
+            io_err = Some(err);
+        }
+    });
+
+    if let Some(err) = io_err {
+        if err.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("dripgrep: write error: {err}");
+        }
+        return ExitCode::from(2);
+    }
+
+    match res {
+        Ok(summary) => {
+            if summary.total_matches > 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(err) => {
+            eprintln!("dripgrep: {err}");
+            ExitCode::from(2)
+        }
+    }
+}

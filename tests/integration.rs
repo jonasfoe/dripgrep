@@ -1,0 +1,334 @@
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::types::Int32Type;
+use arrow_array::{
+    ArrayRef, DictionaryArray, Float64Array, Int64Array, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray,
+};
+use arrow_ipc::writer::{FileWriter, StreamWriter};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use serde_json::Value;
+use tempfile::tempdir;
+
+use dripgrep::format::SearchScope;
+use dripgrep::matcher::MatcherOptions;
+use dripgrep::model::{Format, MatchKind, SearchEvent};
+use dripgrep::output::{OutputFormat, Printer};
+use dripgrep::{SearchConfig, search_paths};
+
+fn build_fixture_batch() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("score", DataType::Float64, false),
+        Field::new("email", DataType::Utf8, true),
+        Field::new("notes", DataType::LargeUtf8, true),
+        Field::new("tag_view", DataType::Utf8View, true),
+        Field::new(
+            "country_dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ),
+    ]));
+
+    let id: ArrayRef = Arc::new(Int64Array::from(vec![101, 102, 103, 104]));
+    let score: ArrayRef = Arc::new(Float64Array::from(vec![1.5, 2.5, 3.5, 4.5]));
+    let email: ArrayRef = Arc::new(StringArray::from(vec![
+        Some("alice@example.org"),
+        None,
+        Some("bob+email@berlin.de"),
+        Some("carol@paris.fr"),
+    ]));
+    let notes: ArrayRef = Arc::new(LargeStringArray::from(vec![
+        Some("Loves 101 dalmatians"),
+        Some("Alpha-42 note"),
+        None,
+        Some("Plain text"),
+    ]));
+    let tag_view: ArrayRef = Arc::new(StringViewArray::from(vec![
+        Some("vip"),
+        Some("germany-west"),
+        Some("regular"),
+        None,
+    ]));
+    let dict_arr: DictionaryArray<Int32Type> = vec![
+        Some("France"),
+        Some("Germany"),
+        Some("France"),
+        None,
+    ]
+    .into_iter()
+    .collect();
+    let country_dict: ArrayRef = Arc::new(dict_arr);
+
+    RecordBatch::try_new(schema, vec![id, score, email, notes, tag_view, country_dict])
+        .expect("valid fixture batch")
+}
+
+fn write_parquet(path: &Path, batch: &RecordBatch) {
+    let file = File::create(path).expect("create parquet file");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("parquet writer");
+    writer.write(batch).expect("write batch");
+    writer.close().expect("close parquet");
+}
+
+fn write_arrow_file(path: &Path, batch: &RecordBatch) {
+    let file = File::create(path).expect("create arrow file");
+    let mut writer = FileWriter::try_new(file, &batch.schema()).expect("arrow file writer");
+    writer.write(batch).expect("write arrow batch");
+    writer.finish().expect("finish arrow file");
+}
+
+fn write_arrow_stream(path: &Path, batch: &RecordBatch) {
+    let file = File::create(path).expect("create arrow stream");
+    let mut writer = StreamWriter::try_new(file, &batch.schema()).expect("arrow stream writer");
+    writer.write(batch).expect("write arrow stream batch");
+    writer.finish().expect("finish arrow stream");
+}
+
+fn collect_events(config: &SearchConfig) -> Vec<SearchEvent> {
+    let mut events = Vec::new();
+    search_paths(config, &mut |ev| events.push(ev)).expect("search succeeds");
+    events
+}
+
+#[test]
+fn parquet_schema_and_text_columns_skip_numbers() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("sample.parquet");
+    let batch = build_fixture_batch();
+    write_parquet(&pq_path, &batch);
+
+    // Search for "101": appears in `notes` ("Loves 101 dalmatians") and in Int64 `id` (which must be skipped).
+    let cfg = SearchConfig::new("101", vec![pq_path.clone()]);
+    let events = collect_events(&cfg);
+    let matches: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { kind, .. } => Some(kind),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(matches.len(), 1);
+    assert!(matches!(
+        matches[0],
+        MatchKind::Value { row: 0, column, value, .. }
+        if column == "notes" && value == "Loves 101 dalmatians"
+    ));
+
+    // Search for "email": matches schema column `email` AND row 2 value `bob+email@berlin.de`.
+    let cfg = SearchConfig::new("email", vec![pq_path]);
+    let events = collect_events(&cfg);
+    let mut saw_schema = false;
+    let mut saw_value = false;
+    for ev in &events {
+        if let SearchEvent::Match { kind, .. } = ev {
+            match kind {
+                MatchKind::Schema { column, .. } if column == "email" => saw_schema = true,
+                MatchKind::Value { row: 2, column, .. } if column == "email" => saw_value = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_schema, "expected schema match for email");
+    assert!(saw_value, "expected value match for email");
+}
+
+#[test]
+fn regex_modes_scopes_columns_dictionary_and_max_count() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("sample.parquet");
+    write_parquet(&pq_path, &build_fixture_batch());
+
+    // Alternation + anchored regex across Utf8View & Dictionary<Int32, Utf8>
+    let mut cfg = SearchConfig::new("^(France|germany-west)$", vec![pq_path.clone()]);
+    cfg.scope = SearchScope {
+        schema: false,
+        values: true,
+    };
+    let events = collect_events(&cfg);
+    let value_hits: Vec<(u64, String, String)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind:
+                    MatchKind::Value {
+                        row,
+                        column,
+                        value,
+                        ..
+                    },
+                ..
+            } => Some((*row, column.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        value_hits,
+        vec![
+            (1, "tag_view".to_owned(), "germany-west".to_owned()),
+            (0, "country_dict".to_owned(), "France".to_owned()),
+            (2, "country_dict".to_owned(), "France".to_owned()),
+        ]
+    );
+
+    // Smart-case (lowercase pattern -> case-insensitive)
+    let mut cfg = SearchConfig::new("germany", vec![pq_path.clone()]);
+    cfg.matcher = MatcherOptions {
+        smart_case: true,
+        ..Default::default()
+    };
+    cfg.scope = SearchScope {
+        schema: false,
+        values: true,
+    };
+    let summary = search_paths(&cfg, &mut |_| {}).unwrap();
+    assert_eq!(summary.total_matches, 2); // germany-west (tag_view) + Germany (country_dict)
+
+    // Fixed-strings treats `+` literally
+    let mut cfg = SearchConfig::new("bob+email", vec![pq_path.clone()]);
+    cfg.matcher = MatcherOptions {
+        fixed_strings: true,
+        ..Default::default()
+    };
+    let summary = search_paths(&cfg, &mut |_| {}).unwrap();
+    assert_eq!(summary.total_matches, 1);
+
+    // Schema-only skips values
+    let mut cfg = SearchConfig::new("email", vec![pq_path.clone()]);
+    cfg.scope = SearchScope {
+        schema: true,
+        values: false,
+    };
+    let events = collect_events(&cfg);
+    assert!(events.iter().all(|ev| !matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Value { .. },
+            ..
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Schema { column, .. },
+            ..
+        } if column == "email"
+    )));
+
+    // Column filter + max_count
+    let mut cfg = SearchConfig::new("France", vec![pq_path]);
+    cfg.columns = vec!["country_dict".to_owned()];
+    cfg.max_count = Some(1);
+    let summary = search_paths(&cfg, &mut |_| {}).unwrap();
+    assert_eq!(summary.total_matches, 1);
+}
+
+#[test]
+fn arrow_ipc_file_and_stream_formats() {
+    let dir = tempdir().unwrap();
+    let batch = build_fixture_batch();
+
+    let ipc_file = dir.path().join("data.arrow");
+    let ipc_stream = dir.path().join("stream.arrows");
+    write_arrow_file(&ipc_file, &batch);
+    write_arrow_stream(&ipc_stream, &batch);
+
+    let cfg = SearchConfig::new("berlin", vec![ipc_file, ipc_stream]);
+    let events = collect_events(&cfg);
+
+    let begins: Vec<Format> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Begin { format, .. } => Some(*format),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(begins, vec![Format::ArrowIpc, Format::ArrowIpc]);
+
+    let matches: Vec<_> = events
+        .iter()
+        .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+        .collect();
+    assert_eq!(matches.len(), 2);
+}
+
+#[test]
+fn ndjson_output_emits_valid_events() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("json_test.parquet");
+    write_parquet(&pq_path, &build_fixture_batch());
+
+    let cfg = SearchConfig::new("paris", vec![pq_path]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    {
+        let mut printer = Printer::new(OutputFormat::Json, &mut out, &mut err);
+        search_paths(&cfg, &mut |ev| {
+            printer.write_event(&ev).unwrap();
+        })
+        .unwrap();
+    }
+    assert!(err.is_empty());
+
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json line"))
+        .collect();
+
+    assert_eq!(lines[0]["type"], "begin");
+    assert_eq!(lines[0]["format"], "parquet");
+    assert_eq!(lines[1]["type"], "match");
+    assert_eq!(lines[1]["kind"], "value");
+    assert_eq!(lines[1]["row"], 3);
+    assert_eq!(lines[1]["column"], "email");
+    assert_eq!(lines[2]["type"], "end");
+    assert_eq!(lines[2]["stats"]["value_matches"], 1);
+}
+
+#[test]
+fn gitignore_ignored_by_default_and_opt_in_respected() {
+    let dir = tempdir().unwrap();
+    // Initialize a .git marker so `ignore` treats `.gitignore` as active.
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "ignored.parquet\n").unwrap();
+
+    let batch = build_fixture_batch();
+    write_parquet(&dir.path().join("visible.parquet"), &batch);
+    write_parquet(&dir.path().join("ignored.parquet"), &batch);
+
+    // Default: respect_gitignore = false -> finds BOTH files
+    let cfg_default = SearchConfig::new("paris", vec![dir.path().to_path_buf()]);
+    let summary_default = search_paths(&cfg_default, &mut |_| {}).unwrap();
+    assert_eq!(summary_default.files_searched, 2);
+    assert_eq!(summary_default.total_matches, 2);
+
+    // Opt-in: respect_gitignore = true -> skips ignored.parquet
+    let mut cfg_opt_in = SearchConfig::new("paris", vec![dir.path().to_path_buf()]);
+    cfg_opt_in.walk.respect_gitignore = true;
+    let summary_opt_in = search_paths(&cfg_opt_in, &mut |_| {}).unwrap();
+    assert_eq!(summary_opt_in.files_searched, 1);
+    assert_eq!(summary_opt_in.total_matches, 1);
+}
+
+#[test]
+fn corrupt_file_emits_non_fatal_warning_and_continues() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a_corrupt.parquet"), b"not a parquet file").unwrap();
+    write_parquet(&dir.path().join("b_valid.parquet"), &build_fixture_batch());
+
+    let cfg = SearchConfig::new("paris", vec![dir.path().to_path_buf()]);
+    let mut events = Vec::new();
+    let summary = search_paths(&cfg, &mut |ev| events.push(ev)).unwrap();
+
+    assert_eq!(summary.files_searched, 2);
+    assert_eq!(summary.warnings, 1);
+    assert_eq!(summary.total_matches, 1);
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+}

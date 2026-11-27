@@ -1,0 +1,29 @@
+//! Error types for `dripgrep`.
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+/// Errors produced by `dripgrep` during pattern compilation, discovery, or file reading.
+#[derive(Debug, Error)]
+pub enum DripError {
+    /// Failed to compile the search pattern.
+    #[error("invalid regex pattern: {0}")]
+    Regex(#[from] regex::Error),
+
+    /// Underlying filesystem I/O failure.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Error reading or decoding a Parquet file.
+    #[error("Parquet error: {0}")]
+    Parquet(#[from] parquet::errors::ParquetError),
+
+    /// Error reading or decoding an Apache Arrow stream or batch.
+    #[error("Arrow error: {0}")]
+    Arrow(#[from] arrow_schema::ArrowError),
+
+    /// File extension or header is not a supported format.
+    #[error("unsupported format for {0}")]
+    UnsupportedFormat(PathBuf),
+}
