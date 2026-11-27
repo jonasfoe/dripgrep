@@ -29,6 +29,7 @@ dg --json -m 5 "gmail" ./testdata
 ## Planned Backlog
 
 - Additional formats: CSV/TSV, JSONL, DuckDB
+- Format filtering: `--no-text` (skip uncompressed plain-text formats) and `-t`/`-T` format include/exclude flags
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Nested text traversal (`List`, `Struct`, `Map`)
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
