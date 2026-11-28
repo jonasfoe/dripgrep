@@ -142,7 +142,7 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 
 ## Planned Backlog
 
-- Additional formats: bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
+- Additional formats: data-lake/Hadoop containers (Apache ORC `.orc` via `orc-rust`, Apache Avro `.avro`) and bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
 
