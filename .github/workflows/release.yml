@@ -41,12 +41,12 @@ jobs:
       - name: Package binaries (Unix)
         if: matrix.target != 'win32-x64'
         shell: bash
-        run: tar -C target/release -czf "dripgrep-${{ matrix.target }}.tar.gz" dripgrep dg
+        run: tar -C target/release -czf "dripgrep-${{ matrix.target }}.tar.gz" dripgrep
 
       - name: Package binaries (Windows)
         if: matrix.target == 'win32-x64'
         shell: pwsh
-        run: Compress-Archive -Path target/release/dripgrep.exe,target/release/dg.exe -DestinationPath "dripgrep-${{ matrix.target }}.zip"
+        run: Compress-Archive -Path target/release/dripgrep.exe -DestinationPath "dripgrep-${{ matrix.target }}.zip"
 
       - uses: actions/upload-artifact@v6
         with:

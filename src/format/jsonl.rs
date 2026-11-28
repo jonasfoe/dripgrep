@@ -361,24 +361,24 @@ fn walk_json_pattern(
     }
 
     match val {
-        Value::String(s) => {
-            if opts.scope.values {
-                let spans = matcher.find_spans(s);
-                if !spans.is_empty() {
-                    stats.value_matches += 1;
-                    sink(SearchEvent::Match {
-                        path: path.to_path_buf(),
-                        table: None,
-                        kind: MatchKind::Value {
-                            row: row_idx,
-                            column: top_col.to_owned(),
-                            field_path: (!prefix.is_empty()).then(|| prefix.to_owned()),
-                            value: s.clone(),
-                            spans,
-                        },
-                    });
-                }
-            }
+        Value::String(s) => emit_json_scalar_match(
+            path,
+            row_idx,
+            top_col,
+            prefix,
+            s,
+            matcher,
+            opts,
+            stats,
+            sink,
+        ),
+        Value::Number(n) if opts.all_types => {
+            let s = n.to_string();
+            emit_json_scalar_match(path, row_idx, top_col, prefix, &s, matcher, opts, stats, sink);
+        }
+        Value::Bool(b) if opts.all_types => {
+            let s = if *b { "true" } else { "false" };
+            emit_json_scalar_match(path, row_idx, top_col, prefix, s, matcher, opts, stats, sink);
         }
         Value::Object(map) => {
             for (k, child) in map {
@@ -452,6 +452,38 @@ fn walk_json_pattern(
             }
         }
         _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_json_scalar_match(
+    path: &Path,
+    row_idx: u64,
+    top_col: &str,
+    prefix: &str,
+    s: &str,
+    matcher: &Matcher,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    if !opts.scope.values {
+        return;
+    }
+    let spans = matcher.find_spans(s);
+    if !spans.is_empty() {
+        stats.value_matches += 1;
+        sink(SearchEvent::Match {
+            path: path.to_path_buf(),
+            table: None,
+            kind: MatchKind::Value {
+                row: row_idx,
+                column: top_col.to_owned(),
+                field_path: (!prefix.is_empty()).then(|| prefix.to_owned()),
+                value: s.to_owned(),
+                spans,
+            },
+        });
     }
 }
 

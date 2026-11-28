@@ -26,6 +26,9 @@ pub enum Format {
     Jsonl,
     Json,
     Sqlite,
+    Xlsx,
+    #[serde(rename = "duckdb")]
+    DuckDb,
 }
 
 /// Machine- and human-readable metadata describing a supported file format.
@@ -98,6 +101,22 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         has_plain_text: false,
         default_enabled: true,
     },
+    FormatSpec {
+        id: "xlsx",
+        label: "Excel",
+        aliases: &["excel"],
+        extensions: &[".xlsx"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "duckdb",
+        label: "DuckDB",
+        aliases: &["ddb"],
+        extensions: &[".duckdb", ".ddb", ".db"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
 ];
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -109,6 +128,15 @@ pub fn has_sqlite_magic(path: &Path) -> bool {
     };
     let mut header = [0u8; 16];
     file.read_exact(&mut header).is_ok() && &header == SQLITE_MAGIC
+}
+
+/// Return `true` when `path` contains DuckDB's 4-byte `"DUCK"` header magic at offset 8.
+pub fn has_duckdb_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).is_ok() && &header[8..12] == b"DUCK"
 }
 
 /// Return `true` if `path` ends with a `.gz` extension (case-insensitive).
@@ -149,13 +177,15 @@ impl Format {
             "jsonl" | "ndjson" => Some(Self::Jsonl),
             "json" => Some(Self::Json),
             "sqlite" | "sqlite3" | "db" => Some(Self::Sqlite),
+            "xlsx" | "excel" => Some(Self::Xlsx),
+            "duckdb" | "ddb" => Some(Self::DuckDb),
             _ => None,
         }
     }
 
     /// Infer a supported format from a file path's extension (case-insensitive),
     /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, `.ndjson.gz`, `.json.gz`,
-    /// and magic-byte sniffed `.db` SQLite databases.
+    /// `.xlsx` workbooks, and magic-byte sniffed `.db` SQLite/DuckDB databases.
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
         if let Some(stem) = name.strip_suffix(".gz") {
@@ -184,7 +214,17 @@ impl Format {
             "jsonl" | "ndjson" => Some(Self::Jsonl),
             "json" => Some(Self::Json),
             "sqlite" | "sqlite3" => Some(Self::Sqlite),
-            "db" => has_sqlite_magic(path).then_some(Self::Sqlite),
+            "xlsx" => Some(Self::Xlsx),
+            "duckdb" | "ddb" => Some(Self::DuckDb),
+            "db" => {
+                if has_sqlite_magic(path) {
+                    Some(Self::Sqlite)
+                } else if has_duckdb_magic(path) {
+                    Some(Self::DuckDb)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -198,7 +238,9 @@ impl Format {
             | Self::Tsv
             | Self::Jsonl
             | Self::Json
-            | Self::Sqlite => EngineClass::Lightweight,
+            | Self::Sqlite
+            | Self::Xlsx => EngineClass::Lightweight,
+            Self::DuckDb => EngineClass::Heavy,
         }
     }
 }

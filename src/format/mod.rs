@@ -10,9 +10,11 @@
 
 pub mod arrow_ipc;
 pub mod delimited;
+pub mod duckdb;
 pub mod jsonl;
 pub mod parquet;
 pub mod sqlite;
+pub mod xlsx;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -25,7 +27,7 @@ use flate2::read::MultiGzDecoder;
 use crate::error::DripError;
 use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, Format, SearchEvent, is_gzip_path};
-use crate::text::{column_allowed, contains_text_type};
+use crate::text::{column_allowed, contains_printable_type, contains_text_type};
 
 /// Which parts of each file to search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,7 @@ impl Default for SearchScope {
 pub struct FileSearchOptions {
     pub scope: SearchScope,
     pub columns: Vec<String>,
+    pub all_types: bool,
     pub max_count: Option<u64>,
     pub parallel: bool,
 }
@@ -132,19 +135,36 @@ pub(crate) fn search_file_cancellable(
         Format::Jsonl => jsonl::search_jsonl_cancellable(path, query, opts, cancel, sink),
         Format::Json => jsonl::search_json_cancellable(path, query, opts, cancel, sink),
         Format::Sqlite => sqlite::search_sqlite_cancellable(path, query, opts, cancel, sink),
+        Format::Xlsx => xlsx::search_xlsx_cancellable(path, query, opts, cancel, sink),
+        Format::DuckDb => duckdb::search_duckdb_cancellable(path, query, opts, cancel, sink),
     }
 }
 
-/// Select top-level Arrow column indices containing UTF-8 text (directly or nested)
-/// and allowed by `column_filter`.
-pub fn select_text_column_indices(schema: &Schema, column_filter: &[String]) -> Vec<usize> {
+/// Select top-level Arrow column indices for pattern search (`all_types` includes non-text printable scalars)
+/// filtered by `column_filter`.
+pub fn select_pattern_column_indices(
+    schema: &Schema,
+    column_filter: &[String],
+    all_types: bool,
+) -> Vec<usize> {
     schema
         .fields()
         .iter()
         .enumerate()
         .filter(|(_, field)| {
-            contains_text_type(field.data_type()) && column_allowed(field.name(), column_filter)
+            let type_ok = if all_types {
+                contains_printable_type(field.data_type())
+            } else {
+                contains_text_type(field.data_type())
+            };
+            type_ok && column_allowed(field.name(), column_filter)
         })
         .map(|(idx, _)| idx)
         .collect()
+}
+
+/// Select top-level Arrow column indices containing UTF-8 text (directly or nested)
+/// and allowed by `column_filter`.
+pub fn select_text_column_indices(schema: &Schema, column_filter: &[String]) -> Vec<usize> {
+    select_pattern_column_indices(schema, column_filter, false)
 }

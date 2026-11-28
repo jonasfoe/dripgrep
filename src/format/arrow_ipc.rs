@@ -10,11 +10,11 @@ use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_schema::{ArrowError, SchemaRef};
 
 use crate::error::DripError;
-use crate::format::{FileSearchOptions, select_text_column_indices};
+use crate::format::{FileSearchOptions, select_pattern_column_indices};
 use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
-    search_metadata, search_record_batch, search_record_batch_where, search_schema,
+    search_metadata, search_record_batch_with_options, search_record_batch_where, search_schema,
     select_where_column_indices,
 };
 
@@ -115,7 +115,9 @@ pub(crate) fn search_arrow_ipc_cancellable(
     }
 
     let col_indices = match query {
-        SearchQuery::Pattern(_) => select_text_column_indices(&schema, &opts.columns),
+        SearchQuery::Pattern(_) => {
+            select_pattern_column_indices(&schema, &opts.columns, opts.all_types)
+        }
         SearchQuery::Where(preds) => {
             match select_where_column_indices(&schema, preds, &opts.columns) {
                 Some(indices) => indices,
@@ -142,12 +144,13 @@ pub(crate) fn search_arrow_ipc_cancellable(
             .map(|limit| limit.saturating_sub(stats.total_matches()));
 
         stats.value_matches += match query {
-            SearchQuery::Pattern(matcher) => search_record_batch(
+            SearchQuery::Pattern(matcher) => search_record_batch_with_options(
                 path,
                 &batch,
                 row_offset,
                 matcher,
                 &opts.columns,
+                opts.all_types,
                 remaining,
                 sink,
             ),

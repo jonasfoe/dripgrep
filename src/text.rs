@@ -1,6 +1,7 @@
 //! Arrow schema, metadata, and UTF-8 text column scanning (flat and nested).
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use arrow_array::cast::AsArray;
@@ -9,6 +10,7 @@ use arrow_array::types::{
     UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, DictionaryArray, OffsetSizeTrait, RecordBatch};
+use arrow_cast::display::{ArrayFormatter, FormatOptions, array_value_to_string};
 use arrow_schema::{DataType, Schema};
 
 use crate::matcher::{FieldPredicate, Matcher};
@@ -28,10 +30,36 @@ pub fn is_text_type(dt: &DataType) -> bool {
     }
 }
 
-/// Return `true` if `dt` is a text type or a nested container (`Struct`, `List`, `Map`)
-/// holding at least one reachable text leaf.
-pub fn contains_text_type(dt: &DataType) -> bool {
-    if is_text_type(dt) {
+/// Return `true` if `dt` is a scalar Arrow type whose non-null values can be formatted as text
+/// (all scalar types except `Null`, binary byte buffers, and nested container types).
+pub fn is_printable_scalar_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Null
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_)
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Struct(_)
+        | DataType::Map(_, _)
+        | DataType::Union(_, _)
+        | DataType::RunEndEncoded(_, _) => false,
+        DataType::Dictionary(_, value_type) => is_printable_scalar_type(value_type.as_ref()),
+        _ => true,
+    }
+}
+
+fn contains_leaf_type(dt: &DataType, all_types: bool) -> bool {
+    let leaf_ok = if all_types {
+        is_printable_scalar_type(dt)
+    } else {
+        is_text_type(dt)
+    };
+    if leaf_ok {
         return true;
     }
     match dt {
@@ -39,11 +67,25 @@ pub fn contains_text_type(dt: &DataType) -> bool {
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
-        | DataType::LargeListView(f) => contains_text_type(f.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|f| contains_text_type(f.data_type())),
-        DataType::Map(entries_field, _) => contains_text_type(entries_field.data_type()),
+        | DataType::LargeListView(f) => contains_leaf_type(f.data_type(), all_types),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| contains_leaf_type(f.data_type(), all_types)),
+        DataType::Map(entries_field, _) => contains_leaf_type(entries_field.data_type(), all_types),
         _ => false,
     }
+}
+
+/// Return `true` if `dt` is a text type or a nested container (`Struct`, `List`, `Map`)
+/// holding at least one reachable text leaf.
+pub fn contains_text_type(dt: &DataType) -> bool {
+    contains_leaf_type(dt, false)
+}
+
+/// Return `true` if `dt` is a printable scalar type or a nested container (`Struct`, `List`, `Map`)
+/// holding at least one reachable printable scalar leaf.
+pub fn contains_printable_type(dt: &DataType) -> bool {
+    contains_leaf_type(dt, true)
 }
 
 /// Return `true` if `column_name` is included by `column_filter`.
@@ -273,6 +315,31 @@ pub fn search_record_batch(
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
+    search_record_batch_with_options(
+        path,
+        batch,
+        row_offset,
+        matcher,
+        column_filter,
+        false,
+        remaining,
+        sink,
+    )
+}
+
+/// Search matching columns (text-only by default, or all printable scalar types when `all_types`
+/// is `true`) in `batch`, emitting [`MatchKind::Value`] events.
+#[allow(clippy::too_many_arguments)]
+pub fn search_record_batch_with_options(
+    path: &Path,
+    batch: &RecordBatch,
+    row_offset: u64,
+    matcher: &Matcher,
+    column_filter: &[String],
+    all_types: bool,
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
     if remaining == Some(0) {
         return 0;
     }
@@ -286,7 +353,12 @@ pub fn search_record_batch(
         {
             break;
         }
-        if !column_allowed(field.name(), column_filter) || !contains_text_type(field.data_type()) {
+        let type_ok = if all_types {
+            contains_printable_type(field.data_type())
+        } else {
+            contains_text_type(field.data_type())
+        };
+        if !column_allowed(field.name(), column_filter) || !type_ok {
             continue;
         }
 
@@ -303,7 +375,17 @@ pub fn search_record_batch(
                 col_remaining,
                 sink,
             );
-        } else if let Some(plan) = NestedPlan::build(field.data_type(), "") {
+        } else if all_types && is_printable_scalar_type(field.data_type()) {
+            emitted += search_formatted_array(
+                path,
+                field.name(),
+                col_array,
+                row_offset,
+                matcher,
+                col_remaining,
+                sink,
+            );
+        } else if let Some(plan) = NestedPlan::build(field.data_type(), "", all_types) {
             emitted += search_nested_column(
                 path,
                 field.name(),
@@ -317,6 +399,52 @@ pub fn search_record_batch(
         }
     }
 
+    emitted
+}
+
+fn search_formatted_array(
+    path: &Path,
+    column: &str,
+    array: &dyn Array,
+    row_offset: u64,
+    matcher: &Matcher,
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
+    let Ok(formatter) = ArrayFormatter::try_new(array, &FormatOptions::default()) else {
+        return 0;
+    };
+    let mut emitted = 0u64;
+    let mut buf = String::with_capacity(32);
+    for idx in 0..array.len() {
+        if let Some(limit) = remaining
+            && emitted >= limit
+        {
+            break;
+        }
+        if !array.is_valid(idx) {
+            continue;
+        }
+        buf.clear();
+        if write!(&mut buf, "{}", formatter.value(idx)).is_err() {
+            continue;
+        }
+        let spans = matcher.find_spans(&buf);
+        if !spans.is_empty() {
+            emitted += 1;
+            sink(SearchEvent::Match {
+                path: path.to_path_buf(),
+                table: None,
+                kind: MatchKind::Value {
+                    row: row_offset + idx as u64,
+                    column: column.to_owned(),
+                    field_path: None,
+                    value: buf.clone(),
+                    spans,
+                },
+            });
+        }
+    }
     emitted
 }
 
@@ -337,8 +465,13 @@ enum NestedPlan {
 }
 
 impl NestedPlan {
-    fn build(dt: &DataType, prefix: &str) -> Option<Self> {
-        if is_text_type(dt) {
+    fn build(dt: &DataType, prefix: &str, all_types: bool) -> Option<Self> {
+        let leaf_ok = if all_types {
+            is_printable_scalar_type(dt)
+        } else {
+            is_text_type(dt)
+        };
+        if leaf_ok {
             return Some(Self::Leaf {
                 field_path: prefix.to_owned(),
             });
@@ -350,30 +483,34 @@ impl NestedPlan {
                     .enumerate()
                     .filter_map(|(idx, f)| {
                         let child_path = join_field_path(prefix, f.name());
-                        Self::build(f.data_type(), &child_path).map(|p| (idx, p))
+                        Self::build(f.data_type(), &child_path, all_types).map(|p| (idx, p))
                     })
                     .collect();
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
             DataType::List(f) => {
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path).map(|p| Self::List(Box::new(p)))
+                Self::build(f.data_type(), &child_path, all_types).map(|p| Self::List(Box::new(p)))
             }
             DataType::LargeList(f) => {
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path).map(|p| Self::LargeList(Box::new(p)))
+                Self::build(f.data_type(), &child_path, all_types)
+                    .map(|p| Self::LargeList(Box::new(p)))
             }
             DataType::FixedSizeList(f, _) => {
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path).map(|p| Self::FixedSizeList(Box::new(p)))
+                Self::build(f.data_type(), &child_path, all_types)
+                    .map(|p| Self::FixedSizeList(Box::new(p)))
             }
             DataType::ListView(f) => {
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path).map(|p| Self::ListView(Box::new(p)))
+                Self::build(f.data_type(), &child_path, all_types)
+                    .map(|p| Self::ListView(Box::new(p)))
             }
             DataType::LargeListView(f) => {
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path).map(|p| Self::LargeListView(Box::new(p)))
+                Self::build(f.data_type(), &child_path, all_types)
+                    .map(|p| Self::LargeListView(Box::new(p)))
             }
             DataType::Map(entries_field, _) => {
                 let DataType::Struct(fields) = entries_field.data_type() else {
@@ -381,11 +518,11 @@ impl NestedPlan {
                 };
                 let key = fields.first().and_then(|f| {
                     let key_path = join_field_path(prefix, "key");
-                    Self::build(f.data_type(), &key_path).map(Box::new)
+                    Self::build(f.data_type(), &key_path, all_types).map(Box::new)
                 });
                 let value = fields.get(1).and_then(|f| {
                     let val_path = join_field_path(prefix, "value");
-                    Self::build(f.data_type(), &val_path).map(Box::new)
+                    Self::build(f.data_type(), &val_path, all_types).map(Box::new)
                 });
                 (key.is_some() || value.is_some()).then_some(Self::Map { key, value })
             }
@@ -446,8 +583,15 @@ fn visit_nested_value(
 
     match plan {
         NestedPlan::Leaf { field_path } => {
-            let Some(val) = scalar_text_at(array, idx) else {
-                return 0;
+            let owned: Option<String>;
+            let val: &str = if let Some(s) = scalar_text_at(array, idx) {
+                s
+            } else {
+                owned = array_value_to_string(array, idx).ok();
+                let Some(ref s) = owned else {
+                    return 0;
+                };
+                s.as_str()
             };
             let spans = matcher.find_spans(val);
             if spans.is_empty() {

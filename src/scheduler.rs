@@ -518,7 +518,9 @@ fn process_open_file(
         | Format::Tsv
         | Format::Jsonl
         | Format::Json
-        | Format::Sqlite => {
+        | Format::Sqlite
+        | Format::Xlsx
+        | Format::DuckDb => {
             let mut match_events = Vec::new();
             match search_file_cancellable(
                 &file.path,

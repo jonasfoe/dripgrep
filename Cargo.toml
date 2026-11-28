@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "ripgrep-class search for structured columnar data (Parquet, Arrow, and more)"
-default-run = "dripgrep"
 
 [lib]
 name = "dripgrep"
@@ -14,16 +13,15 @@ path = "src/lib.rs"
 name = "dripgrep"
 path = "src/main.rs"
 
-[[bin]]
-name = "dg"
-path = "src/bin/dg.rs"
-
 [dependencies]
 arrow-array = "60"
+arrow-cast = "60"
 arrow-ipc = "60"
 arrow-schema = "60"
+calamine = "0.38"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
+duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"] }
 flate2 = "1"
 globset = "0.4"
 ignore = "0.4"

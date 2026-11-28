@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/logo.svg" alt="dripgrep logo" width="80" />
-  <h1>dripgrep (<code>dg</code>)</h1>
+  <h1>dripgrep</h1>
   <p>
     <code>ripgrep</code>-class search for structured data — dripping with speed. Wring schema and value matches out of Parquet, Arrow, and DuckDB in milliseconds.
   </p>
@@ -13,7 +13,7 @@
 
 ## Installation
 
-Requires a Rust toolchain (`rustup` / `cargo`, edition 2024). Installing places both `dripgrep` and the `dg` shorthand binary on your Cargo `PATH` (`~/.cargo/bin` by default):
+Requires a Rust toolchain (`rustup` / `cargo`, edition 2024). Installing places `dripgrep` on your Cargo `PATH` (`~/.cargo/bin` by default):
 
 ```bash
 # Install directly from GitHub
@@ -29,13 +29,13 @@ To try it out without installing:
 
 ```bash
 cargo run --release -- --help
-cargo run --release --bin dg -- "email" ./testdata
+cargo run --release -- "email" ./testdata
 ```
 
 ## Current Scope
 
-- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), SQLite (`.sqlite`, `.sqlite3`, and magic-byte-sniffed `.db`), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
-- **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite table names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite `TEXT`) top-level and inside nested Parquet/Arrow (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures, plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, and strings without brittle CSV type inference)
+- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db`), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy fallback), Excel (`.xlsx` multi-sheet workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
+- **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite/DuckDB table names and `.xlsx` sheet names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite/DuckDB `TEXT`/`VARCHAR`, DuckDB `VARIANT` text/object/array values, Excel strings) top-level and inside nested Parquet/Arrow (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures, opt-in non-text scalar pattern scanning (`--all-types` for numbers, booleans, dates, and scalar `VARIANT`), plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, `VARIANT`, and strings without brittle CSV type inference)
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
 - **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
 - **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `--no-text` to skip uncompressed `.csv`/`.tsv`/`.jsonl`/`.json` files while keeping binary formats and `.gz` streams, or `-t`/`-T` (`--type-list`) to filter formats
@@ -44,36 +44,39 @@ cargo run --release --bin dg -- "email" ./testdata
 
 ```bash
 # Search schema and text values in the current directory
-dg "email"
+dripgrep "email"
 
 # Case-insensitive regex search on a specific directory using 4 threads
-dg -j 4 -i "germany|france" ./testdata
+dripgrep -j 4 -i "germany|france" ./testdata
 
 # Restrict search to specific columns (values only)
-dg --values-only -c email -c notes "berlin" ./testdata
+dripgrep --values-only -c email -c notes "berlin" ./testdata
 
 # Schema-only search (decodes Parquet metadata without scanning row data)
-dg --schema-only "first_name" ./testdata
+dripgrep --schema-only "first_name" ./testdata
 
 # Metadata-only search (Parquet/Arrow key-value metadata, no row scan)
-dg --metadata-only "author" ./testdata
+dripgrep --metadata-only "author" ./testdata
 
 # Typed column:value trace across mixed types (skips files lacking matching columns)
-dg --where "user_id*:1000" ./testdata
+dripgrep --where "user_id*:1000" ./testdata
 
 # Repeatable --where predicates (ANDed on the same row)
-dg --where "user_id*:1000" --where "status:failed" ./testdata
+dripgrep --where "user_id*:1000" --where "status:failed" ./testdata
 
 # Skip uncompressed CSV/TSV/JSONL (keep Parquet, Arrow, and .csv.gz/.tsv.gz/.jsonl.gz)
-dg --no-text "email" ./testdata
+dripgrep --no-text "email" ./testdata
+
+# Also regex/literal-search non-text scalar columns (numbers, booleans, dates, scalar VARIANT)
+dripgrep --all-types "^36$" ./testdata
 
 # Inspect supported formats or filter by format type (-t / -T)
-dg --type-list
-dg -t parquet -t json "berlin" ./testdata
-dg -T csv "berlin" ./testdata
+dripgrep --type-list
+dripgrep -t parquet -t json "berlin" ./testdata
+dripgrep -T csv "berlin" ./testdata
 
 # Streaming NDJSON output capped at 5 matches per file
-dg --json -m 5 "gmail" ./testdata
+dripgrep --json -m 5 "gmail" ./testdata
 ```
 
 ### Example Output
@@ -126,19 +129,20 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--json` | Emit streaming NDJSON events |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
 | `--no-text` | Skip uncompressed plain-text formats (`.csv`, `.tsv`, `.jsonl`, `.json`), keeping binary and `.gz` files |
+| `--all-types` | Also pattern-search non-text scalar values (numbers, booleans, dates, scalar `VARIANT`) |
 | `-t`, `--type <TYPE>` | Search only files matching `TYPE` (repeatable; e.g. `-t parquet`, `-t json`) |
 | `-T`, `--type-not <TYPE>` | Exclude files matching `TYPE` (repeatable; e.g. `-T csv`) |
 | `--type-list` | Print all supported format types and extensions (combine with `--json` for machine output) |
 | `-j`, `--threads <NUM>` | Worker thread count (`0` = auto, `1` = sequential) |
 
 **Exit codes** (matching `ripgrep`):
-- `0`: One or more matches found (or clean exit on `BrokenPipe`, e.g. `dg ... | head`)
+- `0`: One or more matches found (or clean exit on `BrokenPipe`, e.g. `dripgrep ... | head`)
 - `1`: No matches found
 - `2`: Invalid arguments/pattern or fatal I/O error
 
 ## Planned Backlog
 
-- Additional formats: DuckDB and bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
+- Additional formats: bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
 

@@ -1,0 +1,404 @@
+//! Multi-sheet Excel `.xlsx` workbook search adapter (pure Rust via `calamine`).
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use calamine::{Data, Reader, Xlsx, open_workbook};
+
+use crate::error::DripError;
+use crate::format::FileSearchOptions;
+use crate::matcher::{FieldPredicate, Matcher, SearchQuery};
+use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
+use crate::text::column_allowed;
+
+fn cell_header_name(cell: &Data, idx: usize) -> String {
+    match cell {
+        Data::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                format!("column_{idx}")
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Data::Int(v) => v.to_string(),
+        Data::Float(f) => f.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
+        _ => format!("column_{idx}"),
+    }
+}
+
+fn format_excel_float(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+        (f as i64).to_string()
+    } else {
+        f.to_string()
+    }
+}
+
+fn matches_xlsx_cell(pred: &FieldPredicate, cell: &Data) -> Option<String> {
+    match cell {
+        Data::String(s) => pred.matches_text_cell(s).then(|| s.clone()),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => pred.matches_text_cell(s).then(|| s.clone()),
+        Data::Int(v) => {
+            let matched = pred.value_i64() == Some(*v)
+                || (*v >= 0 && pred.value_u64() == Some(*v as u64))
+                || pred.value_f64().is_some_and(|f| f == *v as f64)
+                || pred
+                    .value_bool()
+                    .is_some_and(|b| (*v == 1 && b) || (*v == 0 && !b));
+            matched.then(|| v.to_string())
+        }
+        Data::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            let int_match = f.fract() == 0.0
+                && f.abs() < 9_007_199_254_740_992.0
+                && ({
+                    let iv = *f as i64;
+                    pred.value_i64() == Some(iv) || (iv >= 0 && pred.value_u64() == Some(iv as u64))
+                });
+            let float_match = pred.value_f64().is_some_and(|t| t == *f);
+            (int_match || float_match).then(|| format_excel_float(*f))
+        }
+        Data::Bool(b) => (pred.value_bool() == Some(*b)).then(|| b.to_string()),
+        _ => None,
+    }
+}
+
+/// Search all sheets in an Excel `.xlsx` workbook, emitting `table: Some(sheet_name)`.
+pub(crate) fn search_xlsx_cancellable(
+    path: &Path,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    let mut workbook = open_workbook::<Xlsx<std::io::BufReader<std::fs::File>>, _>(path)
+        .map_err(|e| DripError::Xlsx(e.to_string()))?;
+    let sheet_names = workbook.sheet_names();
+    let mut stats = FileStats::default();
+
+    for sheet_name in sheet_names {
+        if cancel.load(Ordering::Relaxed)
+            || opts
+                .max_count
+                .is_some_and(|limit| stats.total_matches() >= limit)
+        {
+            break;
+        }
+
+        if let SearchQuery::Pattern(matcher) = query
+            && opts.scope.metadata
+            && opts.columns.is_empty()
+        {
+            let spans = matcher.find_spans(&sheet_name);
+            if !spans.is_empty() {
+                stats.metadata_matches += 1;
+                sink(SearchEvent::Match {
+                    path: path.to_path_buf(),
+                    table: Some(sheet_name.clone()),
+                    kind: MatchKind::Metadata {
+                        key: "sheet".to_owned(),
+                        value: sheet_name.clone(),
+                        key_spans: Vec::new(),
+                        spans,
+                    },
+                });
+            }
+        }
+
+        if !opts.scope.schema && !opts.scope.values {
+            continue;
+        }
+        if matches!(query, SearchQuery::Where(p) if !opts.scope.values || p.is_empty()) {
+            continue;
+        }
+
+        let range = workbook
+            .worksheet_range(&sheet_name)
+            .map_err(|e| DripError::Xlsx(e.to_string()))?;
+        let mut rows_iter = range.rows();
+        let Some(header_row) = rows_iter.next() else {
+            continue;
+        };
+        let headers: Vec<String> = header_row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| cell_header_name(cell, i))
+            .collect();
+        if headers.is_empty() {
+            continue;
+        }
+
+        match query {
+            SearchQuery::Pattern(matcher) => {
+                search_sheet_pattern(
+                    path,
+                    &sheet_name,
+                    &headers,
+                    rows_iter,
+                    matcher,
+                    opts,
+                    &mut stats,
+                    cancel,
+                    sink,
+                );
+            }
+            SearchQuery::Where(preds) => {
+                search_sheet_where(
+                    path,
+                    &sheet_name,
+                    &headers,
+                    rows_iter,
+                    preds,
+                    opts,
+                    &mut stats,
+                    cancel,
+                    sink,
+                );
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_sheet_pattern<'a>(
+    path: &Path,
+    sheet_name: &str,
+    headers: &[String],
+    rows_iter: impl Iterator<Item = &'a [Data]>,
+    matcher: &Matcher,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    if opts.scope.schema {
+        for col in headers {
+            if let Some(limit) = opts.max_count
+                && stats.total_matches() >= limit
+            {
+                break;
+            }
+            if !column_allowed(col, &opts.columns) {
+                continue;
+            }
+            let spans = matcher.find_spans(col);
+            if !spans.is_empty() {
+                stats.schema_matches += 1;
+                sink(SearchEvent::Match {
+                    path: path.to_path_buf(),
+                    table: Some(sheet_name.to_owned()),
+                    kind: MatchKind::Schema {
+                        column: col.clone(),
+                        field_path: None,
+                        data_type: "Any".to_owned(),
+                        spans,
+                    },
+                });
+            }
+        }
+    }
+
+    if !opts.scope.values
+        || cancel.load(Ordering::Relaxed)
+        || opts
+            .max_count
+            .is_some_and(|limit| stats.total_matches() >= limit)
+    {
+        return;
+    }
+
+    let selected: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, h)| column_allowed(h, &opts.columns).then_some(idx))
+        .collect();
+    if selected.is_empty() {
+        return;
+    }
+    stats.columns_scanned += selected.len();
+
+    for (row_idx, row) in rows_iter.enumerate() {
+        let row_num = row_idx as u64;
+        if (row_num & 1023) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(limit) = opts.max_count
+            && stats.total_matches() >= limit
+        {
+            break;
+        }
+
+        for &col_idx in &selected {
+            if let Some(limit) = opts.max_count
+                && stats.total_matches() >= limit
+            {
+                break;
+            }
+            let Some(cell) = row.get(col_idx) else {
+                continue;
+            };
+            let owned: Option<String>;
+            let s: &str = match cell {
+                Data::String(val) | Data::DateTimeIso(val) | Data::DurationIso(val) => val,
+                Data::Int(v) if opts.all_types => {
+                    owned = Some(v.to_string());
+                    owned.as_deref().unwrap_or("")
+                }
+                Data::Float(f) if opts.all_types && f.is_finite() => {
+                    owned = Some(format_excel_float(*f));
+                    owned.as_deref().unwrap_or("")
+                }
+                Data::Bool(b) if opts.all_types => {
+                    owned = Some(b.to_string());
+                    owned.as_deref().unwrap_or("")
+                }
+                Data::DateTime(dt) if opts.all_types => {
+                    owned = Some(dt.to_string());
+                    owned.as_deref().unwrap_or("")
+                }
+                _ => continue,
+            };
+            let spans = matcher.find_spans(s);
+            if !spans.is_empty() {
+                stats.value_matches += 1;
+                sink(SearchEvent::Match {
+                    path: path.to_path_buf(),
+                    table: Some(sheet_name.to_owned()),
+                    kind: MatchKind::Value {
+                        row: row_num,
+                        column: headers[col_idx].clone(),
+                        field_path: None,
+                        value: s.to_owned(),
+                        spans,
+                    },
+                });
+            }
+        }
+
+        stats.rows_scanned += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_sheet_where<'a>(
+    path: &Path,
+    sheet_name: &str,
+    headers: &[String],
+    rows_iter: impl Iterator<Item = &'a [Data]>,
+    preds: &[FieldPredicate],
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    let mut per_pred_cols: Vec<Vec<usize>> = Vec::with_capacity(preds.len());
+    let mut unique_cols = HashSet::new();
+
+    for pred in preds {
+        let mut matched_cols = Vec::new();
+        for (idx, header) in headers.iter().enumerate() {
+            if column_allowed(header, &opts.columns) && pred.matches_column(header) {
+                matched_cols.push(idx);
+                unique_cols.insert(idx);
+            }
+        }
+        if matched_cols.is_empty() {
+            return;
+        }
+        per_pred_cols.push(matched_cols);
+    }
+
+    stats.columns_scanned += unique_cols.len();
+
+    for (row_idx, row) in rows_iter.enumerate() {
+        let row_num = row_idx as u64;
+        if (row_num & 1023) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(limit) = opts.max_count
+            && stats.total_matches() >= limit
+        {
+            break;
+        }
+
+        if preds.len() == 1 {
+            let pred = &preds[0];
+            for &col_idx in &per_pred_cols[0] {
+                if let Some(limit) = opts.max_count
+                    && stats.total_matches() >= limit
+                {
+                    break;
+                }
+                let Some(cell) = row.get(col_idx) else {
+                    continue;
+                };
+                if let Some(val) = matches_xlsx_cell(pred, cell) {
+                    stats.value_matches += 1;
+                    let len = val.len();
+                    sink(SearchEvent::Match {
+                        path: path.to_path_buf(),
+                        table: Some(sheet_name.to_owned()),
+                        kind: MatchKind::Value {
+                            row: row_num,
+                            column: headers[col_idx].clone(),
+                            field_path: None,
+                            value: val,
+                            spans: vec![MatchSpan { start: 0, end: len }],
+                        },
+                    });
+                }
+            }
+        } else {
+            let mut row_hits: Vec<(usize, String)> = Vec::new();
+            let mut all_matched = true;
+            for (pred, pred_cols) in preds.iter().zip(per_pred_cols.iter()) {
+                let mut this_pred_hit = false;
+                for &col_idx in pred_cols {
+                    let Some(cell) = row.get(col_idx) else {
+                        continue;
+                    };
+                    if let Some(val) = matches_xlsx_cell(pred, cell) {
+                        this_pred_hit = true;
+                        row_hits.push((col_idx, val));
+                    }
+                }
+                if !this_pred_hit {
+                    all_matched = false;
+                    break;
+                }
+            }
+            if all_matched {
+                for (col_idx, val) in row_hits {
+                    if let Some(limit) = opts.max_count
+                        && stats.total_matches() >= limit
+                    {
+                        break;
+                    }
+                    stats.value_matches += 1;
+                    let len = val.len();
+                    sink(SearchEvent::Match {
+                        path: path.to_path_buf(),
+                        table: Some(sheet_name.to_owned()),
+                        kind: MatchKind::Value {
+                            row: row_num,
+                            column: headers[col_idx].clone(),
+                            field_path: None,
+                            value: val,
+                            spans: vec![MatchSpan { start: 0, end: len }],
+                        },
+                    });
+                }
+            }
+        }
+
+        stats.rows_scanned += 1;
+    }
+}

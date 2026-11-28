@@ -1,4 +1,4 @@
-//! Command-line interface for `dripgrep` / `dg`.
+//! Command-line interface for `dripgrep`.
 
 use std::io::{self, BufWriter, IsTerminal};
 use std::ops::ControlFlow;
@@ -87,6 +87,10 @@ pub struct Cli {
     #[arg(long)]
     pub no_text: bool,
 
+    /// Search non-text scalar values (numbers, booleans, dates, VARIANT) in addition to strings.
+    #[arg(long)]
+    pub all_types: bool,
+
     /// Only search files matching TYPE (repeatable; run --type-list to see types).
     #[arg(short = 't', long = "type", value_name = "TYPE")]
     pub include_types: Vec<String>,
@@ -164,6 +168,7 @@ impl Cli {
             },
             scope,
             columns: self.columns,
+            all_types: self.all_types,
             max_count: self.max_count,
             threads: self.threads,
         })

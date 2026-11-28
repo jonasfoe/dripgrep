@@ -1,12 +1,13 @@
 //! Read-only SQLite database search adapter (`.sqlite`, `.sqlite3`, and magic-sniffed `.db`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
@@ -45,7 +46,42 @@ fn matches_sqlite_value(pred: &FieldPredicate, val: ValueRef<'_>) -> Option<Stri
     }
 }
 
+fn is_sqlite_lock_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn build_immutable_uri(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut s = abs.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_owned();
+    }
+    let mut encoded = String::with_capacity(s.len() + 32);
+    encoded.push_str("file:");
+    for ch in s.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
 /// Search all user tables in a SQLite database read-only, emitting `table: Some(...)` coordinates.
+///
+/// Falls back to SQLite's `?mode=ro&immutable=1` URI if another process holds a file lock.
 pub(crate) fn search_sqlite_cancellable(
     path: &Path,
     query: &SearchQuery,
@@ -53,12 +89,53 @@ pub(crate) fn search_sqlite_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_millis(500))?;
+    let mut buffered = Vec::new();
+    match try_search_sqlite(path, None, query, opts, cancel, &mut buffered) {
+        Ok(stats) => {
+            for ev in buffered {
+                sink(ev);
+            }
+            Ok(stats)
+        }
+        Err(DripError::Sqlite(ref err)) if is_sqlite_lock_error(err) => {
+            buffered.clear();
+            let uri = build_immutable_uri(path);
+            let stats = try_search_sqlite(path, Some(&uri), query, opts, cancel, &mut buffered)?;
+            for ev in buffered {
+                sink(ev);
+            }
+            Ok(stats)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn try_search_sqlite(
+    path: &Path,
+    immutable_uri: Option<&str>,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    events: &mut Vec<SearchEvent>,
+) -> Result<FileStats, DripError> {
+    let conn = if let Some(uri) = immutable_uri {
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    } else {
+        let c = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        c.busy_timeout(Duration::from_millis(250))?;
+        c
+    };
     let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    let mut sink = |ev: SearchEvent| events.push(ev);
+    let sink: &mut dyn FnMut(SearchEvent) = &mut sink;
 
     let tables: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -240,10 +317,12 @@ fn search_sqlite_table_pattern(
             {
                 break;
             }
-            let ValueRef::Text(bytes) = row.get_ref(pos)? else {
-                continue;
+            let val: Cow<'_, str> = match row.get_ref(pos)? {
+                ValueRef::Text(bytes) => String::from_utf8_lossy(bytes),
+                ValueRef::Integer(v) if opts.all_types => Cow::Owned(v.to_string()),
+                ValueRef::Real(f) if opts.all_types && f.is_finite() => Cow::Owned(f.to_string()),
+                _ => continue,
             };
-            let val = String::from_utf8_lossy(bytes);
             let spans = matcher.find_spans(&val);
             if !spans.is_empty() {
                 stats.value_matches += 1;

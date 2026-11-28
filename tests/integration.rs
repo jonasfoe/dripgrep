@@ -1555,7 +1555,9 @@ fn type_list_and_type_filters_with_default_excluded_json() {
             "tsv",
             "jsonl",
             "json",
-            "sqlite"
+            "sqlite",
+            "xlsx",
+            "duckdb"
         ]
     );
     assert_eq!(
@@ -1802,7 +1804,7 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
 
     // Schema-header table skipping when no table has matching columns (`rows_scanned == 0`)
     let skip_cfg =
-        SearchConfig::new_where(vec!["nonexistent_col:123".to_owned()], vec![sqlite_path]);
+        SearchConfig::new_where(vec!["nonexistent_col:123".to_owned()], vec![sqlite_path.clone()]);
     let skip_events = collect_events(&skip_cfg);
     assert!(skip_events.iter().any(|ev| matches!(
         ev,
@@ -1834,5 +1836,450 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
             cust_rows.iter().filter(|(t, _)| t == "Invoice").count(),
             7
         );
+    }
+
+    // 4. Busy/exclusive lock triggers automatic `?mode=ro&immutable=1` fallback without failing
+    {
+        let writer = Connection::open(&sqlite_path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let locked_cfg = SearchConfig::new("berlin", vec![sqlite_path.clone()]);
+        let locked_events = collect_events(&locked_cfg);
+        assert!(
+            locked_events
+                .iter()
+                .all(|ev| !matches!(ev, SearchEvent::Warning { .. }))
+        );
+        assert!(locked_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 0, column, .. },
+                ..
+            } if t == "users" && column == "email"
+        )));
+        writer.execute_batch("ROLLBACK;").unwrap();
+    }
+}
+
+#[test]
+fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
+    let chinook = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("testdata")
+        .join("chinook");
+    let chinook_xlsx = chinook.join("chinook.xlsx");
+    let chinook_duck = chinook.join("chinook.duckdb");
+
+    if chinook_xlsx.exists() {
+        let cfg = SearchConfig::new("Berlin", vec![chinook_xlsx.clone()]);
+        let evs = collect_events(&cfg);
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Begin { format: Format::Xlsx, .. }
+        )));
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 35, column, .. },
+                ..
+            } if t == "Customer" && column == "City"
+        )));
+
+        let where_cfg = SearchConfig::new_where(
+            vec!["CustomerId:36".to_owned()],
+            vec![chinook_xlsx],
+        );
+        let where_evs = collect_events(&where_cfg);
+        let cust_rows: Vec<(String, u64)> = where_evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match {
+                    table: Some(t),
+                    kind: MatchKind::Value { row, .. },
+                    ..
+                } => Some((t.clone(), *row)),
+                _ => None,
+            })
+            .collect();
+        assert!(cust_rows.contains(&("Customer".to_owned(), 35)));
+        assert_eq!(cust_rows.iter().filter(|(t, _)| t == "Invoice").count(), 7);
+    }
+
+    // Synthetic DuckDB + magic-byte `.db` + corrupt warning test
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("sample.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (id INTEGER, email VARCHAR, active BOOLEAN);
+             INSERT INTO users VALUES (36, 'hannah@berlin.de', true), (38, 'niklas@berlin.de', false);
+             CREATE SCHEMA analytics;
+             CREATE TABLE analytics.events (user_id INTEGER, status VARCHAR);
+             INSERT INTO analytics.events VALUES (36, 'failed'), (36, 'ok');",
+        )
+        .unwrap();
+    }
+    let magic_db = dir.path().join("copy_magic.db");
+    fs::copy(&db_path, &magic_db).unwrap();
+    let corrupt_duck = dir.path().join("broken.duckdb");
+    fs::write(&corrupt_duck, b"not a duckdb database").unwrap();
+
+    let duck_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let duck_evs = collect_events(&duck_cfg);
+    assert!(duck_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::DuckDb } if path == &db_path
+    )));
+    assert!(duck_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::DuckDb } if path == &magic_db
+    )));
+    assert!(duck_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning { path, .. } if path == &corrupt_duck
+    )));
+    assert!(duck_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            path,
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+        } if path == &db_path && t == "users" && column == "email"
+    )));
+
+    // Multi-schema + multi-predicate `--where` AND
+    let and_cfg = SearchConfig::new_where(
+        vec!["user_id:36".to_owned(), "status:failed".to_owned()],
+        vec![db_path],
+    );
+    let and_evs = collect_events(&and_cfg);
+    assert!(and_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+            ..
+        } if t == "analytics.events" && column == "status"
+    )));
+
+    if chinook_duck.exists() {
+        let chinook_cfg = SearchConfig::new_where(
+            vec!["CustomerId:36".to_owned()],
+            vec![chinook_duck],
+        );
+        let chinook_evs = collect_events(&chinook_cfg);
+        let cust_rows: Vec<(String, u64)> = chinook_evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match {
+                    table: Some(t),
+                    kind: MatchKind::Value { row, .. },
+                    ..
+                } => Some((t.clone(), *row)),
+                _ => None,
+            })
+            .collect();
+        assert!(cust_rows.contains(&("Customer".to_owned(), 35)));
+        assert_eq!(cust_rows.iter().filter(|(t, _)| t == "Invoice").count(), 7);
+    }
+}
+
+#[test]
+fn all_types_and_duckdb_variant_search() {
+    use arrow_array::{BinaryArray, BooleanArray, StructArray};
+    use parquet::file::properties::WriterProperties;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Multi-row-group Parquet with Int64, Boolean, Binary, Utf8, and nested Struct{code: Int64}
+    let pq_path = dir.path().join("multi.parquet");
+    {
+        let meta_fields = arrow_schema::Fields::from(vec![
+            Field::new("code", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ok", DataType::Boolean, false),
+            Field::new("raw", DataType::Binary, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("meta", DataType::Struct(meta_fields.clone()), false),
+        ]));
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let file = File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![101])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+                Arc::new(BinaryArray::from_vec(vec![b"secret_bin".as_slice()])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Berlin"])) as ArrayRef,
+                Arc::new(StructArray::new(
+                    meta_fields.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(vec![77])) as ArrayRef,
+                        Arc::new(StringArray::from(vec!["x"])) as ArrayRef,
+                    ],
+                    None,
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![102])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+                Arc::new(BinaryArray::from_vec(vec![b"secret_bin".as_slice()])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Paris"])) as ArrayRef,
+                Arc::new(StructArray::new(
+                    meta_fields,
+                    vec![
+                        Arc::new(Int64Array::from(vec![88])) as ArrayRef,
+                        Arc::new(StringArray::from(vec!["y"])) as ArrayRef,
+                    ],
+                    None,
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        writer.write(&b1).unwrap();
+        writer.write(&b2).unwrap();
+        writer.close().unwrap();
+    }
+
+    // 2. Arrow IPC
+    let arrow_path = dir.path().join("sample.arrow");
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ok", DataType::Boolean, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![101])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let file = File::create(&arrow_path).unwrap();
+        let mut writer = FileWriter::try_new(file, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+
+    // 3. SQLite with INTEGER, REAL, BLOB, TEXT
+    let sqlite_path = dir.path().join("sample.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (id INTEGER, price REAL, raw BLOB, name TEXT);
+             INSERT INTO items VALUES (101, 42.5, X'7365637265745f62696e', 'alpha');",
+        )
+        .unwrap();
+    }
+
+    // 4. JSONL
+    let jsonl_path = dir.path().join("sample.jsonl");
+    fs::write(
+        &jsonl_path,
+        "{\"id\":101,\"ok\":true,\"city\":\"Berlin\"}\n",
+    )
+    .unwrap();
+
+    // 5. DuckDB with numeric, BLOB, VARCHAR, and DuckDB 2.0 VARIANT
+    let duck_path = dir.path().join("sample.duckdb");
+    {
+        let conn = duckdb::Connection::open(&duck_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metrics (id INTEGER, score DOUBLE, active BOOLEAN, raw BLOB, note VARCHAR);
+             INSERT INTO metrics VALUES (101, 42.5, true, 'secret_bin'::BLOB, 'berlin');
+             CREATE TABLE events (id INTEGER, payload VARIANT);
+             INSERT INTO events VALUES
+               (1, 'hello-world'::VARIANT),
+               (2, 999888::VARIANT),
+               (3, true::VARIANT),
+               (4, NULL::VARIANT),
+               (5, {'city': 'Berlin'}::VARIANT);",
+        )
+        .unwrap();
+    }
+
+    // Default mode (all_types = false): numbers, bools, and numeric VARIANT scalars are skipped.
+    let mut cfg_num_default = SearchConfig::new("101", vec![dir.path().to_path_buf()]);
+    cfg_num_default.walk.respect_gitignore = false;
+    let evs_default = collect_events(&cfg_num_default);
+    assert!(!evs_default.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
+    )));
+
+    let cfg_var_num_default = SearchConfig::new("999888", vec![duck_path.clone()]);
+    let evs_var_num = collect_events(&cfg_var_num_default);
+    assert!(!evs_var_num.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
+    )));
+
+    // Default mode still searches string & complex VARIANT values (Option A).
+    let cfg_var_str = SearchConfig::new("hello-world", vec![duck_path.clone()]);
+    let evs_var_str = collect_events(&cfg_var_str);
+    assert!(evs_var_str.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+            ..
+        } if t == "events" && column == "payload"
+    )));
+
+    let cfg_var_obj = SearchConfig::new("Berlin", vec![duck_path.clone()]);
+    let evs_var_obj = collect_events(&cfg_var_obj);
+    assert!(evs_var_obj.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 4, column, .. },
+            ..
+        } if t == "events" && column == "payload"
+    )));
+
+    // --all-types enabled: finds 101 across Parquet, Arrow, SQLite, JSONL, DuckDB with j=1 vs j=4 parity.
+    let mut cfg_all_j1 = SearchConfig::new("101", vec![dir.path().to_path_buf()]);
+    cfg_all_j1.all_types = true;
+    cfg_all_j1.threads = 1;
+    let mut cfg_all_j4 = cfg_all_j1.clone();
+    cfg_all_j4.threads = 4;
+
+    let evs_all_j1 = collect_events(&cfg_all_j1);
+    let evs_all_j4 = collect_events(&cfg_all_j4);
+    assert!(!evs_all_j1.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+
+    type ValueCoord = (String, Option<String>, u64, String, Option<String>);
+    let value_coords = |evs: &[SearchEvent]| -> Vec<ValueCoord> {
+        let mut out: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match {
+                    path,
+                    table,
+                    kind:
+                        MatchKind::Value {
+                            row,
+                            column,
+                            field_path,
+                            ..
+                        },
+                } => Some((
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    table.clone(),
+                    *row,
+                    column.clone(),
+                    field_path.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let coords_j1 = value_coords(&evs_all_j1);
+    assert_eq!(coords_j1, value_coords(&evs_all_j4));
+    assert!(coords_j1.contains(&("multi.parquet".to_owned(), None, 0, "id".to_owned(), None)));
+    assert!(coords_j1.contains(&("sample.arrow".to_owned(), None, 0, "id".to_owned(), None)));
+    assert!(coords_j1.contains(&("sample.sqlite".to_owned(), Some("items".to_owned()), 0, "id".to_owned(), None)));
+    assert!(coords_j1.contains(&("sample.jsonl".to_owned(), None, 0, "id".to_owned(), None)));
+    assert!(coords_j1.contains(&("sample.duckdb".to_owned(), Some("metrics".to_owned()), 0, "id".to_owned(), None)));
+
+    // Nested Parquet non-text leaf + numeric VARIANT + booleans found with all_types = true
+    let mut cfg_nested_num = SearchConfig::new("77", vec![pq_path.clone()]);
+    cfg_nested_num.all_types = true;
+    let evs_nested_num = collect_events(&cfg_nested_num);
+    assert!(evs_nested_num.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Value { row: 0, column, field_path: Some(fp), value, .. },
+            ..
+        } if column == "meta" && fp == "code" && value == "77"
+    )));
+
+    let mut cfg_var_num_all = SearchConfig::new("999888", vec![duck_path.clone()]);
+    cfg_var_num_all.all_types = true;
+    let evs_var_num_all = collect_events(&cfg_var_num_all);
+    assert!(evs_var_num_all.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 1, column, value, .. },
+            ..
+        } if t == "events" && column == "payload" && value == "999888"
+    )));
+
+    let mut cfg_bool = SearchConfig::new("true", vec![dir.path().to_path_buf()]);
+    cfg_bool.all_types = true;
+    let evs_bool = collect_events(&cfg_bool);
+    assert!(evs_bool.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Value { column, .. },
+            ..
+        } if column == "ok"
+    )));
+    assert!(evs_bool.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { column, .. },
+            ..
+        } if t == "metrics" && column == "active"
+    )));
+
+    // Binary/BLOB columns must remain skipped even with --all-types
+    let mut cfg_bin = SearchConfig::new("secret_bin", vec![dir.path().to_path_buf()]);
+    cfg_bin.all_types = true;
+    let evs_bin = collect_events(&cfg_bin);
+    assert!(!evs_bin.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+    )));
+
+    // DuckDB --where on VARIANT must not fail on LogicalTypeId::Variant
+    let cfg_where_var = SearchConfig::new_where(vec!["payload:999888".to_owned()], vec![duck_path.clone()]);
+    let evs_where_var = collect_events(&cfg_where_var);
+    assert!(!evs_where_var.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+    assert!(evs_where_var.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 1, column, .. },
+            ..
+        } if t == "events" && column == "payload"
+    )));
+
+    // Chinook XLSX --all-types sanity check (numeric CustomerId 36)
+    let chinook_xlsx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("testdata")
+        .join("chinook")
+        .join("chinook.xlsx");
+    if chinook_xlsx.exists() {
+        let mut cfg_xlsx = SearchConfig::new("^36$", vec![chinook_xlsx]);
+        cfg_xlsx.all_types = true;
+        let evs_xlsx = collect_events(&cfg_xlsx);
+        assert!(evs_xlsx.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 35, column, .. },
+                ..
+            } if t == "Customer" && column == "CustomerId"
+        )));
     }
 }

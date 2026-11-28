@@ -1,4 +1,4 @@
-//! Core library for `dripgrep` (`dg`), a ripgrep-inspired search tool for
+//! Core library for `dripgrep`, a ripgrep-inspired search tool for
 //! structured columnar data.
 
 pub mod cli;
@@ -40,6 +40,8 @@ pub struct SearchConfig {
     pub scope: SearchScope,
     /// Optional column name filters (exact case-sensitive match; empty = all).
     pub columns: Vec<String>,
+    /// Also pattern-search non-text scalar columns (numbers, booleans, dates, VARIANT).
+    pub all_types: bool,
     /// Optional maximum number of matches per file.
     pub max_count: Option<u64>,
     /// Number of worker threads (`0` = automatic, `1` = single-threaded).
@@ -57,6 +59,7 @@ impl SearchConfig {
             walk: WalkOptions::default(),
             scope: SearchScope::default(),
             columns: Vec::new(),
+            all_types: false,
             max_count: None,
             threads: 0,
         }
@@ -72,6 +75,7 @@ impl SearchConfig {
             walk: WalkOptions::default(),
             scope: SearchScope::default(),
             columns: Vec::new(),
+            all_types: false,
             max_count: None,
             threads: 0,
         }
@@ -176,6 +180,7 @@ pub fn search_paths_cancellable(
     let file_opts = FileSearchOptions {
         scope: config.scope,
         columns: config.columns.clone(),
+        all_types: config.all_types,
         max_count: config.max_count,
         parallel: threads > 1,
     };

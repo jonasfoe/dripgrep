@@ -43,6 +43,14 @@ pub enum DripError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    /// Error reading or decoding an Excel `.xlsx` workbook.
+    #[error("Excel error: {0}")]
+    Xlsx(String),
+
+    /// Error opening or querying a DuckDB database.
+    #[error("DuckDB error: {0}")]
+    DuckDb(#[from] duckdb::Error),
+
     /// File extension or header is not a supported format.
     #[error("unsupported format for {0}")]
     UnsupportedFormat(PathBuf),
