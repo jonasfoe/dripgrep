@@ -19,15 +19,52 @@ pub enum EngineClass {
 pub enum Format {
     Parquet,
     ArrowIpc,
+    Csv,
+    Tsv,
+    Jsonl,
+}
+
+/// Return `true` if `path` ends with a `.gz` extension (case-insensitive).
+pub fn is_gzip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+}
+
+/// Return `true` if `(path, format)` is an uncompressed plain-text tabular/line format
+/// skipped by `--no-text`.
+pub fn is_uncompressed_text(path: &Path, format: Format) -> bool {
+    matches!(format, Format::Csv | Format::Tsv | Format::Jsonl) && !is_gzip_path(path)
 }
 
 impl Format {
-    /// Infer a supported format from a file path's extension (case-insensitive).
+    /// Infer a supported format from a file path's extension (case-insensitive),
+    /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, and `.ndjson.gz`.
     pub fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
+        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        if let Some(stem) = name.strip_suffix(".gz") {
+            let ext = stem.rsplit('.').next()?;
+            if stem == ext {
+                return None;
+            }
+            return match ext {
+                "csv" => Some(Self::Csv),
+                "tsv" => Some(Self::Tsv),
+                "jsonl" | "ndjson" => Some(Self::Jsonl),
+                _ => None,
+            };
+        }
+
+        let ext = name.rsplit('.').next()?;
+        if name == ext {
+            return None;
+        }
+        match ext {
             "parquet" => Some(Self::Parquet),
             "arrow" | "arrows" | "ipc" | "feather" => Some(Self::ArrowIpc),
+            "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
+            "jsonl" | "ndjson" => Some(Self::Jsonl),
             _ => None,
         }
     }
@@ -35,7 +72,9 @@ impl Format {
     /// Return the scheduler resource class for this format.
     pub fn engine_class(self) -> EngineClass {
         match self {
-            Self::Parquet | Self::ArrowIpc => EngineClass::Lightweight,
+            Self::Parquet | Self::ArrowIpc | Self::Csv | Self::Tsv | Self::Jsonl => {
+                EngineClass::Lightweight
+            }
         }
     }
 }

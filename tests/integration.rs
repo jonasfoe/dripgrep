@@ -1208,3 +1208,330 @@ fn cli_where_flag_searches_testdata_and_rejects_malformed_spec() {
         .expect("run malformed --where");
     assert_eq!(bad.status.code(), Some(2));
 }
+
+fn write_gz(path: &Path, chunks: &[&[u8]]) {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut file = File::create(path).expect("create gz file");
+    for chunk in chunks {
+        let mut encoder = GzEncoder::new(&mut file, Compression::default());
+        encoder.write_all(chunk).expect("write gz chunk");
+        encoder.finish().expect("finish gz member");
+    }
+}
+
+#[test]
+fn delimited_csv_tsv_plain_and_gzip_features_and_where() {
+    let dir = tempdir().unwrap();
+
+    // CSV with UTF-8 BOM, quoted newline, escaped quote, and ragged row
+    let csv_path = dir.path().join("users.csv");
+    fs::write(
+        &csv_path,
+        "\u{FEFF}user_id,email,notes\n\
+         1000,alice@example.org,\"line1\nquoted-berlin\"\n\
+         1000.0,bob@paris.fr,\"He said \"\"hello\"\"\",extra_rag\n\
+         2000,carol@berlin.de,plain\n",
+    )
+    .unwrap();
+
+    // Multi-member .tsv.gz (simulating BGZF/concatenated gzip streams)
+    let tsv_gz_path = dir.path().join("events.tsv.gz");
+    write_gz(
+        &tsv_gz_path,
+        &[
+            b"event_id\tuser_id_foreign\tstatus\n",
+            b"1\t1000\tfailed\n2\t1000\tok\n",
+        ],
+    );
+
+    // Search for berlin across CSV and TSV.gz
+    let cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let events = collect_events(&cfg);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Csv } if path == &csv_path
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Tsv } if path == &tsv_gz_path
+    )));
+    let value_hits: Vec<(PathBuf, u64, String)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                path,
+                kind: MatchKind::Value { row, column, .. },
+                ..
+            } => Some((path.clone(), *row, column.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(value_hits.contains(&(csv_path.clone(), 0, "notes".to_owned())));
+    assert!(value_hits.contains(&(csv_path.clone(), 2, "email".to_owned())));
+
+    // Ragged column scanned when no `-c` filter is set
+    let ragged_cfg = SearchConfig::new("extra_rag", vec![csv_path.clone()]);
+    let ragged_events = collect_events(&ragged_cfg);
+    assert!(ragged_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Value { row: 1, column, .. },
+            ..
+        } if column == "column_3"
+    )));
+
+    // `--schema-only` strips UTF-8 BOM from first header and skips row scan
+    let mut schema_cfg = SearchConfig::new("^user_id$", vec![csv_path.clone()]);
+    schema_cfg.scope = SearchScope::schema_only();
+    let schema_events = collect_events(&schema_cfg);
+    assert!(schema_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Schema { column, .. },
+            ..
+        } if column == "user_id"
+    )));
+    assert!(schema_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::End { stats, .. } if stats.rows_scanned == 0
+    )));
+
+    // `--where user_id*:1000` matches integer string "1000" AND R/float "1000.0" AND tsv.gz `user_id_foreign`
+    let where_cfg =
+        SearchConfig::new_where(vec!["user_id*:1000".to_owned()], vec![dir.path().to_path_buf()]);
+    let where_events = collect_events(&where_cfg);
+    let where_hits: Vec<(PathBuf, u64, String, String)> = where_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                path,
+                kind: MatchKind::Value { row, column, value, .. },
+                ..
+            } => Some((path.clone(), *row, column.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(where_hits.len(), 4);
+    assert!(where_hits.contains(&(csv_path.clone(), 0, "user_id".to_owned(), "1000".to_owned())));
+    assert!(where_hits.contains(&(csv_path.clone(), 1, "user_id".to_owned(), "1000.0".to_owned())));
+    assert!(where_hits.contains(&(tsv_gz_path.clone(), 0, "user_id_foreign".to_owned(), "1000".to_owned())));
+    assert!(where_hits.contains(&(tsv_gz_path.clone(), 1, "user_id_foreign".to_owned(), "1000".to_owned())));
+
+    // Multi-clause --where AND + schema-header file skipping (rows_scanned == 0 when missing header)
+    let and_cfg = SearchConfig::new_where(
+        vec!["user_id*:1000".to_owned(), "status:failed".to_owned()],
+        vec![dir.path().to_path_buf()],
+    );
+    let and_events = collect_events(&and_cfg);
+    // csv lacks `status` -> skipped with rows_scanned == 0
+    assert!(and_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::End { path, stats } if path == &csv_path && stats.rows_scanned == 0
+    )));
+    // tsv.gz row 0 matches both predicates
+    let and_matches: Vec<(u64, String)> = and_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { row, column, .. },
+                ..
+            } => Some((*row, column.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        and_matches,
+        vec![(0, "user_id_foreign".to_owned()), (0, "status".to_owned())]
+    );
+}
+
+#[test]
+fn jsonl_and_ndjson_gzip_nested_where_and_corrupt_handling() {
+    let dir = tempdir().unwrap();
+
+    let jsonl_path = dir.path().join("records.jsonl");
+    fs::write(
+        &jsonl_path,
+        "{\"id\":1000,\"meta\":{\"city\":\"Berlin\"},\"tags\":[\"alpha\",\"beta\"]}\n\
+         \n\
+         {\"id\":1000,\"meta\":{\"city\":\"Paris\",\"active\":true},\"note\":\"match-me\"}\n",
+    )
+    .unwrap();
+
+    let ndjson_gz_path = dir.path().join("events.ndjson.gz");
+    write_gz(
+        &ndjson_gz_path,
+        &[b"{\"user_id\":1000,\"ok\":true,\"city\":\"berlin-gz\"}\n"],
+    );
+
+    // Plain `.json` and `.json.gz` must be skipped by dripgrep
+    let plain_json = dir.path().join("package.json");
+    fs::write(&plain_json, "{\"name\":\"berlin\",\"version\":\"1.0.0\"}").unwrap();
+    let json_gz = dir.path().join("config.json.gz");
+    write_gz(&json_gz, &[b"{\"city\":\"berlin\"}"]);
+
+    // Pattern search hits nested struct `meta.city`, array `tags[]`, and ndjson.gz, skipping .json
+    let cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let mut ci_cfg = cfg;
+    ci_cfg.matcher.ignore_case = true;
+    let events = collect_events(&ci_cfg);
+    assert!(events.iter().all(|ev| match ev {
+        SearchEvent::Begin { path, .. } => path != &plain_json && path != &json_gz,
+        _ => true,
+    }));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            path,
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if path == &jsonl_path && column == "meta" && field_path.as_deref() == Some("city") && value == "Berlin"
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            path,
+            kind: MatchKind::Value { row: 0, column, value, .. },
+            ..
+        } if path == &ndjson_gz_path && column == "city" && value == "berlin-gz"
+    )));
+
+    // Schema match on nested key in JSONL (`meta.city`)
+    let mut schema_cfg = SearchConfig::new("^city$", vec![jsonl_path.clone()]);
+    schema_cfg.scope = SearchScope::schema_only();
+    let schema_events = collect_events(&schema_cfg);
+    assert!(schema_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Schema { column, field_path, .. },
+            ..
+        } if column == "meta" && field_path.as_deref() == Some("city")
+    )));
+
+    // Multi-predicate `--where` (`*id:1000` AND `meta.active:true` / `ok:true`)
+    let where_cfg = SearchConfig::new_where(
+        vec!["*id:1000".to_owned(), "*active:true".to_owned()],
+        vec![jsonl_path],
+    );
+    let where_events = collect_events(&where_cfg);
+    let where_rows: Vec<(u64, String, Option<String>)> = where_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { row, column, field_path, .. },
+                ..
+            } => Some((*row, column.clone(), field_path.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        where_rows,
+        vec![
+            (1, "id".to_owned(), None),
+            (1, "meta".to_owned(), Some("active".to_owned())),
+        ]
+    );
+
+    // Corrupt JSONL emits non-fatal Warning without aborting
+    let corrupt_jsonl = dir.path().join("broken.jsonl");
+    fs::write(&corrupt_jsonl, "{not valid json\n").unwrap();
+    let summary = search_paths(&ci_cfg, &mut |_| {}).unwrap();
+    assert_eq!(summary.warnings, 1);
+}
+
+#[test]
+fn no_text_flag_and_parallel_flat_files_parity() {
+    let dir = tempdir().unwrap();
+    write_parquet(&dir.path().join("a.parquet"), &build_fixture_batch());
+    fs::write(dir.path().join("b.csv"), "id,email\n1,bob@berlin.de\n").unwrap();
+    fs::write(dir.path().join("c.tsv"), "id\temail\n1\tbob@berlin.de\n").unwrap();
+    fs::write(
+        dir.path().join("d.jsonl"),
+        "{\"id\":1,\"email\":\"bob@berlin.de\"}\n",
+    )
+    .unwrap();
+    write_gz(&dir.path().join("e.csv.gz"), &[b"id,email\n1,bob@berlin.de\n"]);
+    write_gz(
+        &dir.path().join("f.jsonl.gz"),
+        &[b"{\"id\":1,\"email\":\"bob@berlin.de\"}\n"],
+    );
+    fs::write(
+        dir.path().join("g_corrupt.csv.gz"),
+        b"not valid gzip bytes",
+    )
+    .unwrap();
+
+    // `--no-text` skips b.csv, c.tsv, d.jsonl across `-j 1` and `-j 4`, keeping parquet & .gz
+    for threads in [1, 4] {
+        let mut cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+        cfg.threads = threads;
+        cfg.walk.no_text = true;
+        let events = collect_events(&cfg);
+        let paths: Vec<String> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Begin { path, .. } => {
+                    Some(path.file_name().unwrap().to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!paths.contains(&"b.csv".to_owned()), "threads={threads}");
+        assert!(!paths.contains(&"c.tsv".to_owned()), "threads={threads}");
+        assert!(!paths.contains(&"d.jsonl".to_owned()), "threads={threads}");
+        assert!(paths.contains(&"a.parquet".to_owned()), "threads={threads}");
+        assert!(paths.contains(&"e.csv.gz".to_owned()), "threads={threads}");
+        assert!(paths.contains(&"f.jsonl.gz".to_owned()), "threads={threads}");
+        assert!(
+            paths.contains(&"g_corrupt.csv.gz".to_owned()),
+            "threads={threads}"
+        );
+    }
+
+    // Mixed parallel `-j 4` parity vs `-j 1`
+    let mut cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_seq.threads = 1;
+    let seq_summary = search_paths(&cfg_seq, &mut |_| {}).unwrap();
+
+    let mut cfg_par = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_par.threads = 4;
+    let mut par_events = Vec::new();
+    let par_summary = search_paths(&cfg_par, &mut |ev| par_events.push(ev)).unwrap();
+
+    assert_eq!(seq_summary, par_summary);
+    assert_eq!(par_summary.files_searched, 7);
+    assert_eq!(par_summary.warnings, 1);
+
+    // Verify Begin -> Match* -> (End | Warning) zero interleaving
+    let mut active: Option<PathBuf> = None;
+    for ev in &par_events {
+        match ev {
+            SearchEvent::Begin { path, .. } => {
+                assert!(active.is_none(), "interleaved Begin for {path:?}");
+                active = Some(path.clone());
+            }
+            SearchEvent::Match { path, .. } => {
+                assert_eq!(active.as_ref(), Some(path), "interleaved Match");
+            }
+            SearchEvent::End { path, .. } | SearchEvent::Warning { path, .. } => {
+                assert_eq!(active.as_ref(), Some(path), "interleaved End/Warning");
+                active = None;
+            }
+        }
+    }
+    assert!(active.is_none());
+
+    // CLI `--no-text` flag works end-to-end
+    let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "--no-text", "berlin"])
+        .arg(dir.path())
+        .output()
+        .expect("run dripgrep --no-text");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("b.csv"));
+    assert!(stdout.contains("e.csv.gz"));
+}

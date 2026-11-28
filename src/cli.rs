@@ -81,6 +81,10 @@ pub struct Cli {
     #[arg(long)]
     pub respect_gitignore: bool,
 
+    /// Skip uncompressed plain-text formats (.csv, .tsv, .jsonl, .ndjson) while keeping binary and .gz files.
+    #[arg(long)]
+    pub no_text: bool,
+
     /// Number of worker threads (0 = automatic).
     #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0)]
     pub threads: usize,
@@ -129,6 +133,7 @@ impl Cli {
             },
             walk: WalkOptions {
                 respect_gitignore: self.respect_gitignore,
+                no_text: self.no_text,
                 ..WalkOptions::default()
             },
             scope,

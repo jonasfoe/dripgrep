@@ -12,8 +12,7 @@ use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 
 use crate::SearchConfig;
 use crate::error::DripError;
-use crate::format::FileSearchOptions;
-use crate::format::arrow_ipc::search_arrow_ipc_cancellable;
+use crate::format::{FileSearchOptions, search_file_cancellable};
 use crate::format::parquet::{
     ParquetPlan, RowGroupResult, prepare_parquet, scan_parquet_row_group,
 };
@@ -514,11 +513,16 @@ fn process_open_file(
                 warned: true,
             }),
         },
-        Format::ArrowIpc => {
+        Format::ArrowIpc | Format::Csv | Format::Tsv | Format::Jsonl => {
             let mut match_events = Vec::new();
-            match search_arrow_ipc_cancellable(&file.path, query, file_opts, cancel, &mut |ev| {
-                match_events.push(ev)
-            }) {
+            match search_file_cancellable(
+                &file.path,
+                file.format,
+                query,
+                file_opts,
+                cancel,
+                &mut |ev| match_events.push(ev),
+            ) {
                 Ok(stats) => {
                     let mut events = Vec::with_capacity(match_events.len() + 2);
                     events.push(SearchEvent::Begin {

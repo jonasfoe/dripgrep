@@ -1,16 +1,29 @@
-//! Format dispatch and shared column-selection helpers.
+//! Format dispatch, stream helpers, and shared column-selection helpers.
+//!
+//! ## Format Adapter Invariants
+//! Every adapter wired into [`search_file_cancellable`] and [`crate::scheduler`] must honor:
+//! 1. **Scopes:** `opts.scope.{schema, values, metadata}` (and `--schema-only` fast-pathing without full data scans where possible).
+//! 2. **Column filters (`-c` / `--column`):** exact top-level column filtering via [`column_allowed`].
+//! 3. **Typed `--where` predicates:** `COLUMN_GLOB:VALUE` with same-row `AND` semantics across multiple clauses and zero-row skipping when headers/schemas lack matching columns.
+//! 4. **Limits & cancellation:** enforce `opts.max_count` across schema + metadata + value matches, poll `cancel` frequently, and maintain strict `-j 1` vs `-j N` parity without event interleaving.
+//! 5. **Non-fatal errors & `--no-text`:** surface per-file corruption via `Err(DripError::...)` so the caller emits `SearchEvent::Warning`, and wire `is_uncompressed_text` in `model.rs` if applicable.
 
 pub mod arrow_ipc;
+pub mod delimited;
+pub mod jsonl;
 pub mod parquet;
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use arrow_schema::Schema;
+use flate2::read::MultiGzDecoder;
 
 use crate::error::DripError;
 use crate::matcher::{Matcher, SearchQuery};
-use crate::model::{FileStats, Format, SearchEvent};
+use crate::model::{FileStats, Format, SearchEvent, is_gzip_path};
 use crate::text::{column_allowed, contains_text_type};
 
 /// Which parts of each file to search.
@@ -82,6 +95,20 @@ pub fn search_file(
     search_file_cancellable(path, format, &query, opts, &never_cancel, sink)
 }
 
+/// Open `path` as a buffered reader, wrapping in [`MultiGzDecoder`] when the extension is `.gz`.
+pub(crate) fn open_maybe_gzip_bufread(path: &Path) -> Result<Box<dyn BufRead>, DripError> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    if is_gzip_path(path) {
+        Ok(Box::new(BufReader::with_capacity(
+            64 * 1024,
+            MultiGzDecoder::new(reader),
+        )))
+    } else {
+        Ok(Box::new(reader))
+    }
+}
+
 pub(crate) fn search_file_cancellable(
     path: &Path,
     format: Format,
@@ -95,6 +122,13 @@ pub(crate) fn search_file_cancellable(
         Format::ArrowIpc => {
             arrow_ipc::search_arrow_ipc_cancellable(path, query, opts, cancel, sink)
         }
+        Format::Csv => {
+            delimited::search_delimited_cancellable(path, b',', query, opts, cancel, sink)
+        }
+        Format::Tsv => {
+            delimited::search_delimited_cancellable(path, b'\t', query, opts, cancel, sink)
+        }
+        Format::Jsonl => jsonl::search_jsonl_cancellable(path, query, opts, cancel, sink),
     }
 }
 

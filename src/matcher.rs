@@ -169,6 +169,64 @@ impl FieldPredicate {
         }
     }
 
+    /// Match a plain-text (CSV/TSV) cell against this predicate without upfront type inference.
+    pub fn matches_text_cell(&self, cell: &str) -> bool {
+        if self.matches_str(cell) {
+            return true;
+        }
+        if self.string_glob.is_some() {
+            return false;
+        }
+        let trimmed = cell.trim();
+        if trimmed != cell && self.matches_str(trimmed) {
+            return true;
+        }
+        if let Some(target) = self.value_i64
+            && trimmed.parse::<i64>().ok() == Some(target)
+        {
+            return true;
+        }
+        if let Some(target) = self.value_u64
+            && trimmed.parse::<u64>().ok() == Some(target)
+        {
+            return true;
+        }
+        if let Some(target) = self.value_f64
+            && trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .is_some_and(|v| v == target)
+        {
+            return true;
+        }
+        if let Some(target) = self.value_bool {
+            if target && trimmed.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if !target && trimmed.eq_ignore_ascii_case("false") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Match a JSON scalar value against this predicate, returning its string representation on hit.
+    pub fn matches_json_scalar(&self, val: &serde_json::Value) -> Option<String> {
+        match val {
+            serde_json::Value::String(s) => self.matches_str(s).then(|| s.clone()),
+            serde_json::Value::Number(n) => {
+                let matched = n.as_i64().is_some_and(|v| self.value_i64 == Some(v))
+                    || n.as_u64().is_some_and(|v| self.value_u64 == Some(v))
+                    || n.as_f64()
+                        .is_some_and(|v| v.is_finite() && self.value_f64 == Some(v));
+                matched.then(|| n.to_string())
+            }
+            serde_json::Value::Bool(b) => (self.value_bool == Some(*b)).then(|| b.to_string()),
+            _ => None,
+        }
+    }
+
     pub fn value_i64(&self) -> Option<i64> {
         self.value_i64
     }

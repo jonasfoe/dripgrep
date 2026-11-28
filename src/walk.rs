@@ -5,14 +5,14 @@
 //! opt in.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use ignore::{WalkBuilder, WalkState};
 
-use crate::model::Format;
+use crate::model::{Format, is_uncompressed_text};
 
 /// Options controlling recursive file discovery.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,6 +20,11 @@ pub struct WalkOptions {
     pub respect_gitignore: bool,
     pub follow_links: bool,
     pub max_depth: Option<usize>,
+    pub no_text: bool,
+}
+
+fn accepted_format(path: &Path, opts: &WalkOptions) -> Option<Format> {
+    Format::from_path(path).filter(|&fmt| !(opts.no_text && is_uncompressed_text(path, fmt)))
 }
 
 /// A discovered structured data file with format and size metadata.
@@ -46,7 +51,7 @@ pub fn discover_files(paths: &[PathBuf], opts: &WalkOptions) -> Vec<(PathBuf, Fo
 
     for root in paths {
         if root.is_file() {
-            if let Some(format) = Format::from_path(root) {
+            if let Some(format) = accepted_format(root, opts) {
                 results.push((root.clone(), format));
             }
             continue;
@@ -57,7 +62,7 @@ pub fn discover_files(paths: &[PathBuf], opts: &WalkOptions) -> Vec<(PathBuf, Fo
 
         for entry in builder.build().flatten() {
             if entry.file_type().is_some_and(|ft| ft.is_file())
-                && let Some(format) = Format::from_path(entry.path())
+                && let Some(format) = accepted_format(entry.path(), opts)
             {
                 results.push((entry.into_path(), format));
             }
@@ -89,7 +94,7 @@ pub fn discover_files_streaming(
             return;
         }
         if root.is_file() {
-            if let Some(format) = Format::from_path(root) {
+            if let Some(format) = accepted_format(root, opts) {
                 let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
                 if tx
                     .send(DiscoveredFile {
@@ -117,6 +122,7 @@ pub fn discover_files_streaming(
     }
     configure_walk_builder(&mut builder, opts);
     builder.threads(walk_threads.clamp(1, 4));
+    let opts = *opts;
 
     builder.build_parallel().run(|| {
         let tx = tx.clone();
@@ -129,7 +135,7 @@ pub fn discover_files_streaming(
                 return WalkState::Continue;
             };
             if entry.file_type().is_some_and(|ft| ft.is_file())
-                && let Some(format) = Format::from_path(entry.path())
+                && let Some(format) = accepted_format(entry.path(), &opts)
             {
                 let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 if tx

@@ -31,6 +31,14 @@ pub enum DripError {
     #[error("Arrow error: {0}")]
     Arrow(#[from] arrow_schema::ArrowError),
 
+    /// Error reading or parsing a delimited (CSV/TSV) file.
+    #[error("CSV error: {0}")]
+    Csv(#[from] csv::Error),
+
+    /// Error parsing a JSONL/NDJSON record.
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
     /// File extension or header is not a supported format.
     #[error("unsupported format for {0}")]
     UnsupportedFormat(PathBuf),

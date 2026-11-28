@@ -1,0 +1,310 @@
+//! Streaming CSV/TSV (and gzipped `.csv.gz` / `.tsv.gz`) search adapter.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::error::DripError;
+use crate::format::{FileSearchOptions, open_maybe_gzip_bufread};
+use crate::matcher::{FieldPredicate, SearchQuery};
+use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
+use crate::text::column_allowed;
+
+/// Search a CSV or TSV file (plain or `.gz`) sequentially using buffered streaming.
+pub(crate) fn search_delimited_cancellable(
+    path: &Path,
+    delimiter: u8,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    let reader = open_maybe_gzip_bufread(path)?;
+    let mut csv_reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(true)
+        .flexible(true)
+        .buffer_capacity(64 * 1024)
+        .from_reader(reader);
+
+    let byte_headers = csv_reader.byte_headers()?;
+    if byte_headers.is_empty() {
+        return Ok(FileStats::default());
+    }
+
+    let headers: Vec<String> = byte_headers
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let decoded = String::from_utf8_lossy(raw);
+            if idx == 0 {
+                decoded.trim_start_matches('\u{FEFF}').to_owned()
+            } else {
+                decoded.into_owned()
+            }
+        })
+        .collect();
+
+    let mut stats = FileStats::default();
+
+    if let SearchQuery::Pattern(matcher) = query
+        && opts.scope.schema
+    {
+        for col in &headers {
+            if let Some(limit) = opts.max_count
+                && stats.total_matches() >= limit
+            {
+                break;
+            }
+            if !column_allowed(col, &opts.columns) {
+                continue;
+            }
+            let spans = matcher.find_spans(col);
+            if !spans.is_empty() {
+                stats.schema_matches += 1;
+                sink(SearchEvent::Match {
+                    path: path.to_path_buf(),
+                    table: None,
+                    kind: MatchKind::Schema {
+                        column: col.clone(),
+                        field_path: None,
+                        data_type: "Utf8".to_owned(),
+                        spans,
+                    },
+                });
+            }
+        }
+    }
+
+    if !opts.scope.values
+        || cancel.load(Ordering::Relaxed)
+        || opts
+            .max_count
+            .is_some_and(|limit| stats.total_matches() >= limit)
+    {
+        return Ok(stats);
+    }
+
+    let selected_indices: Vec<usize>;
+    let where_col_indices: Vec<Vec<usize>>;
+
+    match query {
+        SearchQuery::Pattern(_) => {
+            selected_indices = headers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, col)| column_allowed(col, &opts.columns).then_some(idx))
+                .collect();
+            where_col_indices = Vec::new();
+            stats.columns_scanned = selected_indices.len();
+            if selected_indices.is_empty() && !opts.columns.is_empty() {
+                return Ok(stats);
+            }
+        }
+        SearchQuery::Where(preds) => {
+            if preds.is_empty() {
+                return Ok(stats);
+            }
+            selected_indices = Vec::new();
+            let mut per_pred = Vec::with_capacity(preds.len());
+            let mut unique_cols = HashSet::new();
+            for pred in preds {
+                let mut cols = Vec::new();
+                for (idx, header) in headers.iter().enumerate() {
+                    if column_allowed(header, &opts.columns) && pred.matches_column(header) {
+                        cols.push(idx);
+                        unique_cols.insert(idx);
+                    }
+                }
+                if cols.is_empty() {
+                    // Header lacks any column matching this predicate: skip row scan.
+                    return Ok(stats);
+                }
+                per_pred.push(cols);
+            }
+            stats.columns_scanned = unique_cols.len();
+            where_col_indices = per_pred;
+        }
+    }
+
+    let mut record = csv::ByteRecord::new();
+    let mut row_idx = 0u64;
+
+    while csv_reader.read_byte_record(&mut record)? {
+        if (row_idx & 1023) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(limit) = opts.max_count
+            && stats.total_matches() >= limit
+        {
+            break;
+        }
+
+        match query {
+            SearchQuery::Pattern(matcher) => {
+                for &col_idx in &selected_indices {
+                    if let Some(limit) = opts.max_count
+                        && stats.total_matches() >= limit
+                    {
+                        break;
+                    }
+                    let Some(raw) = record.get(col_idx) else {
+                        continue;
+                    };
+                    let val = String::from_utf8_lossy(raw);
+                    let spans = matcher.find_spans(&val);
+                    if !spans.is_empty() {
+                        stats.value_matches += 1;
+                        sink(SearchEvent::Match {
+                            path: path.to_path_buf(),
+                            table: None,
+                            kind: MatchKind::Value {
+                                row: row_idx,
+                                column: headers[col_idx].clone(),
+                                field_path: None,
+                                value: val.into_owned(),
+                                spans,
+                            },
+                        });
+                    }
+                }
+
+                // Flexible/ragged rows with more fields than header columns (only when no -c filter).
+                if opts.columns.is_empty() && record.len() > headers.len() {
+                    for extra_idx in headers.len()..record.len() {
+                        if let Some(limit) = opts.max_count
+                            && stats.total_matches() >= limit
+                        {
+                            break;
+                        }
+                        let raw = &record[extra_idx];
+                        let val = String::from_utf8_lossy(raw);
+                        let spans = matcher.find_spans(&val);
+                        if !spans.is_empty() {
+                            stats.value_matches += 1;
+                            sink(SearchEvent::Match {
+                                path: path.to_path_buf(),
+                                table: None,
+                                kind: MatchKind::Value {
+                                    row: row_idx,
+                                    column: format!("column_{extra_idx}"),
+                                    field_path: None,
+                                    value: val.into_owned(),
+                                    spans,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            SearchQuery::Where(preds) => {
+                stats.value_matches += eval_where_row(
+                    path,
+                    row_idx,
+                    &headers,
+                    &record,
+                    preds,
+                    &where_col_indices,
+                    opts.max_count.map(|l| l.saturating_sub(stats.total_matches())),
+                    sink,
+                );
+            }
+        }
+
+        row_idx += 1;
+        stats.rows_scanned = row_idx;
+    }
+
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_where_row(
+    path: &Path,
+    row_idx: u64,
+    headers: &[String],
+    record: &csv::ByteRecord,
+    preds: &[FieldPredicate],
+    where_col_indices: &[Vec<usize>],
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
+    if remaining == Some(0) {
+        return 0;
+    }
+
+    if preds.len() == 1 {
+        let pred = &preds[0];
+        let mut emitted = 0u64;
+        for &col_idx in &where_col_indices[0] {
+            if let Some(limit) = remaining
+                && emitted >= limit
+            {
+                break;
+            }
+            let Some(raw) = record.get(col_idx) else {
+                continue;
+            };
+            let val = String::from_utf8_lossy(raw);
+            if pred.matches_text_cell(&val) {
+                emitted += 1;
+                let value = val.into_owned();
+                let len = value.len();
+                sink(SearchEvent::Match {
+                    path: path.to_path_buf(),
+                    table: None,
+                    kind: MatchKind::Value {
+                        row: row_idx,
+                        column: headers[col_idx].clone(),
+                        field_path: None,
+                        value,
+                        spans: vec![MatchSpan { start: 0, end: len }],
+                    },
+                });
+            }
+        }
+        return emitted;
+    }
+
+    // Multiple --where clauses: every predicate must match at least one cell on this row.
+    let mut row_hits: Vec<(usize, String)> = Vec::new();
+    for (pred, cols) in preds.iter().zip(where_col_indices.iter()) {
+        let mut pred_hit = false;
+        for &col_idx in cols {
+            let Some(raw) = record.get(col_idx) else {
+                continue;
+            };
+            let val = String::from_utf8_lossy(raw);
+            if pred.matches_text_cell(&val) {
+                pred_hit = true;
+                row_hits.push((col_idx, val.into_owned()));
+            }
+        }
+        if !pred_hit {
+            return 0;
+        }
+    }
+
+    let mut emitted = 0u64;
+    for (col_idx, value) in row_hits {
+        if let Some(limit) = remaining
+            && emitted >= limit
+        {
+            break;
+        }
+        emitted += 1;
+        let len = value.len();
+        sink(SearchEvent::Match {
+            path: path.to_path_buf(),
+            table: None,
+            kind: MatchKind::Value {
+                row: row_idx,
+                column: headers[col_idx].clone(),
+                field_path: None,
+                value,
+                spans: vec![MatchSpan { start: 0, end: len }],
+            },
+        });
+    }
+    emitted
+}

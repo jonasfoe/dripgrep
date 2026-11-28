@@ -51,7 +51,7 @@ pub fn column_allowed(column_name: &str, column_filter: &[String]) -> bool {
     column_filter.is_empty() || column_filter.iter().any(|c| c == column_name)
 }
 
-fn join_field_path(prefix: &str, segment: &str) -> String {
+pub(crate) fn join_field_path(prefix: &str, segment: &str) -> String {
     if prefix.is_empty() {
         segment.to_owned()
     } else if segment.starts_with('[') {
@@ -61,7 +61,7 @@ fn join_field_path(prefix: &str, segment: &str) -> String {
     }
 }
 
-fn format_full_column_path(column: &str, field_path: Option<&str>) -> String {
+pub(crate) fn format_full_column_path(column: &str, field_path: Option<&str>) -> String {
     match field_path {
         None | Some("") => column.to_owned(),
         Some(fp) if fp.starts_with('[') => format!("{column}{fp}"),
