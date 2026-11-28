@@ -35,7 +35,7 @@ cargo run --release --bin dg -- "email" ./testdata
 ## Current Scope
 
 - **Formats:** Apache Parquet (`.parquet`) and Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`)
-- **Search targets:** Schema column and nested `Struct` field names (`field_path`), file/container metadata (`key`/`value`), and UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, and `Dictionary<_, Utf8|LargeUtf8|Utf8View>`) both top-level and inside nested `Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, and `Map` columns
+- **Search targets:** Schema column and nested `Struct` field names (`field_path`), file/container metadata (`key`/`value`), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`) top-level and inside nested `Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, and `Map` columns, plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, and strings across nested/flat columns with schema-header file skipping)
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
 - **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
 - **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in)
@@ -57,6 +57,12 @@ dg --schema-only "first_name" ./testdata
 
 # Metadata-only search (Parquet/Arrow key-value metadata, no row scan)
 dg --metadata-only "author" ./testdata
+
+# Typed column:value trace across mixed types (skips files lacking matching columns)
+dg --where "user_id*:1000" ./testdata
+
+# Repeatable --where predicates (ANDed on the same row)
+dg --where "user_id*:1000" --where "status:failed" ./testdata
 
 # Streaming NDJSON output capped at 5 matches per file
 dg --json -m 5 "gmail" ./testdata
@@ -104,6 +110,7 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--schema-only` | Search column/nested field names only (skip cell values and metadata) |
 | `--values-only` | Search text cell values only (skip schema and metadata) |
 | `--metadata-only` | Search file/container metadata entries only (skip schema and values) |
+| `--where <COL:VALUE>` | Typed `COLUMN_GLOB:VALUE` predicate (repeatable, ANDed per row; skips `PATTERN`) |
 | `-c`, `--column <NAME>` | Restrict search to column `NAME` (repeatable) |
 | `-m`, `--max-count <N>` | Stop searching a file after `N` matches |
 | `--heading` | Group matches under file paths (default on a TTY) |

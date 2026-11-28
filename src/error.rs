@@ -11,6 +11,14 @@ pub enum DripError {
     #[error("invalid regex pattern: {0}")]
     Regex(#[from] regex::Error),
 
+    /// Invalid `--where` column:value predicate.
+    #[error("invalid --where predicate: {0}")]
+    InvalidWhere(String),
+
+    /// Failed to compile a glob pattern.
+    #[error("glob pattern error: {0}")]
+    Glob(#[from] globset::Error),
+
     /// Underlying filesystem I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

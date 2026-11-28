@@ -388,6 +388,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "clap",
+ "globset",
  "ignore",
  "parquet",
  "regex",

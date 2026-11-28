@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
-use crate::matcher::{Matcher, MatcherOptions};
+use crate::matcher::{FieldPredicate, Matcher, MatcherOptions, SearchQuery};
 use crate::model::{Format, SearchEvent, SearchSummary};
 use crate::scheduler::{effective_threads, run_parallel_search};
 use crate::walk::{WalkOptions, discover_files};
@@ -26,8 +26,10 @@ use crate::walk::{WalkOptions, discover_files};
 /// High-level configuration for running a search across files and directories.
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
-    /// Regex or literal pattern string.
+    /// Regex or literal pattern string (unused when `where_clauses` is non-empty).
     pub pattern: String,
+    /// Optional `COLUMN_GLOB:VALUE` typed predicates (`AND` semantics per row).
+    pub where_clauses: Vec<String>,
     /// Paths to search (files and/or directories).
     pub paths: Vec<PathBuf>,
     /// Pattern matching options.
@@ -49,6 +51,22 @@ impl SearchConfig {
     pub fn new(pattern: impl Into<String>, paths: Vec<PathBuf>) -> Self {
         Self {
             pattern: pattern.into(),
+            where_clauses: Vec::new(),
+            paths,
+            matcher: MatcherOptions::default(),
+            walk: WalkOptions::default(),
+            scope: SearchScope::default(),
+            columns: Vec::new(),
+            max_count: None,
+            threads: 0,
+        }
+    }
+
+    /// Create a configuration searching `paths` using typed `COLUMN_GLOB:VALUE` predicates.
+    pub fn new_where(where_clauses: Vec<String>, paths: Vec<PathBuf>) -> Self {
+        Self {
+            pattern: String::new(),
+            where_clauses,
             paths,
             matcher: MatcherOptions::default(),
             walk: WalkOptions::default(),
@@ -63,7 +81,7 @@ impl SearchConfig {
 fn run_single_file_cancellable(
     path: &Path,
     format: Format,
-    matcher: &Matcher,
+    query: &SearchQuery,
     file_opts: &FileSearchOptions,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
@@ -79,7 +97,7 @@ fn run_single_file_cancellable(
     }
 
     let mut cancelled_by_sink = false;
-    let res = search_file_cancellable(path, format, matcher, file_opts, cancel, &mut |ev| {
+    let res = search_file_cancellable(path, format, query, file_opts, cancel, &mut |ev| {
         if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -144,7 +162,16 @@ pub fn search_paths_cancellable(
     cancel: Arc<AtomicBool>,
     sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
 ) -> Result<SearchSummary, DripError> {
-    let matcher = Matcher::new(&config.pattern, config.matcher)?;
+    let query = if config.where_clauses.is_empty() {
+        SearchQuery::Pattern(Matcher::new(&config.pattern, config.matcher)?)
+    } else {
+        let preds = config
+            .where_clauses
+            .iter()
+            .map(|spec| FieldPredicate::parse(spec, config.matcher))
+            .collect::<Result<Vec<_>, _>>()?;
+        SearchQuery::Where(preds)
+    };
     let threads = effective_threads(config.threads);
     let file_opts = FileSearchOptions {
         scope: config.scope,
@@ -165,7 +192,7 @@ pub fn search_paths_cancellable(
             }
             summary.files_searched += 1;
             let (matches, warned) =
-                run_single_file_cancellable(&path, format, &matcher, &file_opts, &cancel, sink);
+                run_single_file_cancellable(&path, format, &query, &file_opts, &cancel, sink);
             summary.total_matches += matches;
             if warned {
                 summary.warnings += 1;
@@ -177,5 +204,5 @@ pub fn search_paths_cancellable(
         return Ok(summary);
     }
 
-    run_parallel_search(config, &matcher, &file_opts, threads, &cancel, sink)
+    run_parallel_search(config, &query, &file_opts, threads, &cancel, sink)
 }

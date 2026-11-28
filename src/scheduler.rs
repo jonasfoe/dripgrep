@@ -17,7 +17,7 @@ use crate::format::arrow_ipc::search_arrow_ipc_cancellable;
 use crate::format::parquet::{
     ParquetPlan, RowGroupResult, prepare_parquet, scan_parquet_row_group,
 };
-use crate::matcher::Matcher;
+use crate::matcher::SearchQuery;
 use crate::model::{EngineClass, FileStats, Format, SearchEvent, SearchSummary};
 use crate::walk::{DiscoveredFile, discover_files_streaming};
 
@@ -425,7 +425,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
 fn process_open_file(
     file_id: u64,
     file: DiscoveredFile,
-    matcher: &Matcher,
+    query: &SearchQuery,
     file_opts: &FileSearchOptions,
     queue: &WorkQueue,
     budget: &EngineBudget,
@@ -438,7 +438,7 @@ fn process_open_file(
     };
 
     match file.format {
-        Format::Parquet => match prepare_parquet(&file.path, matcher, file_opts, cancel) {
+        Format::Parquet => match prepare_parquet(&file.path, query, file_opts, cancel) {
             Ok(ParquetPlan::Completed {
                 events: inner_events,
                 stats,
@@ -516,7 +516,7 @@ fn process_open_file(
         },
         Format::ArrowIpc => {
             let mut match_events = Vec::new();
-            match search_arrow_ipc_cancellable(&file.path, matcher, file_opts, cancel, &mut |ev| {
+            match search_arrow_ipc_cancellable(&file.path, query, file_opts, cancel, &mut |ev| {
                 match_events.push(ev)
             }) {
                 Ok(stats) => {
@@ -559,7 +559,7 @@ fn process_open_file(
 /// parallel discovery -> deduplicating priority dispatcher -> fixed worker pool.
 pub(crate) fn run_parallel_search(
     config: &SearchConfig,
-    matcher: &Matcher,
+    query: &SearchQuery,
     file_opts: &FileSearchOptions,
     worker_threads: usize,
     cancel: &Arc<AtomicBool>,
@@ -640,7 +640,7 @@ pub(crate) fn run_parallel_search(
                         WorkItem::OpenFile { file_id, file } => process_open_file(
                             file_id,
                             file,
-                            matcher,
+                            query,
                             file_opts,
                             queue_ref,
                             budget_ref,
@@ -658,7 +658,7 @@ pub(crate) fn run_parallel_search(
                                 &coordinator.text_indices,
                                 rg_idx,
                                 row_offset,
-                                matcher,
+                                query,
                                 file_opts,
                                 &coordinator.matched,
                                 &worker_cancel,

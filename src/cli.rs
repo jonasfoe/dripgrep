@@ -21,15 +21,17 @@ use crate::walk::WalkOptions;
 #[command(
     name = "dripgrep",
     version,
-    about = "ripgrep-class search for structured columnar data — dripping with speed."
+    about = "ripgrep-class search for structured columnar data — dripping with speed.",
+    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]..."
 )]
 pub struct Cli {
-    /// Regular expression (or literal string with -F) to search for.
-    pub pattern: String,
+    /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
+    #[arg(long = "where", value_name = "COL:VALUE")]
+    pub where_clauses: Vec<String>,
 
-    /// Files or directories to search (defaults to current directory).
-    #[arg(default_value = ".")]
-    pub paths: Vec<PathBuf>,
+    /// Regular expression (or literal string with -F) followed by optional paths (or paths only with --where).
+    #[arg(value_name = "PATTERN_OR_PATH")]
+    pub args: Vec<String>,
 
     /// Case-insensitive search.
     #[arg(short = 'i', long)]
@@ -97,9 +99,29 @@ impl Cli {
             SearchScope::default()
         };
 
+        let (pattern, paths) = if self.where_clauses.is_empty() {
+            let mut it = self.args.into_iter();
+            let pattern = it.next().unwrap_or_default();
+            let rest: Vec<PathBuf> = it.map(PathBuf::from).collect();
+            let paths = if rest.is_empty() {
+                vec![PathBuf::from(".")]
+            } else {
+                rest
+            };
+            (pattern, paths)
+        } else {
+            let paths = if self.args.is_empty() {
+                vec![PathBuf::from(".")]
+            } else {
+                self.args.into_iter().map(PathBuf::from).collect()
+            };
+            (String::new(), paths)
+        };
+
         SearchConfig {
-            pattern: self.pattern,
-            paths: self.paths,
+            pattern,
+            where_clauses: self.where_clauses,
+            paths,
             matcher: MatcherOptions {
                 ignore_case: self.ignore_case,
                 smart_case: self.smart_case,
@@ -121,6 +143,10 @@ impl Cli {
 /// `0` if matches were found, `1` if no matches were found, `2` on error.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    if cli.where_clauses.is_empty() && cli.args.is_empty() {
+        eprintln!("dripgrep: missing search <PATTERN> (or specify --where <COL:VALUE>)");
+        return ExitCode::from(2);
+    }
     let output_format = if cli.json {
         OutputFormat::Json
     } else {

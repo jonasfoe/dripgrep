@@ -11,9 +11,12 @@ use arrow_schema::{ArrowError, SchemaRef};
 
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, select_text_column_indices};
-use crate::matcher::Matcher;
+use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
-use crate::text::{search_metadata, search_record_batch, search_schema};
+use crate::text::{
+    search_metadata, search_record_batch, search_record_batch_where, search_schema,
+    select_where_column_indices,
+};
 
 enum IpcReader {
     File(FileReader<File>),
@@ -62,12 +65,13 @@ pub fn search_arrow_ipc(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let never_cancel = AtomicBool::new(false);
-    search_arrow_ipc_cancellable(path, matcher, opts, &never_cancel, sink)
+    let query = SearchQuery::Pattern(matcher.clone());
+    search_arrow_ipc_cancellable(path, &query, opts, &never_cancel, sink)
 }
 
 pub(crate) fn search_arrow_ipc_cancellable(
     path: &Path,
-    matcher: &Matcher,
+    query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
@@ -77,24 +81,26 @@ pub(crate) fn search_arrow_ipc_cancellable(
 
     let mut stats = FileStats::default();
 
-    if opts.scope.schema {
-        stats.schema_matches =
-            search_schema(path, &schema, matcher, &opts.columns, opts.max_count, sink);
-    }
+    if let SearchQuery::Pattern(matcher) = query {
+        if opts.scope.schema {
+            stats.schema_matches =
+                search_schema(path, &schema, matcher, &opts.columns, opts.max_count, sink);
+        }
 
-    if opts.scope.metadata && opts.columns.is_empty() {
-        let remaining = opts
-            .max_count
-            .map(|limit| limit.saturating_sub(stats.schema_matches));
-        if remaining != Some(0) && !schema.metadata().is_empty() {
-            let mut entries: Vec<(&str, &str)> = schema
-                .metadata()
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            stats.metadata_matches =
-                search_metadata(path, entries.into_iter(), matcher, remaining, sink);
+        if opts.scope.metadata && opts.columns.is_empty() {
+            let remaining = opts
+                .max_count
+                .map(|limit| limit.saturating_sub(stats.schema_matches));
+            if remaining != Some(0) && !schema.metadata().is_empty() {
+                let mut entries: Vec<(&str, &str)> = schema
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                stats.metadata_matches =
+                    search_metadata(path, entries.into_iter(), matcher, remaining, sink);
+            }
         }
     }
 
@@ -108,13 +114,21 @@ pub(crate) fn search_arrow_ipc_cancellable(
         return Ok(stats);
     }
 
-    let text_indices = select_text_column_indices(&schema, &opts.columns);
-    stats.columns_scanned = text_indices.len();
-    if text_indices.is_empty() {
+    let col_indices = match query {
+        SearchQuery::Pattern(_) => select_text_column_indices(&schema, &opts.columns),
+        SearchQuery::Where(preds) => {
+            match select_where_column_indices(&schema, preds, &opts.columns) {
+                Some(indices) => indices,
+                None => return Ok(stats),
+            }
+        }
+    };
+    stats.columns_scanned = col_indices.len();
+    if col_indices.is_empty() {
         return Ok(stats);
     }
 
-    let projected = IpcReader::open(path, Some(text_indices))?;
+    let projected = IpcReader::open(path, Some(col_indices))?;
     let mut row_offset = 0u64;
 
     for batch_res in projected {
@@ -127,15 +141,26 @@ pub(crate) fn search_arrow_ipc_cancellable(
             .max_count
             .map(|limit| limit.saturating_sub(stats.total_matches()));
 
-        stats.value_matches += search_record_batch(
-            path,
-            &batch,
-            row_offset,
-            matcher,
-            &opts.columns,
-            remaining,
-            sink,
-        );
+        stats.value_matches += match query {
+            SearchQuery::Pattern(matcher) => search_record_batch(
+                path,
+                &batch,
+                row_offset,
+                matcher,
+                &opts.columns,
+                remaining,
+                sink,
+            ),
+            SearchQuery::Where(preds) => search_record_batch_where(
+                path,
+                &batch,
+                row_offset,
+                preds,
+                &opts.columns,
+                remaining,
+                sink,
+            ),
+        };
 
         row_offset += batch_rows;
         stats.rows_scanned = row_offset;

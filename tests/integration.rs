@@ -1012,3 +1012,192 @@ fn nested_null_masking_and_file_metadata_search() {
     assert!(rendered.contains(&format!("{}:0:address.city: Berlin", pq_path.display())));
     assert!(rendered.contains(&format!("{}:1:tags[].name: BobTag", pq_path.display())));
 }
+
+#[test]
+fn where_predicates_support_typed_globs_mixed_types_and_same_row_and() {
+    use arrow_array::BooleanArray;
+    use arrow_array::builder::{StringBuilder, StructBuilder};
+    use arrow_schema::Fields;
+
+    let dir = tempdir().unwrap();
+
+    // File A: Int64 `user_id`, Utf8 `status`, Utf8 `go_id`, nested Struct `payload.user_id`
+    let payload_fields: Fields = vec![Field::new("user_id", DataType::Int64, false)].into();
+    let mut sb = StructBuilder::new(
+        payload_fields.clone(),
+        vec![Box::new(arrow_array::builder::Int64Builder::new())],
+    );
+    for uid in [1000i64, 10005, 1000] {
+        sb.field_builder::<arrow_array::builder::Int64Builder>(0)
+            .unwrap()
+            .append_value(uid);
+        sb.append(true);
+    }
+
+    let schema_a = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("status", DataType::Utf8, false),
+        Field::new("active", DataType::Boolean, false),
+        Field::new("go_id", DataType::Utf8, false),
+        Field::new("payload", DataType::Struct(payload_fields), false),
+    ]));
+    let batch_a = RecordBatch::try_new(
+        schema_a,
+        vec![
+            Arc::new(Int64Array::from(vec![1000, 10005, 1000])),
+            Arc::new(StringArray::from(vec!["ok", "failed", "failed"])),
+            Arc::new(BooleanArray::from(vec![true, false, true])),
+            Arc::new(StringArray::from(vec![
+                "GO:0008150",
+                "GO:0003674",
+                "GO:0008150",
+            ])),
+            Arc::new(sb.finish()),
+        ],
+    )
+    .unwrap();
+    let path_a = dir.path().join("users_int.parquet");
+    write_parquet(&path_a, &batch_a);
+
+    // File B: String `user_id_foreign` (mixed type foreign key!)
+    let schema_b = Arc::new(Schema::new(vec![Field::new(
+        "user_id_foreign",
+        DataType::Utf8,
+        false,
+    )]));
+    let batch_b = RecordBatch::try_new(
+        schema_b,
+        vec![Arc::new(StringArray::from(vec!["1000", "10005", "21000"]))],
+    )
+    .unwrap();
+    let path_b = dir.path().join("events_str.parquet");
+    write_parquet(&path_b, &batch_b);
+
+    // File C: Unrelated schema (must be skipped with rows_scanned == 0)
+    let schema_c = Arc::new(Schema::new(vec![Field::new(
+        "other_col",
+        DataType::Utf8,
+        false,
+    )]));
+    let mut sb_c = StringBuilder::new();
+    sb_c.append_value("1000");
+    let batch_c = RecordBatch::try_new(schema_c, vec![Arc::new(sb_c.finish())]).unwrap();
+    let path_c = dir.path().join("unrelated.parquet");
+    write_parquet(&path_c, &batch_c);
+
+    // 1. `user_id*:1000` finds Int64 in File A (rows 0, 2) AND Utf8 in File B (row 0), skips 10005 and File C
+    let cfg = SearchConfig::new_where(vec!["user_id*:1000".to_owned()], vec![dir.path().to_path_buf()]);
+    let events = collect_events(&cfg);
+    let hits: Vec<(PathBuf, u64, String, String)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                path,
+                kind:
+                    MatchKind::Value {
+                        row, column, value, ..
+                    },
+                ..
+            } => Some((path.clone(), *row, column.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().any(|(p, r, c, v)| p == &path_a && *r == 0 && c == "user_id" && v == "1000"));
+    assert!(hits.iter().any(|(p, r, c, v)| p == &path_a && *r == 2 && c == "user_id" && v == "1000"));
+    assert!(hits.iter().any(|(p, r, c, v)| p == &path_b && *r == 0 && c == "user_id_foreign" && v == "1000"));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::End { path, stats } if path == &path_c && stats.rows_scanned == 0
+    )));
+
+    // 2. Nested struct glob `*user_id*:1000` matches `payload.user_id` too
+    let nested_cfg = SearchConfig::new_where(vec!["*user_id*:1000".to_owned()], vec![path_a.clone()]);
+    let nested_events = collect_events(&nested_cfg);
+    assert!(nested_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if column == "payload" && field_path.as_deref() == Some("user_id") && value == "1000"
+    )));
+
+    // 3. Repeatable --where ANDs predicates on the same row: row 2 has user_id=1000 AND status=failed
+    let and_cfg = SearchConfig::new_where(
+        vec!["user_id*:1000".to_owned(), "status:FAILED".to_owned()],
+        vec![dir.path().to_path_buf()],
+    );
+    let mut and_case_cfg = and_cfg;
+    and_case_cfg.matcher.ignore_case = true;
+    let and_events = collect_events(&and_case_cfg);
+    let and_rows: Vec<(u64, String)> = and_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { row, column, .. },
+                ..
+            } => Some((*row, column.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        and_rows,
+        vec![(2, "user_id".to_owned()), (2, "status".to_owned())]
+    );
+
+    // 4. Value containing `:` (GO:0008150) + Boolean predicate
+    let colon_cfg = SearchConfig::new_where(
+        vec!["go_id*:GO:0008150".to_owned(), "active:true".to_owned()],
+        vec![path_a],
+    );
+    let colon_summary = search_paths(&colon_cfg, &mut |_| {}).unwrap();
+    assert_eq!(colon_summary.total_matches, 4); // rows 0 and 2, 2 columns each
+}
+
+#[test]
+fn cli_where_flag_searches_testdata_and_rejects_malformed_spec() {
+    let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("testdata");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "--where", "id:42", "--"])
+        .arg(&testdata)
+        .output()
+        .expect("run dripgrep --where");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["type"] == "match"
+            && e["kind"] == "value"
+            && e["column"] == "id"
+            && e["value"] == "42"
+            && e["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("userdata1.parquet"))
+    }));
+    // Files without `id` (like nested_lists.snappy.parquet) must have rows_scanned == 0
+    assert!(events.iter().any(|e| {
+        e["type"] == "end"
+            && e["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("nested_lists.snappy.parquet"))
+            && e["stats"]["rows_scanned"] == 0
+    }));
+
+    // Malformed --where missing `:` exits with code 2
+    let bad = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--where", "missing_colon"])
+        .arg(&testdata)
+        .output()
+        .expect("run malformed --where");
+    assert_eq!(bad.status.code(), Some(2));
+}

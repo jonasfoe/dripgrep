@@ -13,9 +13,12 @@ use parquet::arrow::arrow_reader::{
 
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, select_text_column_indices};
-use crate::matcher::Matcher;
+use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
-use crate::text::{search_metadata, search_record_batch, search_schema};
+use crate::text::{
+    search_metadata, search_record_batch, search_record_batch_where, search_schema,
+    select_where_column_indices,
+};
 
 #[derive(Default)]
 pub(crate) struct RowGroupResult {
@@ -95,12 +98,13 @@ pub fn search_parquet(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let never_cancel = AtomicBool::new(false);
-    search_parquet_cancellable(path, matcher, opts, &never_cancel, sink)
+    let query = SearchQuery::Pattern(matcher.clone());
+    search_parquet_cancellable(path, &query, opts, &never_cancel, sink)
 }
 
 pub(crate) fn search_parquet_cancellable(
     path: &Path,
-    matcher: &Matcher,
+    query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
@@ -110,7 +114,9 @@ pub(crate) fn search_parquet_cancellable(
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
-    search_parquet_headers(path, &reader_meta, matcher, opts, &mut stats, sink);
+    if let SearchQuery::Pattern(matcher) = query {
+        search_parquet_headers(path, &reader_meta, matcher, opts, &mut stats, sink);
+    }
 
     if !opts.scope.values
         || cancel.load(Ordering::Relaxed)
@@ -121,9 +127,17 @@ pub(crate) fn search_parquet_cancellable(
         return Ok(stats);
     }
 
-    let text_indices = select_text_column_indices(arrow_schema, &opts.columns);
-    stats.columns_scanned = text_indices.len();
-    if text_indices.is_empty() {
+    let col_indices = match query {
+        SearchQuery::Pattern(_) => select_text_column_indices(arrow_schema, &opts.columns),
+        SearchQuery::Where(preds) => {
+            match select_where_column_indices(arrow_schema, preds, &opts.columns) {
+                Some(indices) => indices,
+                None => return Ok(stats),
+            }
+        }
+    };
+    stats.columns_scanned = col_indices.len();
+    if col_indices.is_empty() {
         return Ok(stats);
     }
 
@@ -131,8 +145,8 @@ pub(crate) fn search_parquet_cancellable(
         path,
         file,
         reader_meta,
-        &text_indices,
-        matcher,
+        &col_indices,
+        query,
         opts,
         stats,
         cancel,
@@ -143,7 +157,7 @@ pub(crate) fn search_parquet_cancellable(
 /// Parse Parquet metadata once and either complete inline or prepare row-group fan-out.
 pub(crate) fn prepare_parquet(
     path: &Path,
-    matcher: &Matcher,
+    query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
 ) -> Result<ParquetPlan, DripError> {
@@ -153,14 +167,16 @@ pub(crate) fn prepare_parquet(
 
     let mut stats = FileStats::default();
     let mut header_events = Vec::new();
-    search_parquet_headers(
-        path,
-        &reader_meta,
-        matcher,
-        opts,
-        &mut stats,
-        &mut |ev| header_events.push(ev),
-    );
+    if let SearchQuery::Pattern(matcher) = query {
+        search_parquet_headers(
+            path,
+            &reader_meta,
+            matcher,
+            opts,
+            &mut stats,
+            &mut |ev| header_events.push(ev),
+        );
+    }
 
     if !opts.scope.values
         || cancel.load(Ordering::Relaxed)
@@ -174,9 +190,22 @@ pub(crate) fn prepare_parquet(
         });
     }
 
-    let text_indices = select_text_column_indices(arrow_schema, &opts.columns);
-    stats.columns_scanned = text_indices.len();
-    if text_indices.is_empty() {
+    let col_indices = match query {
+        SearchQuery::Pattern(_) => select_text_column_indices(arrow_schema, &opts.columns),
+        SearchQuery::Where(preds) => {
+            match select_where_column_indices(arrow_schema, preds, &opts.columns) {
+                Some(indices) => indices,
+                None => {
+                    return Ok(ParquetPlan::Completed {
+                        events: header_events,
+                        stats,
+                    });
+                }
+            }
+        }
+    };
+    stats.columns_scanned = col_indices.len();
+    if col_indices.is_empty() {
         return Ok(ParquetPlan::Completed {
             events: header_events,
             stats,
@@ -190,8 +219,8 @@ pub(crate) fn prepare_parquet(
             path,
             file,
             reader_meta,
-            &text_indices,
-            matcher,
+            &col_indices,
+            query,
             opts,
             stats,
             cancel,
@@ -215,7 +244,7 @@ pub(crate) fn prepare_parquet(
 
     Ok(ParquetPlan::FanOut {
         metadata: reader_meta,
-        text_indices: Arc::from(text_indices),
+        text_indices: Arc::from(col_indices),
         header_events,
         schema_matches: stats.schema_matches,
         metadata_matches: stats.metadata_matches,
@@ -232,7 +261,7 @@ pub(crate) fn scan_parquet_row_group(
     text_indices: &[usize],
     rg_idx: usize,
     rg_row_offset: u64,
-    matcher: &Matcher,
+    query: &SearchQuery,
     opts: &FileSearchOptions,
     matched: &AtomicU64,
     cancel: &AtomicBool,
@@ -271,15 +300,26 @@ pub(crate) fn scan_parquet_row_group(
         let batch_rows = batch.num_rows() as u64;
         let remaining = opts.max_count.map(|limit| limit.saturating_sub(current));
 
-        let batch_matches = search_record_batch(
-            path,
-            &batch,
-            local_row_offset,
-            matcher,
-            &opts.columns,
-            remaining,
-            &mut |ev| rg_res.events.push(ev),
-        );
+        let batch_matches = match query {
+            SearchQuery::Pattern(matcher) => search_record_batch(
+                path,
+                &batch,
+                local_row_offset,
+                matcher,
+                &opts.columns,
+                remaining,
+                &mut |ev| rg_res.events.push(ev),
+            ),
+            SearchQuery::Where(preds) => search_record_batch_where(
+                path,
+                &batch,
+                local_row_offset,
+                preds,
+                &opts.columns,
+                remaining,
+                &mut |ev| rg_res.events.push(ev),
+            ),
+        };
 
         matched.fetch_add(batch_matches, Ordering::Relaxed);
         local_row_offset += batch_rows;
@@ -295,7 +335,7 @@ fn scan_parquet_sequential(
     file: File,
     reader_meta: ArrowReaderMetadata,
     text_indices: &[usize],
-    matcher: &Matcher,
+    query: &SearchQuery,
     opts: &FileSearchOptions,
     mut stats: FileStats,
     cancel: &AtomicBool,
@@ -316,15 +356,26 @@ fn scan_parquet_sequential(
             .max_count
             .map(|limit| limit.saturating_sub(stats.total_matches()));
 
-        stats.value_matches += search_record_batch(
-            path,
-            &batch,
-            row_offset,
-            matcher,
-            &opts.columns,
-            remaining,
-            sink,
-        );
+        stats.value_matches += match query {
+            SearchQuery::Pattern(matcher) => search_record_batch(
+                path,
+                &batch,
+                row_offset,
+                matcher,
+                &opts.columns,
+                remaining,
+                sink,
+            ),
+            SearchQuery::Where(preds) => search_record_batch_where(
+                path,
+                &batch,
+                row_offset,
+                preds,
+                &opts.columns,
+                remaining,
+                sink,
+            ),
+        };
 
         row_offset += batch_rows;
         stats.rows_scanned = row_offset;

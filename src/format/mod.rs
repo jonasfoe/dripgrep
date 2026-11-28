@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use arrow_schema::Schema;
 
 use crate::error::DripError;
-use crate::matcher::Matcher;
+use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, Format, SearchEvent};
 use crate::text::{column_allowed, contains_text_type};
 
@@ -78,21 +78,22 @@ pub fn search_file(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let never_cancel = AtomicBool::new(false);
-    search_file_cancellable(path, format, matcher, opts, &never_cancel, sink)
+    let query = SearchQuery::Pattern(matcher.clone());
+    search_file_cancellable(path, format, &query, opts, &never_cancel, sink)
 }
 
 pub(crate) fn search_file_cancellable(
     path: &Path,
     format: Format,
-    matcher: &Matcher,
+    query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     match format {
-        Format::Parquet => parquet::search_parquet_cancellable(path, matcher, opts, cancel, sink),
+        Format::Parquet => parquet::search_parquet_cancellable(path, query, opts, cancel, sink),
         Format::ArrowIpc => {
-            arrow_ipc::search_arrow_ipc_cancellable(path, matcher, opts, cancel, sink)
+            arrow_ipc::search_arrow_ipc_cancellable(path, query, opts, cancel, sink)
         }
     }
 }
