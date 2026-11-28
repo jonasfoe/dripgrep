@@ -1546,7 +1546,18 @@ fn type_list_and_type_filters_with_default_excluded_json() {
     assert!(list_json.status.success());
     let specs: Vec<Value> = serde_json::from_slice(&list_json.stdout).expect("valid JSON array");
     let ids: Vec<&str> = specs.iter().filter_map(|s| s["id"].as_str()).collect();
-    assert_eq!(ids, vec!["parquet", "arrow_ipc", "csv", "tsv", "jsonl", "json"]);
+    assert_eq!(
+        ids,
+        vec![
+            "parquet",
+            "arrow_ipc",
+            "csv",
+            "tsv",
+            "jsonl",
+            "json",
+            "sqlite"
+        ]
+    );
     assert_eq!(
         specs.iter().find(|s| s["id"] == "json").unwrap()["defaultEnabled"],
         false
@@ -1666,4 +1677,162 @@ fn type_list_and_type_filters_with_default_excluded_json() {
         .output()
         .expect("unknown -t");
     assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[test]
+fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
+    use rusqlite::Connection;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Multi-table `.sqlite` file with text, integers, floats, 0/1 bools, and BLOBs
+    let sqlite_path = dir.path().join("app.sqlite");
+    {
+        let conn = Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, score REAL, active INTEGER, avatar BLOB);
+             INSERT INTO users VALUES (36, 'hannah@berlin.de', 9.5, 1, X'6265726C696E');
+             INSERT INTO users VALUES (38, 'niklas@berlin.de', 4.25, 0, NULL);
+             CREATE TABLE events (event_id INTEGER PRIMARY KEY, user_id_foreign INTEGER, status TEXT);
+             INSERT INTO events VALUES (1, 36, 'failed');
+             INSERT INTO events VALUES (2, 36, 'ok');
+             INSERT INTO events VALUES (3, 99, 'failed');",
+        )
+        .unwrap();
+    }
+
+    // 2. `.db` with SQLite magic (detected) vs non-SQLite `.db` (skipped)
+    let magic_db = dir.path().join("magic_copy.db");
+    fs::copy(&sqlite_path, &magic_db).unwrap();
+    let other_db = dir.path().join("not_sqlite.db");
+    fs::write(&other_db, b"NOT_A_SQLITE_FILE_HEADER_123456").unwrap();
+
+    // 3. Corrupt `.sqlite` emits non-fatal Warning without aborting
+    let corrupt_sqlite = dir.path().join("broken.sqlite");
+    fs::write(&corrupt_sqlite, b"not actually sqlite bytes").unwrap();
+
+    // Default Pattern search skips BLOB/integers, searches text/schema/table metadata with table coordinates
+    let cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let events = collect_events(&cfg);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Sqlite } if path == &sqlite_path
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Sqlite } if path == &magic_db
+    )));
+    assert!(events.iter().all(|ev| match ev {
+        SearchEvent::Begin { path, .. } => path != &other_db,
+        _ => true,
+    }));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning { path, .. } if path == &corrupt_sqlite
+    )));
+    // Text values match, BLOB (which spells "berlin" in hex!) is NOT matched
+    let sqlite_hits: Vec<(Option<String>, u64, String)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                path,
+                table,
+                kind: MatchKind::Value { row, column, .. },
+            } if path == &sqlite_path => Some((table.clone(), *row, column.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sqlite_hits,
+        vec![
+            (Some("users".to_owned()), 0, "email".to_owned()),
+            (Some("users".to_owned()), 1, "email".to_owned()),
+        ]
+    );
+
+    // Metadata-only finds table names (`events`, `users`)
+    let mut meta_cfg = SearchConfig::new("^events$", vec![sqlite_path.clone()]);
+    meta_cfg.scope = SearchScope::metadata_only();
+    let meta_events = collect_events(&meta_cfg);
+    assert!(meta_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Metadata { key, value, .. },
+            ..
+        } if t == "events" && key == "table" && value == "events"
+    )));
+
+    // `--where` across integer, 0/1 boolean, and multi-clause AND (`user_id*:36` AND `status:failed`)
+    let and_cfg = SearchConfig::new_where(
+        vec!["*id*:36".to_owned(), "status:failed".to_owned()],
+        vec![sqlite_path.clone()],
+    );
+    let and_events = collect_events(&and_cfg);
+    let and_matches: Vec<(Option<String>, u64, String)> = and_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                table,
+                kind: MatchKind::Value { row, column, .. },
+                ..
+            } => Some((table.clone(), *row, column.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        and_matches,
+        vec![
+            (Some("events".to_owned()), 0, "user_id_foreign".to_owned()),
+            (Some("events".to_owned()), 0, "status".to_owned()),
+        ]
+    );
+
+    // SQLite 0/1 boolean match (`active:true` -> row 0 in `users`)
+    let bool_cfg = SearchConfig::new_where(vec!["active:true".to_owned()], vec![sqlite_path.clone()]);
+    let bool_events = collect_events(&bool_cfg);
+    assert!(bool_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, value, .. },
+            ..
+        } if t == "users" && column == "active" && value == "1"
+    )));
+
+    // Schema-header table skipping when no table has matching columns (`rows_scanned == 0`)
+    let skip_cfg =
+        SearchConfig::new_where(vec!["nonexistent_col:123".to_owned()], vec![sqlite_path]);
+    let skip_events = collect_events(&skip_cfg);
+    assert!(skip_events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::End { stats, .. } if stats.rows_scanned == 0
+    )));
+
+    // Live check against `../testdata/chinook/chinook.sqlite` when present
+    let chinook = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("testdata")
+        .join("chinook")
+        .join("chinook.sqlite");
+    if chinook.exists() {
+        let chinook_cfg = SearchConfig::new_where(vec!["CustomerId:36".to_owned()], vec![chinook]);
+        let chinook_events = collect_events(&chinook_cfg);
+        let cust_rows: Vec<(String, u64)> = chinook_events
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match {
+                    table: Some(t),
+                    kind: MatchKind::Value { row, .. },
+                    ..
+                } => Some((t.clone(), *row)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cust_rows[0], ("Customer".to_owned(), 35));
+        assert_eq!(
+            cust_rows.iter().filter(|(t, _)| t == "Invoice").count(),
+            7
+        );
+    }
 }

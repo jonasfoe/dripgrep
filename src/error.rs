@@ -39,6 +39,10 @@ pub enum DripError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// Error opening or querying a SQLite database.
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
     /// File extension or header is not a supported format.
     #[error("unsupported format for {0}")]
     UnsupportedFormat(PathBuf),

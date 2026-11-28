@@ -34,8 +34,8 @@ cargo run --release --bin dg -- "email" ./testdata
 
 ## Current Scope
 
-- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
-- **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`) top-level and inside nested Parquet/Arrow (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures, plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, and strings without brittle CSV type inference)
+- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), SQLite (`.sqlite`, `.sqlite3`, and magic-byte-sniffed `.db`), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
+- **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite table names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite `TEXT`) top-level and inside nested Parquet/Arrow (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures, plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, and strings without brittle CSV type inference)
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
 - **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
 - **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `--no-text` to skip uncompressed `.csv`/`.tsv`/`.jsonl`/`.json` files while keeping binary formats and `.gz` streams, or `-t`/`-T` (`--type-list`) to filter formats
@@ -138,7 +138,7 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 
 ## Planned Backlog
 
-- Additional formats: SQLite, DuckDB, and bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
+- Additional formats: DuckDB and bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
 

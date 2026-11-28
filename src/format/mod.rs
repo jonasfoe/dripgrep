@@ -12,6 +12,7 @@ pub mod arrow_ipc;
 pub mod delimited;
 pub mod jsonl;
 pub mod parquet;
+pub mod sqlite;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -130,6 +131,7 @@ pub(crate) fn search_file_cancellable(
         }
         Format::Jsonl => jsonl::search_jsonl_cancellable(path, query, opts, cancel, sink),
         Format::Json => jsonl::search_json_cancellable(path, query, opts, cancel, sink),
+        Format::Sqlite => sqlite::search_sqlite_cancellable(path, query, opts, cancel, sink),
     }
 }
 

@@ -1,5 +1,7 @@
 //! Data model for supported formats, match coordinates, and streaming search events.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -23,6 +25,7 @@ pub enum Format {
     Tsv,
     Jsonl,
     Json,
+    Sqlite,
 }
 
 /// Machine- and human-readable metadata describing a supported file format.
@@ -87,7 +90,26 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         has_plain_text: true,
         default_enabled: false,
     },
+    FormatSpec {
+        id: "sqlite",
+        label: "SQLite",
+        aliases: &["sqlite3", "db"],
+        extensions: &[".sqlite", ".sqlite3", ".db"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
 ];
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Return `true` when `path` starts with SQLite's 16-byte file header magic.
+pub fn has_sqlite_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == SQLITE_MAGIC
+}
 
 /// Return `true` if `path` ends with a `.gz` extension (case-insensitive).
 pub fn is_gzip_path(path: &Path) -> bool {
@@ -126,12 +148,14 @@ impl Format {
             "tsv" => Some(Self::Tsv),
             "jsonl" | "ndjson" => Some(Self::Jsonl),
             "json" => Some(Self::Json),
+            "sqlite" | "sqlite3" | "db" => Some(Self::Sqlite),
             _ => None,
         }
     }
 
     /// Infer a supported format from a file path's extension (case-insensitive),
-    /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, `.ndjson.gz`, and `.json.gz`.
+    /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, `.ndjson.gz`, `.json.gz`,
+    /// and magic-byte sniffed `.db` SQLite databases.
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
         if let Some(stem) = name.strip_suffix(".gz") {
@@ -159,6 +183,8 @@ impl Format {
             "tsv" => Some(Self::Tsv),
             "jsonl" | "ndjson" => Some(Self::Jsonl),
             "json" => Some(Self::Json),
+            "sqlite" | "sqlite3" => Some(Self::Sqlite),
+            "db" => has_sqlite_magic(path).then_some(Self::Sqlite),
             _ => None,
         }
     }
@@ -166,9 +192,13 @@ impl Format {
     /// Return the scheduler resource class for this format.
     pub fn engine_class(self) -> EngineClass {
         match self {
-            Self::Parquet | Self::ArrowIpc | Self::Csv | Self::Tsv | Self::Jsonl | Self::Json => {
-                EngineClass::Lightweight
-            }
+            Self::Parquet
+            | Self::ArrowIpc
+            | Self::Csv
+            | Self::Tsv
+            | Self::Jsonl
+            | Self::Json
+            | Self::Sqlite => EngineClass::Lightweight,
         }
     }
 }
