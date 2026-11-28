@@ -7,18 +7,20 @@ pub mod format;
 pub mod matcher;
 pub mod model;
 pub mod output;
+pub(crate) mod scheduler;
 pub mod text;
 pub mod walk;
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-
-use rayon::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::DripError;
-use crate::format::{FileSearchOptions, SearchScope, search_file};
+use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
 use crate::matcher::{Matcher, MatcherOptions};
 use crate::model::{Format, SearchEvent, SearchSummary};
+use crate::scheduler::{effective_threads, run_parallel_search};
 use crate::walk::{WalkOptions, discover_files};
 
 /// High-level configuration for running a search across files and directories.
@@ -58,38 +60,61 @@ impl SearchConfig {
     }
 }
 
-struct FileOutcome {
-    events: Vec<SearchEvent>,
-    matches: u64,
-    warned: bool,
-}
-
-fn run_single_file(
+fn run_single_file_cancellable(
     path: &Path,
     format: Format,
     matcher: &Matcher,
     file_opts: &FileSearchOptions,
-    sink: &mut dyn FnMut(SearchEvent),
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
 ) -> (u64, bool) {
-    sink(SearchEvent::Begin {
+    if sink(SearchEvent::Begin {
         path: path.to_path_buf(),
         format,
+    })
+    .is_break()
+    {
+        cancel.store(true, Ordering::Release);
+        return (0, false);
+    }
+
+    let mut cancelled_by_sink = false;
+    let res = search_file_cancellable(path, format, matcher, file_opts, cancel, &mut |ev| {
+        if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if sink(ev).is_break() {
+            cancelled_by_sink = true;
+            cancel.store(true, Ordering::Release);
+        }
     });
 
-    match search_file(path, format, matcher, file_opts, sink) {
+    if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
+        return (0, false);
+    }
+
+    match res {
         Ok(stats) => {
             let matches = stats.schema_matches + stats.value_matches;
-            sink(SearchEvent::End {
+            if sink(SearchEvent::End {
                 path: path.to_path_buf(),
                 stats,
-            });
+            })
+            .is_break()
+            {
+                cancel.store(true, Ordering::Release);
+            }
             (matches, false)
         }
         Err(err) => {
-            sink(SearchEvent::Warning {
+            if sink(SearchEvent::Warning {
                 path: path.to_path_buf(),
                 message: err.to_string(),
-            });
+            })
+            .is_break()
+            {
+                cancel.store(true, Ordering::Release);
+            }
             (0, true)
         }
     }
@@ -104,74 +129,53 @@ pub fn search_paths(
     config: &SearchConfig,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<SearchSummary, DripError> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    search_paths_cancellable(config, cancel, &mut |ev| {
+        sink(ev);
+        ControlFlow::Continue(())
+    })
+}
+
+/// Execute a cancellable search according to `config`, streaming [`SearchEvent`]s
+/// to `sink` until completion, external cancellation via `cancel`, or
+/// `ControlFlow::Break(())` from `sink`.
+pub fn search_paths_cancellable(
+    config: &SearchConfig,
+    cancel: Arc<AtomicBool>,
+    sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
+) -> Result<SearchSummary, DripError> {
     let matcher = Matcher::new(&config.pattern, config.matcher)?;
-    let files = discover_files(&config.paths, &config.walk);
-    let parallel = config.threads != 1 && !files.is_empty();
+    let threads = effective_threads(config.threads);
     let file_opts = FileSearchOptions {
         scope: config.scope,
         columns: config.columns.clone(),
         max_count: config.max_count,
-        parallel,
+        parallel: threads > 1,
     };
 
-    let mut summary = SearchSummary::default();
-
-    if !parallel {
+    if threads <= 1 {
+        let mut summary = SearchSummary::default();
+        if cancel.load(Ordering::Acquire) {
+            return Ok(summary);
+        }
+        let files = discover_files(&config.paths, &config.walk);
         for (path, format) in files {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
             summary.files_searched += 1;
-            let (matches, warned) = run_single_file(&path, format, &matcher, &file_opts, sink);
+            let (matches, warned) =
+                run_single_file_cancellable(&path, format, &matcher, &file_opts, &cancel, sink);
             summary.total_matches += matches;
             if warned {
                 summary.warnings += 1;
+            }
+            if cancel.load(Ordering::Acquire) {
+                break;
             }
         }
         return Ok(summary);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(config.threads)
-        .build()
-        .map_err(|err| DripError::Io(std::io::Error::other(err)))?;
-
-    std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel::<FileOutcome>();
-        let files_ref = &files;
-        let matcher_ref = &matcher;
-        let file_opts_ref = &file_opts;
-
-        scope.spawn(move || {
-            pool.install(|| {
-                files_ref
-                    .par_iter()
-                    .for_each_with(tx, |tx, (path, format)| {
-                        let mut events = Vec::new();
-                        let (matches, warned) = run_single_file(
-                            path,
-                            *format,
-                            matcher_ref,
-                            file_opts_ref,
-                            &mut |ev| events.push(ev),
-                        );
-                        let _ = tx.send(FileOutcome {
-                            events,
-                            matches,
-                            warned,
-                        });
-                    });
-            });
-        });
-
-        for outcome in rx {
-            summary.files_searched += 1;
-            summary.total_matches += outcome.matches;
-            if outcome.warned {
-                summary.warnings += 1;
-            }
-            for event in outcome.events {
-                sink(event);
-            }
-        }
-    });
-
-    Ok(summary)
+    run_parallel_search(config, &matcher, &file_opts, threads, &cancel, sink)
 }

@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::{FileReader, StreamReader};
@@ -60,6 +61,17 @@ pub fn search_arrow_ipc(
     opts: &FileSearchOptions,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let never_cancel = AtomicBool::new(false);
+    search_arrow_ipc_cancellable(path, matcher, opts, &never_cancel, sink)
+}
+
+pub(crate) fn search_arrow_ipc_cancellable(
+    path: &Path,
+    matcher: &Matcher,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let reader = IpcReader::open(path, None)?;
     let schema = reader.schema();
 
@@ -70,7 +82,7 @@ pub fn search_arrow_ipc(
             search_schema(path, &schema, matcher, &opts.columns, opts.max_count, sink);
     }
 
-    if !opts.scope.values {
+    if !opts.scope.values || cancel.load(Ordering::Relaxed) {
         return Ok(stats);
     }
 
@@ -90,6 +102,9 @@ pub fn search_arrow_ipc(
     let mut row_offset = 0u64;
 
     for batch_res in projected {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let batch = batch_res?;
         let batch_rows = batch.num_rows() as u64;
         let remaining = opts

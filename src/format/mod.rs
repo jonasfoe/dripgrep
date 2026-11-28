@@ -4,6 +4,7 @@ pub mod arrow_ipc;
 pub mod parquet;
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use arrow_schema::Schema;
 
@@ -45,9 +46,23 @@ pub fn search_file(
     opts: &FileSearchOptions,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let never_cancel = AtomicBool::new(false);
+    search_file_cancellable(path, format, matcher, opts, &never_cancel, sink)
+}
+
+pub(crate) fn search_file_cancellable(
+    path: &Path,
+    format: Format,
+    matcher: &Matcher,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     match format {
-        Format::Parquet => parquet::search_parquet(path, matcher, opts, sink),
-        Format::ArrowIpc => arrow_ipc::search_arrow_ipc(path, matcher, opts, sink),
+        Format::Parquet => parquet::search_parquet_cancellable(path, matcher, opts, cancel, sink),
+        Format::ArrowIpc => {
+            arrow_ipc::search_arrow_ipc_cancellable(path, matcher, opts, cancel, sink)
+        }
     }
 }
 

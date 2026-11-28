@@ -45,6 +45,12 @@ impl<W: Write, E: Write> Printer<W, E> {
         }
     }
 
+    /// Flush buffered output and warning streams.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()?;
+        self.err.flush()
+    }
+
     fn write_human(&mut self, event: &SearchEvent) -> io::Result<()> {
         match event {
             SearchEvent::Begin { path, .. } => {

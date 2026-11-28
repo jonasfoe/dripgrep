@@ -1,8 +1,11 @@
 //! Command-line interface for `dripgrep` / `dg`.
 
 use std::io::{self, BufWriter};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 
@@ -10,7 +13,7 @@ use crate::SearchConfig;
 use crate::format::SearchScope;
 use crate::matcher::MatcherOptions;
 use crate::output::{OutputFormat, Printer};
-use crate::search_paths;
+use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
 
 /// ripgrep-inspired search for structured columnar data (Parquet and Arrow IPC).
@@ -115,25 +118,29 @@ pub fn run() -> ExitCode {
 
     let stdout = io::stdout();
     let stderr = io::stderr();
-    let mut printer = Printer::new(
-        output_format,
-        BufWriter::new(stdout.lock()),
-        stderr.lock(),
-    );
+    let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock());
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut io_err: Option<io::Error> = None;
-    let res = search_paths(&config, &mut |event| {
-        if io_err.is_none()
-            && let Err(err) = printer.write_event(&event)
-        {
+    let res = search_paths_cancellable(&config, cancel, &mut |event| {
+        if let Err(err) = printer.write_event(&event) {
             io_err = Some(err);
+            return ControlFlow::Break(());
         }
+        ControlFlow::Continue(())
     });
 
+    if io_err.is_none()
+        && let Err(err) = printer.flush()
+    {
+        io_err = Some(err);
+    }
+
     if let Some(err) = io_err {
-        if err.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("dripgrep: write error: {err}");
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return ExitCode::SUCCESS;
         }
+        eprintln!("dripgrep: write error: {err}");
         return ExitCode::from(2);
     }
 

@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -19,7 +23,7 @@ use dripgrep::format::SearchScope;
 use dripgrep::matcher::MatcherOptions;
 use dripgrep::model::{Format, MatchKind, SearchEvent};
 use dripgrep::output::{OutputFormat, Printer};
-use dripgrep::{SearchConfig, search_paths};
+use dripgrep::{SearchConfig, search_paths, search_paths_cancellable};
 
 fn build_fixture_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
@@ -55,18 +59,17 @@ fn build_fixture_batch() -> RecordBatch {
         Some("regular"),
         None,
     ]));
-    let dict_arr: DictionaryArray<Int32Type> = vec![
-        Some("France"),
-        Some("Germany"),
-        Some("France"),
-        None,
-    ]
-    .into_iter()
-    .collect();
+    let dict_arr: DictionaryArray<Int32Type> =
+        vec![Some("France"), Some("Germany"), Some("France"), None]
+            .into_iter()
+            .collect();
     let country_dict: ArrayRef = Arc::new(dict_arr);
 
-    RecordBatch::try_new(schema, vec![id, score, email, notes, tag_view, country_dict])
-        .expect("valid fixture batch")
+    RecordBatch::try_new(
+        schema,
+        vec![id, score, email, notes, tag_view, country_dict],
+    )
+    .expect("valid fixture batch")
 }
 
 fn write_parquet(path: &Path, batch: &RecordBatch) {
@@ -158,10 +161,7 @@ fn regex_modes_scopes_columns_dictionary_and_max_count() {
             SearchEvent::Match {
                 kind:
                     MatchKind::Value {
-                        row,
-                        column,
-                        value,
-                        ..
+                        row, column, value, ..
                     },
                 ..
             } => Some((*row, column.clone(), value.clone())),
@@ -330,9 +330,11 @@ fn corrupt_file_emits_non_fatal_warning_and_continues() {
     assert_eq!(summary.files_searched, 2);
     assert_eq!(summary.warnings, 1);
     assert_eq!(summary.total_matches, 1);
-    assert!(events
-        .iter()
-        .any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, SearchEvent::Warning { .. }))
+    );
 }
 
 fn write_multi_row_group_parquet(path: &Path, groups: usize) {
@@ -466,3 +468,150 @@ fn parallel_multi_file_search_does_not_interleave_events() {
     assert_eq!(seen_files.len(), 8);
 }
 
+#[test]
+fn cancellation_stops_parallel_search_promptly() {
+    let dir = tempdir().unwrap();
+    for i in 0..12 {
+        write_multi_row_group_parquet(&dir.path().join(format!("rg_{i:02}.parquet")), 4);
+    }
+
+    let mut cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg.threads = 4;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut seen_matches = 0u64;
+    let mut events = Vec::new();
+    let summary = search_paths_cancellable(&cfg, cancel, &mut |ev| {
+        let is_match = matches!(ev, SearchEvent::Match { .. });
+        events.push(ev);
+        if is_match {
+            seen_matches += 1;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+
+    assert_eq!(seen_matches, 1);
+    assert!(summary.files_searched < 12);
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, SearchEvent::Match { .. }))
+    );
+}
+
+#[test]
+fn duplicate_input_paths_are_deduplicated() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("dup.parquet");
+    write_parquet(&pq_path, &build_fixture_batch());
+
+    for threads in [1, 4] {
+        let mut cfg_files = SearchConfig::new("paris", vec![pq_path.clone(), pq_path.clone()]);
+        cfg_files.threads = threads;
+        let summary_files = search_paths(&cfg_files, &mut |_| {}).unwrap();
+        assert_eq!(summary_files.files_searched, 1, "threads={threads}");
+        assert_eq!(summary_files.total_matches, 1, "threads={threads}");
+
+        let mut cfg_dirs = SearchConfig::new(
+            "paris",
+            vec![dir.path().to_path_buf(), dir.path().to_path_buf()],
+        );
+        cfg_dirs.threads = threads;
+        let summary_dirs = search_paths(&cfg_dirs, &mut |_| {}).unwrap();
+        assert_eq!(summary_dirs.files_searched, 1, "threads={threads}");
+        assert_eq!(summary_dirs.total_matches, 1, "threads={threads}");
+    }
+}
+
+#[test]
+fn mixed_multi_rg_parquet_arrow_and_corrupt_parallel_parity() {
+    let dir = tempdir().unwrap();
+    let sub_a = dir.path().join("sub_a");
+    let sub_b = dir.path().join("sub_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    let batch = build_fixture_batch();
+    write_multi_row_group_parquet(&sub_a.join("multi.parquet"), 4);
+    write_parquet(&sub_a.join("single.parquet"), &batch);
+    write_arrow_file(&sub_b.join("data.arrow"), &batch);
+    write_arrow_stream(&sub_b.join("stream.arrows"), &batch);
+    fs::write(sub_b.join("broken.parquet"), b"corrupt parquet bytes").unwrap();
+
+    let mut cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_seq.threads = 1;
+    let seq_summary = search_paths(&cfg_seq, &mut |_| {}).unwrap();
+
+    let mut cfg_par = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_par.threads = 4;
+    let mut par_events = Vec::new();
+    let par_summary = search_paths(&cfg_par, &mut |ev| par_events.push(ev)).unwrap();
+
+    assert_eq!(seq_summary, par_summary);
+    assert_eq!(par_summary.files_searched, 5);
+    assert_eq!(par_summary.warnings, 1);
+
+    let mut active_file: Option<PathBuf> = None;
+    let mut completed_files = 0usize;
+    let mut warnings = 0usize;
+    for ev in &par_events {
+        match ev {
+            SearchEvent::Begin { path, .. } => {
+                assert!(active_file.is_none(), "nested Begin for {path:?}");
+                active_file = Some(path.clone());
+            }
+            SearchEvent::Match { path, .. } => {
+                assert_eq!(active_file.as_ref(), Some(path), "interleaved Match");
+            }
+            SearchEvent::End { path, .. } => {
+                assert_eq!(active_file.as_ref(), Some(path), "interleaved End");
+                active_file = None;
+                completed_files += 1;
+            }
+            SearchEvent::Warning { path, .. } => {
+                assert_eq!(active_file.as_ref(), Some(path), "interleaved Warning");
+                active_file = None;
+                warnings += 1;
+            }
+        }
+    }
+    assert!(active_file.is_none());
+    assert_eq!(completed_files, 4);
+    assert_eq!(warnings, 1);
+}
+
+#[test]
+fn cli_broken_pipe_exits_zero() {
+    let dir = tempdir().unwrap();
+    for i in 0..8 {
+        write_parquet(
+            &dir.path().join(format!("pipe_{i}.parquet")),
+            &build_fixture_batch(),
+        );
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "-j", "4", "berlin|paris"])
+        .arg(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dripgrep");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let bytes = reader.read_line(&mut first_line).expect("read first line");
+    assert!(bytes > 0);
+    drop(reader);
+
+    let output = child.wait_with_output().expect("wait for dripgrep");
+    assert!(
+        output.status.success(),
+        "expected exit code 0 on broken pipe, got {:?}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

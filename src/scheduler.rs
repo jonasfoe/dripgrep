@@ -1,0 +1,886 @@
+//! Streaming discovery dispatcher, flat priority work queue, and engine
+//! concurrency budget for `dripgrep`.
+
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+
+use crate::SearchConfig;
+use crate::error::DripError;
+use crate::format::FileSearchOptions;
+use crate::format::arrow_ipc::search_arrow_ipc_cancellable;
+use crate::format::parquet::{
+    ParquetPlan, RowGroupResult, prepare_parquet, scan_parquet_row_group,
+};
+use crate::matcher::Matcher;
+use crate::model::{EngineClass, FileStats, Format, SearchEvent, SearchSummary};
+use crate::walk::{DiscoveredFile, discover_files_streaming};
+
+/// Resolve the worker thread count (`0` = automatic based on hardware parallelism).
+pub(crate) fn effective_threads(requested: usize) -> usize {
+    if requested > 0 {
+        requested
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    }
+}
+
+/// Per-format discovery counters tracked by the dispatcher.
+#[derive(Debug, Default)]
+pub(crate) struct WorkloadStats {
+    per_format: HashMap<Format, (u64, u64)>,
+}
+
+impl WorkloadStats {
+    pub(crate) fn record(&mut self, format: Format, size_bytes: u64) {
+        let entry = self.per_format.entry(format).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(size_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_for(&self, format: Format) -> u64 {
+        self.per_format.get(&format).map_or(0, |e| e.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes_for(&self, format: Format) -> u64 {
+        self.per_format.get(&format).map_or(0, |e| e.1)
+    }
+}
+
+/// Counting semaphore bounding concurrent access to heavy embedded engines
+/// (such as DuckDB or HDF5).
+pub(crate) struct EngineBudget {
+    permits: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub(crate) struct PermitGuard<'a> {
+    budget: &'a EngineBudget,
+}
+
+impl Drop for PermitGuard<'_> {
+    fn drop(&mut self) {
+        let mut permits = self.budget.permits.lock().unwrap();
+        *permits += 1;
+        self.budget.cv.notify_one();
+    }
+}
+
+impl EngineBudget {
+    pub(crate) fn new(max_permits: usize) -> Self {
+        Self {
+            permits: Mutex::new(max_permits.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Acquire a heavy-engine permit, returning `None` if cancelled while waiting.
+    pub(crate) fn acquire(&self, cancel: &AtomicBool) -> Option<PermitGuard<'_>> {
+        let mut permits = self.permits.lock().unwrap();
+        while *permits == 0 {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            permits = self.cv.wait(permits).unwrap();
+        }
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        *permits -= 1;
+        Some(PermitGuard { budget: self })
+    }
+
+    /// Wake all threads waiting on a permit so they can observe cancellation.
+    pub(crate) fn notify_cancel(&self) {
+        let _permits = self.permits.lock().unwrap();
+        self.cv.notify_all();
+    }
+
+    /// Suggest how many internal threads a heavy engine should use given remaining
+    /// queued work. When no other files are queued, allow full thread parallelism;
+    /// otherwise cap at 1 to avoid oversubscribing the worker pool.
+    #[allow(dead_code)]
+    pub(crate) fn recommended_internal_threads(
+        &self,
+        total_threads: usize,
+        other_work_queued: usize,
+    ) -> usize {
+        if other_work_queued == 0 {
+            total_threads.max(1)
+        } else {
+            1
+        }
+    }
+}
+
+pub(crate) struct ParquetFileCoordinator {
+    path: PathBuf,
+    format: Format,
+    metadata: ArrowReaderMetadata,
+    text_indices: Arc<[usize]>,
+    schema_events: Mutex<Vec<SearchEvent>>,
+    schema_matches: u64,
+    columns_scanned: usize,
+    max_count: Option<u64>,
+    matched: AtomicU64,
+    slots: Mutex<Vec<Option<Result<RowGroupResult, DripError>>>>,
+    remaining: AtomicUsize,
+}
+
+pub(crate) enum WorkItem {
+    ParquetRowGroup {
+        file_id: u64,
+        rg_idx: usize,
+        row_offset: u64,
+        coordinator: Arc<ParquetFileCoordinator>,
+    },
+    OpenFile {
+        file_id: u64,
+        file: DiscoveredFile,
+    },
+}
+
+struct QueuedWork(WorkItem);
+
+impl QueuedWork {
+    fn key(&self) -> (u8, u64, u64, usize) {
+        match &self.0 {
+            // Priority 1: Row groups of already-opened files (lower file_id, then lower rg_idx).
+            WorkItem::ParquetRowGroup {
+                file_id, rg_idx, ..
+            } => (1, *file_id, 0, *rg_idx),
+            // Priority 0: OpenFile ordered by size_bytes descending (LPT), then file_id ascending.
+            WorkItem::OpenFile { file_id, file } => (0, file.size_bytes, *file_id, 0),
+        }
+    }
+}
+
+impl PartialEq for QueuedWork {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for QueuedWork {}
+
+impl Ord for QueuedWork {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        match (&self.0, &other.0) {
+            (WorkItem::ParquetRowGroup { .. }, WorkItem::OpenFile { .. }) => CmpOrdering::Greater,
+            (WorkItem::OpenFile { .. }, WorkItem::ParquetRowGroup { .. }) => CmpOrdering::Less,
+            (
+                WorkItem::ParquetRowGroup {
+                    file_id: a_fid,
+                    rg_idx: a_rg,
+                    ..
+                },
+                WorkItem::ParquetRowGroup {
+                    file_id: b_fid,
+                    rg_idx: b_rg,
+                    ..
+                },
+            ) => b_fid.cmp(a_fid).then_with(|| b_rg.cmp(a_rg)),
+            (
+                WorkItem::OpenFile {
+                    file_id: a_fid,
+                    file: a_file,
+                },
+                WorkItem::OpenFile {
+                    file_id: b_fid,
+                    file: b_file,
+                },
+            ) => a_file
+                .size_bytes
+                .cmp(&b_file.size_bytes)
+                .then_with(|| b_fid.cmp(a_fid)),
+        }
+    }
+}
+
+impl PartialOrd for QueuedWork {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct WorkQueueState {
+    heap: BinaryHeap<QueuedWork>,
+    queued_open_files: usize,
+    in_flight_work: usize,
+    discovery_done: bool,
+}
+
+/// Priority work queue coordinating discovery backpressure, row-group fan-out,
+/// and clean completion detection across fixed worker threads.
+pub(crate) struct WorkQueue {
+    state: Mutex<WorkQueueState>,
+    work_cv: Condvar,
+    space_cv: Condvar,
+    max_open_queue: usize,
+}
+
+pub(crate) struct WorkGuard<'a> {
+    queue: &'a WorkQueue,
+}
+
+impl Drop for WorkGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap();
+        state.in_flight_work -= 1;
+        if state.discovery_done && state.in_flight_work == 0 {
+            self.queue.work_cv.notify_all();
+        }
+    }
+}
+
+impl WorkQueue {
+    pub(crate) fn new(max_open_queue: usize) -> Self {
+        Self {
+            state: Mutex::new(WorkQueueState {
+                heap: BinaryHeap::new(),
+                queued_open_files: 0,
+                in_flight_work: 0,
+                discovery_done: false,
+            }),
+            work_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            max_open_queue: max_open_queue.max(1),
+        }
+    }
+
+    /// Push a newly discovered `OpenFile` item, blocking if the open-file queue
+    /// is at capacity unless `cancel` is triggered.
+    pub(crate) fn push_open_file(&self, item: WorkItem, cancel: &AtomicBool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        while state.queued_open_files >= self.max_open_queue {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            state = self.space_cv.wait(state).unwrap();
+        }
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        state.heap.push(QueuedWork(item));
+        state.queued_open_files += 1;
+        state.in_flight_work += 1;
+        self.work_cv.notify_one();
+        true
+    }
+
+    /// Push fan-out work items without blocking (must be called while the parent
+    /// `OpenFile`'s `WorkGuard` is still held so `in_flight_work` never drops to zero).
+    pub(crate) fn push_fanout(&self, items: Vec<WorkItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let count = items.len();
+        for item in items {
+            state.heap.push(QueuedWork(item));
+        }
+        state.in_flight_work += count;
+        self.work_cv.notify_all();
+    }
+
+    /// Pop the highest-priority work item, or return `None` when cancelled or all work is complete.
+    pub(crate) fn pop(&self, cancel: &AtomicBool) -> Option<(WorkItem, WorkGuard<'_>)> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(QueuedWork(item)) = state.heap.pop() {
+                if matches!(item, WorkItem::OpenFile { .. }) {
+                    state.queued_open_files -= 1;
+                    self.space_cv.notify_one();
+                }
+                return Some((item, WorkGuard { queue: self }));
+            }
+            if state.discovery_done && state.in_flight_work == 0 {
+                return None;
+            }
+            state = self.work_cv.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn mark_discovery_done(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.discovery_done = true;
+        if state.in_flight_work == 0 {
+            self.work_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn notify_cancel(&self) {
+        let _state = self.state.lock().unwrap();
+        self.work_cv.notify_all();
+        self.space_cv.notify_all();
+    }
+}
+
+struct FileOutcome {
+    events: Vec<SearchEvent>,
+    matches: u64,
+    warned: bool,
+}
+
+fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
+    let slots = {
+        let mut guard = coord.slots.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+
+    let mut parsed_groups = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Some(Ok(rg_res)) => parsed_groups.push(rg_res),
+            Some(Err(err)) => {
+                return FileOutcome {
+                    events: vec![
+                        SearchEvent::Begin {
+                            path: coord.path.clone(),
+                            format: coord.format,
+                        },
+                        SearchEvent::Warning {
+                            path: coord.path.clone(),
+                            message: err.to_string(),
+                        },
+                    ],
+                    matches: 0,
+                    warned: true,
+                };
+            }
+            None => {
+                return FileOutcome {
+                    events: vec![
+                        SearchEvent::Begin {
+                            path: coord.path.clone(),
+                            format: coord.format,
+                        },
+                        SearchEvent::Warning {
+                            path: coord.path.clone(),
+                            message: "incomplete row-group results".to_owned(),
+                        },
+                    ],
+                    matches: 0,
+                    warned: true,
+                };
+            }
+        }
+    }
+
+    let schema_events = std::mem::take(&mut *coord.schema_events.lock().unwrap());
+    let mut events = Vec::with_capacity(schema_events.len() + 2);
+    events.push(SearchEvent::Begin {
+        path: coord.path.clone(),
+        format: coord.format,
+    });
+    events.extend(schema_events);
+
+    let mut stats = FileStats {
+        schema_matches: coord.schema_matches,
+        value_matches: 0,
+        rows_scanned: 0,
+        columns_scanned: coord.columns_scanned,
+    };
+
+    for rg_res in parsed_groups {
+        stats.rows_scanned += rg_res.rows_scanned;
+        for event in rg_res.events {
+            if let Some(limit) = coord.max_count
+                && stats.schema_matches + stats.value_matches >= limit
+            {
+                break;
+            }
+            stats.value_matches += 1;
+            events.push(event);
+        }
+    }
+
+    let total_matches = stats.schema_matches + stats.value_matches;
+    events.push(SearchEvent::End {
+        path: coord.path.clone(),
+        stats,
+    });
+
+    FileOutcome {
+        events,
+        matches: total_matches,
+        warned: false,
+    }
+}
+
+fn process_open_file(
+    file_id: u64,
+    file: DiscoveredFile,
+    matcher: &Matcher,
+    file_opts: &FileSearchOptions,
+    queue: &WorkQueue,
+    budget: &EngineBudget,
+    cancel: &AtomicBool,
+) -> Option<FileOutcome> {
+    let _permit = if file.format.engine_class() == EngineClass::Heavy {
+        Some(budget.acquire(cancel)?)
+    } else {
+        None
+    };
+
+    match file.format {
+        Format::Parquet => match prepare_parquet(&file.path, matcher, file_opts, cancel) {
+            Ok(ParquetPlan::Completed {
+                events: inner_events,
+                stats,
+            }) => {
+                let mut events = Vec::with_capacity(inner_events.len() + 2);
+                events.push(SearchEvent::Begin {
+                    path: file.path.clone(),
+                    format: file.format,
+                });
+                events.extend(inner_events);
+                events.push(SearchEvent::End {
+                    path: file.path,
+                    stats,
+                });
+                Some(FileOutcome {
+                    events,
+                    matches: stats.schema_matches + stats.value_matches,
+                    warned: false,
+                })
+            }
+            Ok(ParquetPlan::FanOut {
+                metadata,
+                text_indices,
+                schema_events,
+                schema_matches,
+                columns_scanned,
+                row_groups,
+            }) => {
+                let num_groups = row_groups.len();
+                let mut slots = Vec::with_capacity(num_groups);
+                slots.resize_with(num_groups, || None);
+
+                let coordinator = Arc::new(ParquetFileCoordinator {
+                    path: file.path,
+                    format: file.format,
+                    metadata,
+                    text_indices,
+                    schema_events: Mutex::new(schema_events),
+                    schema_matches,
+                    columns_scanned,
+                    max_count: file_opts.max_count,
+                    matched: AtomicU64::new(schema_matches),
+                    slots: Mutex::new(slots),
+                    remaining: AtomicUsize::new(num_groups),
+                });
+
+                let items = row_groups
+                    .into_iter()
+                    .map(|(rg_idx, row_offset)| WorkItem::ParquetRowGroup {
+                        file_id,
+                        rg_idx,
+                        row_offset,
+                        coordinator: Arc::clone(&coordinator),
+                    })
+                    .collect();
+                queue.push_fanout(items);
+                None
+            }
+            Err(err) => Some(FileOutcome {
+                events: vec![
+                    SearchEvent::Begin {
+                        path: file.path.clone(),
+                        format: file.format,
+                    },
+                    SearchEvent::Warning {
+                        path: file.path,
+                        message: err.to_string(),
+                    },
+                ],
+                matches: 0,
+                warned: true,
+            }),
+        },
+        Format::ArrowIpc => {
+            let mut match_events = Vec::new();
+            match search_arrow_ipc_cancellable(&file.path, matcher, file_opts, cancel, &mut |ev| {
+                match_events.push(ev)
+            }) {
+                Ok(stats) => {
+                    let mut events = Vec::with_capacity(match_events.len() + 2);
+                    events.push(SearchEvent::Begin {
+                        path: file.path.clone(),
+                        format: file.format,
+                    });
+                    events.extend(match_events);
+                    events.push(SearchEvent::End {
+                        path: file.path,
+                        stats,
+                    });
+                    Some(FileOutcome {
+                        events,
+                        matches: stats.schema_matches + stats.value_matches,
+                        warned: false,
+                    })
+                }
+                Err(err) => Some(FileOutcome {
+                    events: vec![
+                        SearchEvent::Begin {
+                            path: file.path.clone(),
+                            format: file.format,
+                        },
+                        SearchEvent::Warning {
+                            path: file.path,
+                            message: err.to_string(),
+                        },
+                    ],
+                    matches: 0,
+                    warned: true,
+                }),
+            }
+        }
+    }
+}
+
+/// Run the 3-stage streaming parallel search pipeline:
+/// parallel discovery -> deduplicating priority dispatcher -> fixed worker pool.
+pub(crate) fn run_parallel_search(
+    config: &SearchConfig,
+    matcher: &Matcher,
+    file_opts: &FileSearchOptions,
+    worker_threads: usize,
+    cancel: &Arc<AtomicBool>,
+    sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
+) -> Result<SearchSummary, DripError> {
+    let walk_threads = worker_threads.clamp(1, 4);
+    let queue = WorkQueue::new((worker_threads * 16).max(64));
+    let budget = EngineBudget::new((worker_threads / 2).clamp(1, 2));
+
+    let (disc_tx, disc_rx) = mpsc::sync_channel::<DiscoveredFile>(512);
+    let (out_tx, out_rx) = mpsc::sync_channel::<FileOutcome>((worker_threads * 8).max(32));
+
+    let mut summary = SearchSummary::default();
+
+    std::thread::scope(|scope| {
+        // Stage 1: Streaming parallel directory traversal.
+        let walk_cancel = Arc::clone(cancel);
+        scope.spawn(move || {
+            discover_files_streaming(
+                &config.paths,
+                &config.walk,
+                walk_threads,
+                &walk_cancel,
+                disc_tx,
+            );
+        });
+
+        // Stage 2: Dispatcher (dedup, workload tracking, LPT priority queue).
+        let queue_ref = &queue;
+        let disp_cancel = Arc::clone(cancel);
+        scope.spawn(move || {
+            let mut seen_paths = HashSet::new();
+            let mut stats = WorkloadStats::default();
+            let mut next_file_id = 0u64;
+            let mut pending_batch = Vec::with_capacity(64);
+
+            while let Ok(first) = disc_rx.recv() {
+                if disp_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                pending_batch.push(first);
+                while pending_batch.len() < 64 {
+                    match disc_rx.try_recv() {
+                        Ok(item) => pending_batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+
+                for file in pending_batch.drain(..) {
+                    if disp_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !seen_paths.insert(file.path.clone()) {
+                        continue;
+                    }
+                    stats.record(file.format, file.size_bytes);
+                    let file_id = next_file_id;
+                    next_file_id += 1;
+                    if !queue_ref.push_open_file(WorkItem::OpenFile { file_id, file }, &disp_cancel)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            drop(disc_rx);
+            queue_ref.mark_discovery_done();
+        });
+
+        // Stage 3: Fixed worker pool consuming the flat priority work queue.
+        let budget_ref = &budget;
+        for _ in 0..worker_threads {
+            let worker_out = out_tx.clone();
+            let worker_cancel = Arc::clone(cancel);
+            scope.spawn(move || {
+                while let Some((item, _work_guard)) = queue_ref.pop(&worker_cancel) {
+                    let outcome = match item {
+                        WorkItem::OpenFile { file_id, file } => process_open_file(
+                            file_id,
+                            file,
+                            matcher,
+                            file_opts,
+                            queue_ref,
+                            budget_ref,
+                            &worker_cancel,
+                        ),
+                        WorkItem::ParquetRowGroup {
+                            rg_idx,
+                            row_offset,
+                            coordinator,
+                            ..
+                        } => {
+                            let res = scan_parquet_row_group(
+                                &coordinator.path,
+                                &coordinator.metadata,
+                                &coordinator.text_indices,
+                                rg_idx,
+                                row_offset,
+                                matcher,
+                                file_opts,
+                                &coordinator.matched,
+                                &worker_cancel,
+                            );
+                            {
+                                let mut slots = coordinator.slots.lock().unwrap();
+                                slots[rg_idx] = Some(res);
+                            }
+                            if coordinator.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                Some(assemble_parquet_outcome(&coordinator))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+
+                    if let Some(outcome) = outcome
+                        && worker_out.send(outcome).is_err()
+                    {
+                        worker_cancel.store(true, Ordering::Release);
+                        queue_ref.notify_cancel();
+                        budget_ref.notify_cancel();
+                        break;
+                    }
+                }
+            });
+        }
+        drop(out_tx);
+
+        // Receiver loop on the calling thread.
+        while let Ok(outcome) = out_rx.recv() {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            summary.files_searched += 1;
+            summary.total_matches += outcome.matches;
+            if outcome.warned {
+                summary.warnings += 1;
+            }
+            let mut stopped = false;
+            for event in outcome.events {
+                if sink(event).is_break() {
+                    cancel.store(true, Ordering::Release);
+                    queue.notify_cancel();
+                    budget.notify_cancel();
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+        // Explicitly drop receiver before scope joins workers so any blocked send() unblocks.
+        drop(out_rx);
+    });
+
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn make_open(file_id: u64, size_bytes: u64) -> WorkItem {
+        WorkItem::OpenFile {
+            file_id,
+            file: DiscoveredFile {
+                path: PathBuf::from(format!("f_{file_id}.parquet")),
+                format: Format::Parquet,
+                size_bytes,
+            },
+        }
+    }
+
+    #[test]
+    fn work_queue_prioritizes_fanout_and_larger_files() {
+        let queue = WorkQueue::new(16);
+        let cancel = AtomicBool::new(false);
+
+        assert!(queue.push_open_file(make_open(0, 100), &cancel));
+        assert!(queue.push_open_file(make_open(1, 1_000), &cancel));
+        assert!(queue.push_open_file(make_open(2, 500), &cancel));
+        queue.mark_discovery_done();
+
+        // First pop: largest OpenFile (file_id 1, size 1000).
+        let (first, guard1) = queue.pop(&cancel).expect("first item");
+        assert!(matches!(first, WorkItem::OpenFile { file_id: 1, .. }));
+
+        // Simulate Parquet fan-out while holding guard1.
+        let dummy_meta = {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("meta.parquet");
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "s",
+                arrow_schema::DataType::Utf8,
+                false,
+            )]));
+            let batch = arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::StringArray::from(vec!["a"]))],
+            )
+            .unwrap();
+            let file = std::fs::File::create(&p).unwrap();
+            let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            ArrowReaderMetadata::load(&f, parquet::arrow::arrow_reader::ArrowReaderOptions::new())
+                .unwrap()
+        };
+
+        let coord = Arc::new(ParquetFileCoordinator {
+            path: PathBuf::from("f_1.parquet"),
+            format: Format::Parquet,
+            metadata: dummy_meta,
+            text_indices: Arc::from([0usize]),
+            schema_events: Mutex::new(Vec::new()),
+            schema_matches: 0,
+            columns_scanned: 1,
+            max_count: None,
+            matched: AtomicU64::new(0),
+            slots: Mutex::new(vec![None, None]),
+            remaining: AtomicUsize::new(2),
+        });
+        queue.push_fanout(vec![
+            WorkItem::ParquetRowGroup {
+                file_id: 1,
+                rg_idx: 1,
+                row_offset: 10,
+                coordinator: Arc::clone(&coord),
+            },
+            WorkItem::ParquetRowGroup {
+                file_id: 1,
+                rg_idx: 0,
+                row_offset: 0,
+                coordinator: Arc::clone(&coord),
+            },
+        ]);
+        drop(guard1);
+
+        // Next two pops must be ParquetRowGroup in ascending rg_idx order, ahead of remaining OpenFiles.
+        let (rg0, _g0) = queue.pop(&cancel).expect("rg0");
+        assert!(matches!(
+            rg0,
+            WorkItem::ParquetRowGroup {
+                file_id: 1,
+                rg_idx: 0,
+                ..
+            }
+        ));
+        let (rg1, _g1) = queue.pop(&cancel).expect("rg1");
+        assert!(matches!(
+            rg1,
+            WorkItem::ParquetRowGroup {
+                file_id: 1,
+                rg_idx: 1,
+                ..
+            }
+        ));
+
+        // Remaining OpenFiles in descending size_bytes order: file_id 2 (500) then file_id 0 (100).
+        let (next, _gn) = queue.pop(&cancel).expect("file 2");
+        assert!(matches!(next, WorkItem::OpenFile { file_id: 2, .. }));
+        let (last, _gl) = queue.pop(&cancel).expect("file 0");
+        assert!(matches!(last, WorkItem::OpenFile { file_id: 0, .. }));
+    }
+
+    #[test]
+    fn engine_budget_enforces_limit_and_releases_on_drop() {
+        let budget = EngineBudget::new(2);
+        let cancel = AtomicBool::new(false);
+        let active = AtomicUsize::new(0);
+        let max_observed = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    barrier.wait();
+                    let _permit = budget.acquire(&cancel).expect("acquired permit");
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_observed.fetch_max(now, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        assert!(max_observed.load(Ordering::SeqCst) <= 2);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // Permits are fully restored after all guards drop.
+        let _p1 = budget.acquire(&cancel).unwrap();
+        let _p2 = budget.acquire(&cancel).unwrap();
+    }
+
+    #[test]
+    fn engine_budget_unblocks_on_cancel() {
+        let budget = EngineBudget::new(1);
+        let cancel = AtomicBool::new(false);
+        let _held = budget.acquire(&cancel).expect("first permit");
+
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| budget.acquire(&cancel).is_none());
+            // Give the waiter a chance to enter wait, then cancel.
+            std::thread::yield_now();
+            cancel.store(true, Ordering::Release);
+            budget.notify_cancel();
+            assert!(handle.join().unwrap(), "acquire must unblock with None");
+        });
+    }
+
+    #[test]
+    fn engine_budget_adaptive_internal_threads() {
+        let budget = EngineBudget::new(2);
+        assert_eq!(budget.recommended_internal_threads(8, 0), 8);
+        assert_eq!(budget.recommended_internal_threads(8, 5), 1);
+        assert_eq!(budget.recommended_internal_threads(0, 0), 1);
+
+        let mut stats = WorkloadStats::default();
+        stats.record(Format::Parquet, 128);
+        stats.record(Format::Parquet, 256);
+        assert_eq!(stats.count_for(Format::Parquet), 2);
+        assert_eq!(stats.bytes_for(Format::Parquet), 384);
+        assert_eq!(stats.count_for(Format::ArrowIpc), 0);
+    }
+}

@@ -4,8 +4,17 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+/// Resource weight class used by the scheduler to bound concurrency for heavy engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineClass {
+    /// Pure-Rust / low-memory stateless readers (Parquet, Arrow IPC, CSV, JSONL, SQLite).
+    Lightweight,
+    /// Embedded analytical or C/C++ engines with significant memory or internal thread pools (e.g. DuckDB, HDF5).
+    Heavy,
+}
+
 /// Supported structured data file formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     Parquet,
@@ -20,6 +29,13 @@ impl Format {
             "parquet" => Some(Self::Parquet),
             "arrow" | "arrows" | "ipc" | "feather" => Some(Self::ArrowIpc),
             _ => None,
+        }
+    }
+
+    /// Return the scheduler resource class for this format.
+    pub fn engine_class(self) -> EngineClass {
+        match self {
+            Self::Parquet | Self::ArrowIpc => EngineClass::Lightweight,
         }
     }
 }

@@ -4,9 +4,13 @@
 //! because datasets are commonly gitignored. Set `respect_gitignore: true` to
 //! opt in.
 
+use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 
 use crate::model::Format;
 
@@ -16,6 +20,24 @@ pub struct WalkOptions {
     pub respect_gitignore: bool,
     pub follow_links: bool,
     pub max_depth: Option<usize>,
+}
+
+/// A discovered structured data file with format and size metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredFile {
+    pub path: PathBuf,
+    pub format: Format,
+    pub size_bytes: u64,
+}
+
+fn configure_walk_builder(builder: &mut WalkBuilder, opts: &WalkOptions) {
+    builder
+        .git_ignore(opts.respect_gitignore)
+        .git_global(opts.respect_gitignore)
+        .git_exclude(opts.respect_gitignore)
+        .ignore(opts.respect_gitignore)
+        .follow_links(opts.follow_links)
+        .max_depth(opts.max_depth);
 }
 
 /// Discover all supported data files under `paths` in deterministic order.
@@ -31,13 +53,7 @@ pub fn discover_files(paths: &[PathBuf], opts: &WalkOptions) -> Vec<(PathBuf, Fo
         }
 
         let mut builder = WalkBuilder::new(root);
-        builder
-            .git_ignore(opts.respect_gitignore)
-            .git_global(opts.respect_gitignore)
-            .git_exclude(opts.respect_gitignore)
-            .ignore(opts.respect_gitignore)
-            .follow_links(opts.follow_links)
-            .max_depth(opts.max_depth);
+        configure_walk_builder(&mut builder, opts);
 
         for entry in builder.build().flatten() {
             if entry.file_type().is_some_and(|ft| ft.is_file())
@@ -51,4 +67,83 @@ pub fn discover_files(paths: &[PathBuf], opts: &WalkOptions) -> Vec<(PathBuf, Fo
     results.sort_by(|a, b| a.0.cmp(&b.0));
     results.dedup_by(|a, b| a.0 == b.0);
     results
+}
+
+/// Stream supported data files discovered under `paths` using parallel traversal.
+///
+/// Stops promptly if `cancel` is set or if the receiver drops `tx`.
+pub fn discover_files_streaming(
+    paths: &[PathBuf],
+    opts: &WalkOptions,
+    walk_threads: usize,
+    cancel: &Arc<AtomicBool>,
+    tx: mpsc::SyncSender<DiscoveredFile>,
+) {
+    if paths.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut dirs = Vec::new();
+    for root in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if root.is_file() {
+            if let Some(format) = Format::from_path(root) {
+                let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+                if tx
+                    .send(DiscoveredFile {
+                        path: root.clone(),
+                        format,
+                        size_bytes,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        } else {
+            dirs.push(root);
+        }
+    }
+
+    if dirs.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut builder = WalkBuilder::new(dirs[0]);
+    for dir in &dirs[1..] {
+        builder.add(dir);
+    }
+    configure_walk_builder(&mut builder, opts);
+    builder.threads(walk_threads.clamp(1, 4));
+
+    builder.build_parallel().run(|| {
+        let tx = tx.clone();
+        let cancel = Arc::clone(cancel);
+        Box::new(move |result| {
+            if cancel.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = result else {
+                return WalkState::Continue;
+            };
+            if entry.file_type().is_some_and(|ft| ft.is_file())
+                && let Some(format) = Format::from_path(entry.path())
+            {
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if tx
+                    .send(DiscoveredFile {
+                        path: entry.into_path(),
+                        format,
+                        size_bytes,
+                    })
+                    .is_err()
+                {
+                    return WalkState::Quit;
+                }
+            }
+            WalkState::Continue
+        })
+    });
 }
