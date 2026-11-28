@@ -150,10 +150,7 @@ fn regex_modes_scopes_columns_dictionary_and_max_count() {
 
     // Alternation + anchored regex across Utf8View & Dictionary<Int32, Utf8>
     let mut cfg = SearchConfig::new("^(France|germany-west)$", vec![pq_path.clone()]);
-    cfg.scope = SearchScope {
-        schema: false,
-        values: true,
-    };
+    cfg.scope = SearchScope::values_only();
     let events = collect_events(&cfg);
     let value_hits: Vec<(u64, String, String)> = events
         .iter()
@@ -183,10 +180,7 @@ fn regex_modes_scopes_columns_dictionary_and_max_count() {
         smart_case: true,
         ..Default::default()
     };
-    cfg.scope = SearchScope {
-        schema: false,
-        values: true,
-    };
+    cfg.scope = SearchScope::values_only();
     let summary = search_paths(&cfg, &mut |_| {}).unwrap();
     assert_eq!(summary.total_matches, 2); // germany-west (tag_view) + Germany (country_dict)
 
@@ -201,10 +195,7 @@ fn regex_modes_scopes_columns_dictionary_and_max_count() {
 
     // Schema-only skips values
     let mut cfg = SearchConfig::new("email", vec![pq_path.clone()]);
-    cfg.scope = SearchScope {
-        schema: true,
-        values: false,
-    };
+    cfg.scope = SearchScope::schema_only();
     let events = collect_events(&cfg);
     assert!(events.iter().all(|ev| !matches!(
         ev,
@@ -735,4 +726,289 @@ fn cli_piped_defaults_to_no_heading_and_flag_overrides() {
         .expect("run dripgrep --heading --no-heading");
     assert!(overridden.status.success());
     assert_eq!(String::from_utf8(overridden.stdout).unwrap(), piped_out);
+}
+
+#[test]
+fn nested_parquet_testdata_fixtures_search_schema_and_values() {
+    let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("testdata");
+
+    // 1. nested_maps.snappy.parquet: Map<Utf8, Map<Int32, Boolean>> in column `a`
+    let maps_path = testdata.join("nested_maps.snappy.parquet");
+    let mut maps_cfg = SearchConfig::new(".*", vec![maps_path]);
+    maps_cfg.scope = SearchScope::values_only();
+    let maps_events = collect_events(&maps_cfg);
+    let map_hits: Vec<(u64, String, Option<String>, String)> = maps_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind:
+                    MatchKind::Value {
+                        row,
+                        column,
+                        field_path,
+                        value,
+                        ..
+                    },
+                ..
+            } => Some((*row, column.clone(), field_path.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !map_hits.is_empty(),
+        "expected nested UTF-8 map keys in nested_maps.snappy.parquet"
+    );
+    assert!(
+        map_hits
+            .iter()
+            .all(|(_, col, fp, _)| col == "a" && fp.as_deref() == Some("key"))
+    );
+
+    // 2. nested_lists.snappy.parquet: List<List<List<Utf8>>> in column `a`
+    let lists_path = testdata.join("nested_lists.snappy.parquet");
+    let mut lists_cfg = SearchConfig::new(".*", vec![lists_path]);
+    lists_cfg.scope = SearchScope::values_only();
+    let lists_events = collect_events(&lists_cfg);
+    let list_hits: Vec<(u64, String, Option<String>, String)> = lists_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind:
+                    MatchKind::Value {
+                        row,
+                        column,
+                        field_path,
+                        value,
+                        ..
+                    },
+                ..
+            } => Some((*row, column.clone(), field_path.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !list_hits.is_empty(),
+        "expected nested UTF-8 list values in nested_lists.snappy.parquet"
+    );
+    assert!(
+        list_hits
+            .iter()
+            .all(|(_, col, fp, _)| col == "a" && fp.as_deref() == Some("[][][]"))
+    );
+
+    // 3. nested_structs.rust.parquet: nested Struct fields (e.g. `roll_num.variance`)
+    let structs_path = testdata.join("nested_structs.rust.parquet");
+    let mut structs_cfg = SearchConfig::new("variance", vec![structs_path]);
+    structs_cfg.scope = SearchScope::schema_only();
+    let structs_events = collect_events(&structs_cfg);
+    let struct_hits: Vec<_> = structs_events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind:
+                    MatchKind::Schema {
+                        column,
+                        field_path,
+                        spans,
+                        ..
+                    },
+                ..
+            } => Some((column.clone(), field_path.clone(), spans.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(struct_hits.len(), 36);
+    let roll_hit = struct_hits
+        .iter()
+        .find(|(col, fp, _)| col == "roll_num" && fp.as_deref() == Some("variance"))
+        .expect("roll_num.variance schema match");
+    let display = format!("{}.{}", roll_hit.0, roll_hit.1.as_deref().unwrap());
+    assert_eq!(
+        &display[roll_hit.2[0].start..roll_hit.2[0].end],
+        "variance"
+    );
+}
+
+#[test]
+fn nested_null_masking_and_file_metadata_search() {
+    use arrow_array::builder::{ListBuilder, MapBuilder, StringBuilder, StructBuilder};
+    use arrow_schema::Fields;
+
+    let dir = tempdir().unwrap();
+
+    // Build Struct<city: Utf8> where row 1 is NULL at the Struct level even though child buffer has a value!
+    let struct_fields: Fields = vec![Field::new("city", DataType::Utf8, true)].into();
+    let mut sb = StructBuilder::new(struct_fields.clone(), vec![Box::new(StringBuilder::new())]);
+    sb.field_builder::<StringBuilder>(0)
+        .unwrap()
+        .append_value("Berlin");
+    sb.append(true);
+    sb.field_builder::<StringBuilder>(0)
+        .unwrap()
+        .append_value("HiddenByNullParent");
+    sb.append(false);
+    let struct_arr: ArrayRef = Arc::new(sb.finish());
+
+    // Build List<Struct<name: Utf8>>
+    let elem_fields: Fields = vec![Field::new("name", DataType::Utf8, true)].into();
+    let mut list_builder = ListBuilder::new(arrow_array::builder::StructBuilder::new(
+        elem_fields.clone(),
+        vec![Box::new(StringBuilder::new())],
+    ));
+    {
+        let sb = list_builder.values();
+        sb.field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("AliceTag");
+        sb.append(true);
+        list_builder.append(true);
+
+        let sb = list_builder.values();
+        sb.field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("BobTag");
+        sb.append(true);
+        list_builder.append(true);
+    }
+    let list_arr: ArrayRef = Arc::new(list_builder.finish());
+
+    // Build Map<Utf8, Utf8>
+    let mut map_builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    map_builder.keys().append_value("env_key");
+    map_builder.values().append_value("prod_value");
+    map_builder.append(true).unwrap();
+    map_builder.keys().append_value("region_key");
+    map_builder.values().append_value("eu_value");
+    map_builder.append(true).unwrap();
+    let map_arr: ArrayRef = Arc::new(map_builder.finish());
+
+    let mut metadata = HashMap::new();
+    metadata.insert("author".to_owned(), "bio_team".to_owned());
+    metadata.insert("dataset_note".to_owned(), "contains Berlin sample".to_owned());
+
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("address", DataType::Struct(struct_fields), true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(elem_fields),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new("attrs", map_arr.data_type().clone(), true),
+        ])
+        .with_metadata(metadata),
+    );
+
+    let batch = RecordBatch::try_new(schema, vec![struct_arr, list_arr, map_arr]).unwrap();
+
+    let pq_path = dir.path().join("nested_meta.parquet");
+    let arrow_path = dir.path().join("nested_meta.arrow");
+    write_parquet(&pq_path, &batch);
+    write_arrow_file(&arrow_path, &batch);
+
+    for path in [&pq_path, &arrow_path] {
+        // Null parent Struct must mask child value
+        let hidden_cfg = SearchConfig::new("HiddenByNullParent", vec![path.clone()]);
+        let hidden_summary = search_paths(&hidden_cfg, &mut |_| {}).unwrap();
+        assert_eq!(hidden_summary.total_matches, 0);
+
+        // Search "Berlin" finds both address.city (row 0) AND metadata dataset_note!
+        let berlin_cfg = SearchConfig::new("Berlin", vec![path.clone()]);
+        let berlin_events = collect_events(&berlin_cfg);
+        assert!(berlin_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 0, column, field_path, .. },
+                ..
+            } if column == "address" && field_path.as_deref() == Some("city")
+        )));
+        assert!(berlin_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Metadata { key, .. },
+                ..
+            } if key == "dataset_note"
+        )));
+
+        // Metadata-only skips schema and values
+        let mut meta_cfg = SearchConfig::new("bio_team|Berlin", vec![path.clone()]);
+        meta_cfg.scope = SearchScope::metadata_only();
+        let meta_events = collect_events(&meta_cfg);
+        assert!(meta_events.iter().all(|ev| !matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Schema { .. } | MatchKind::Value { .. },
+                ..
+            }
+        )));
+        assert_eq!(
+            meta_events
+                .iter()
+                .filter(|ev| matches!(ev, SearchEvent::Match { kind: MatchKind::Metadata { .. }, .. }))
+                .count(),
+            2
+        );
+
+        // Column filter skips metadata
+        let mut col_cfg = SearchConfig::new("Berlin", vec![path.clone()]);
+        col_cfg.columns = vec!["address".to_owned()];
+        let col_events = collect_events(&col_cfg);
+        assert!(col_events.iter().all(|ev| !matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Metadata { .. },
+                ..
+            }
+        )));
+
+        // List<Struct<name>> value match
+        let tag_cfg = SearchConfig::new("BobTag", vec![path.clone()]);
+        let tag_events = collect_events(&tag_cfg);
+        assert!(tag_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 1, column, field_path, .. },
+                ..
+            } if column == "tags" && field_path.as_deref() == Some("[].name")
+        )));
+
+        // Map key & value matches
+        let map_cfg = SearchConfig::new("env_key|eu_value", vec![path.clone()]);
+        let map_events = collect_events(&map_cfg);
+        assert!(map_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 0, column, field_path, .. },
+                ..
+            } if column == "attrs" && field_path.as_deref() == Some("key")
+        )));
+        assert!(map_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 1, column, field_path, .. },
+                ..
+            } if column == "attrs" && field_path.as_deref() == Some("value")
+        )));
+    }
+
+    // Check human heading / no-heading formatting on nested + metadata
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cfg = SearchConfig::new("Berlin|bio_team|BobTag", vec![pq_path.clone()]);
+    {
+        let mut printer = Printer::new(OutputFormat::Human, &mut out, &mut err).with_heading(false);
+        search_paths(&cfg, &mut |ev| printer.write_event(&ev).unwrap()).unwrap();
+        printer.flush().unwrap();
+    }
+    assert!(err.is_empty());
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains(&format!("{}:[metadata]:author: bio_team", pq_path.display())));
+    assert!(rendered.contains(&format!("{}:0:address.city: Berlin", pq_path.display())));
+    assert!(rendered.contains(&format!("{}:1:tags[].name: BobTag", pq_path.display())));
 }

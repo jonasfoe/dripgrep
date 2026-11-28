@@ -127,8 +127,9 @@ pub(crate) struct ParquetFileCoordinator {
     format: Format,
     metadata: ArrowReaderMetadata,
     text_indices: Arc<[usize]>,
-    schema_events: Mutex<Vec<SearchEvent>>,
+    header_events: Mutex<Vec<SearchEvent>>,
     schema_matches: u64,
+    metadata_matches: u64,
     columns_scanned: usize,
     max_count: Option<u64>,
     matched: AtomicU64,
@@ -379,17 +380,18 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         }
     }
 
-    let schema_events = std::mem::take(&mut *coord.schema_events.lock().unwrap());
-    let mut events = Vec::with_capacity(schema_events.len() + 2);
+    let header_events = std::mem::take(&mut *coord.header_events.lock().unwrap());
+    let mut events = Vec::with_capacity(header_events.len() + 2);
     events.push(SearchEvent::Begin {
         path: coord.path.clone(),
         format: coord.format,
     });
-    events.extend(schema_events);
+    events.extend(header_events);
 
     let mut stats = FileStats {
         schema_matches: coord.schema_matches,
         value_matches: 0,
+        metadata_matches: coord.metadata_matches,
         rows_scanned: 0,
         columns_scanned: coord.columns_scanned,
     };
@@ -398,7 +400,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         stats.rows_scanned += rg_res.rows_scanned;
         for event in rg_res.events {
             if let Some(limit) = coord.max_count
-                && stats.schema_matches + stats.value_matches >= limit
+                && stats.total_matches() >= limit
             {
                 break;
             }
@@ -407,7 +409,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         }
     }
 
-    let total_matches = stats.schema_matches + stats.value_matches;
+    let total_matches = stats.total_matches();
     events.push(SearchEvent::End {
         path: coord.path.clone(),
         stats,
@@ -453,15 +455,16 @@ fn process_open_file(
                 });
                 Some(FileOutcome {
                     events,
-                    matches: stats.schema_matches + stats.value_matches,
+                    matches: stats.total_matches(),
                     warned: false,
                 })
             }
             Ok(ParquetPlan::FanOut {
                 metadata,
                 text_indices,
-                schema_events,
+                header_events,
                 schema_matches,
+                metadata_matches,
                 columns_scanned,
                 row_groups,
             }) => {
@@ -474,11 +477,12 @@ fn process_open_file(
                     format: file.format,
                     metadata,
                     text_indices,
-                    schema_events: Mutex::new(schema_events),
+                    header_events: Mutex::new(header_events),
                     schema_matches,
+                    metadata_matches,
                     columns_scanned,
                     max_count: file_opts.max_count,
-                    matched: AtomicU64::new(schema_matches),
+                    matched: AtomicU64::new(schema_matches + metadata_matches),
                     slots: Mutex::new(slots),
                     remaining: AtomicUsize::new(num_groups),
                 });
@@ -528,7 +532,7 @@ fn process_open_file(
                     });
                     Some(FileOutcome {
                         events,
-                        matches: stats.schema_matches + stats.value_matches,
+                        matches: stats.total_matches(),
                         warned: false,
                     })
                 }
@@ -773,8 +777,9 @@ mod tests {
             format: Format::Parquet,
             metadata: dummy_meta,
             text_indices: Arc::from([0usize]),
-            schema_events: Mutex::new(Vec::new()),
+            header_events: Mutex::new(Vec::new()),
             schema_matches: 0,
+            metadata_matches: 0,
             columns_scanned: 1,
             max_count: None,
             matched: AtomicU64::new(0),

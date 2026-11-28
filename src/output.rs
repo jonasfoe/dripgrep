@@ -89,20 +89,39 @@ impl<W: Write, E: Write> Printer<W, E> {
                     }
                     match kind {
                         MatchKind::Schema {
-                            column, data_type, ..
-                        } => match table {
-                            Some(tbl) => {
-                                writeln!(self.out, "  {tbl}:[schema] {column} ({data_type})")
-                            }
-                            None => writeln!(self.out, "  [schema] {column} ({data_type})"),
-                        },
-                        MatchKind::Value {
-                            row, column, value, ..
+                            column,
+                            field_path,
+                            data_type,
+                            ..
                         } => {
+                            let col = format_column_path(column, field_path.as_deref());
+                            match table {
+                                Some(tbl) => {
+                                    writeln!(self.out, "  {tbl}:[schema] {col} ({data_type})")
+                                }
+                                None => writeln!(self.out, "  [schema] {col} ({data_type})"),
+                            }
+                        }
+                        MatchKind::Value {
+                            row,
+                            column,
+                            field_path,
+                            value,
+                            ..
+                        } => {
+                            let col = format_column_path(column, field_path.as_deref());
                             let val = single_line(value);
                             match table {
-                                Some(tbl) => writeln!(self.out, "  {tbl}:{row}:{column}: {val}"),
-                                None => writeln!(self.out, "  {row}:{column}: {val}"),
+                                Some(tbl) => writeln!(self.out, "  {tbl}:{row}:{col}: {val}"),
+                                None => writeln!(self.out, "  {row}:{col}: {val}"),
+                            }
+                        }
+                        MatchKind::Metadata { key, value, .. } => {
+                            let k = single_line(key);
+                            let val = single_line(value);
+                            match table {
+                                Some(tbl) => writeln!(self.out, "  {tbl}:[metadata] {k}: {val}"),
+                                None => writeln!(self.out, "  [metadata] {k}: {val}"),
                             }
                         }
                     }
@@ -110,25 +129,48 @@ impl<W: Write, E: Write> Printer<W, E> {
                     let path_display = path.display();
                     match kind {
                         MatchKind::Schema {
-                            column, data_type, ..
-                        } => match table {
-                            Some(tbl) => writeln!(
-                                self.out,
-                                "{path_display}:{tbl}:[schema]:{column} ({data_type})"
-                            ),
-                            None => {
-                                writeln!(self.out, "{path_display}:[schema]:{column} ({data_type})")
-                            }
-                        },
-                        MatchKind::Value {
-                            row, column, value, ..
+                            column,
+                            field_path,
+                            data_type,
+                            ..
                         } => {
+                            let col = format_column_path(column, field_path.as_deref());
+                            match table {
+                                Some(tbl) => writeln!(
+                                    self.out,
+                                    "{path_display}:{tbl}:[schema]:{col} ({data_type})"
+                                ),
+                                None => {
+                                    writeln!(self.out, "{path_display}:[schema]:{col} ({data_type})")
+                                }
+                            }
+                        }
+                        MatchKind::Value {
+                            row,
+                            column,
+                            field_path,
+                            value,
+                            ..
+                        } => {
+                            let col = format_column_path(column, field_path.as_deref());
                             let val = single_line(value);
                             match table {
                                 Some(tbl) => {
-                                    writeln!(self.out, "{path_display}:{tbl}:{row}:{column}: {val}")
+                                    writeln!(self.out, "{path_display}:{tbl}:{row}:{col}: {val}")
                                 }
-                                None => writeln!(self.out, "{path_display}:{row}:{column}: {val}"),
+                                None => writeln!(self.out, "{path_display}:{row}:{col}: {val}"),
+                            }
+                        }
+                        MatchKind::Metadata { key, value, .. } => {
+                            let k = single_line(key);
+                            let val = single_line(value);
+                            match table {
+                                Some(tbl) => {
+                                    writeln!(self.out, "{path_display}:{tbl}:[metadata]:{k}: {val}")
+                                }
+                                None => {
+                                    writeln!(self.out, "{path_display}:[metadata]:{k}: {val}")
+                                }
                             }
                         }
                     }
@@ -139,6 +181,14 @@ impl<W: Write, E: Write> Printer<W, E> {
             }
             SearchEvent::End { .. } => Ok(()),
         }
+    }
+}
+
+fn format_column_path<'a>(column: &'a str, field_path: Option<&str>) -> Cow<'a, str> {
+    match field_path {
+        None | Some("") => Cow::Borrowed(column),
+        Some(fp) if fp.starts_with('[') => Cow::Owned(format!("{column}{fp}")),
+        Some(fp) => Cow::Owned(format!("{column}.{fp}")),
     }
 }
 

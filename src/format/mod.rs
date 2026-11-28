@@ -11,13 +11,43 @@ use arrow_schema::Schema;
 use crate::error::DripError;
 use crate::matcher::Matcher;
 use crate::model::{FileStats, Format, SearchEvent};
-use crate::text::{column_allowed, is_text_type};
+use crate::text::{column_allowed, contains_text_type};
 
 /// Which parts of each file to search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchScope {
     pub schema: bool,
     pub values: bool,
+    pub metadata: bool,
+}
+
+impl SearchScope {
+    /// Search only schema column/field names.
+    pub fn schema_only() -> Self {
+        Self {
+            schema: true,
+            values: false,
+            metadata: false,
+        }
+    }
+
+    /// Search only text cell values.
+    pub fn values_only() -> Self {
+        Self {
+            schema: false,
+            values: true,
+            metadata: false,
+        }
+    }
+
+    /// Search only file/container metadata entries.
+    pub fn metadata_only() -> Self {
+        Self {
+            schema: false,
+            values: false,
+            metadata: true,
+        }
+    }
 }
 
 impl Default for SearchScope {
@@ -25,6 +55,7 @@ impl Default for SearchScope {
         Self {
             schema: true,
             values: true,
+            metadata: true,
         }
     }
 }
@@ -66,14 +97,15 @@ pub(crate) fn search_file_cancellable(
     }
 }
 
-/// Select top-level Arrow column indices matching `is_text_type` and `column_filter`.
+/// Select top-level Arrow column indices containing UTF-8 text (directly or nested)
+/// and allowed by `column_filter`.
 pub fn select_text_column_indices(schema: &Schema, column_filter: &[String]) -> Vec<usize> {
     schema
         .fields()
         .iter()
         .enumerate()
         .filter(|(_, field)| {
-            is_text_type(field.data_type()) && column_allowed(field.name(), column_filter)
+            contains_text_type(field.data_type()) && column_allowed(field.name(), column_filter)
         })
         .map(|(idx, _)| idx)
         .collect()

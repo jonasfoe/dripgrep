@@ -95,7 +95,7 @@ fn run_single_file_cancellable(
 
     match res {
         Ok(stats) => {
-            let matches = stats.schema_matches + stats.value_matches;
+            let matches = stats.total_matches();
             if sink(SearchEvent::End {
                 path: path.to_path_buf(),
                 stats,

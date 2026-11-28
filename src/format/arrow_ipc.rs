@@ -13,7 +13,7 @@ use crate::error::DripError;
 use crate::format::{FileSearchOptions, select_text_column_indices};
 use crate::matcher::Matcher;
 use crate::model::{FileStats, SearchEvent};
-use crate::text::{search_record_batch, search_schema};
+use crate::text::{search_metadata, search_record_batch, search_schema};
 
 enum IpcReader {
     File(FileReader<File>),
@@ -82,12 +82,28 @@ pub(crate) fn search_arrow_ipc_cancellable(
             search_schema(path, &schema, matcher, &opts.columns, opts.max_count, sink);
     }
 
+    if opts.scope.metadata && opts.columns.is_empty() {
+        let remaining = opts
+            .max_count
+            .map(|limit| limit.saturating_sub(stats.schema_matches));
+        if remaining != Some(0) && !schema.metadata().is_empty() {
+            let mut entries: Vec<(&str, &str)> = schema
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            stats.metadata_matches =
+                search_metadata(path, entries.into_iter(), matcher, remaining, sink);
+        }
+    }
+
     if !opts.scope.values || cancel.load(Ordering::Relaxed) {
         return Ok(stats);
     }
 
     if let Some(limit) = opts.max_count
-        && stats.schema_matches >= limit
+        && stats.total_matches() >= limit
     {
         return Ok(stats);
     }
@@ -109,7 +125,7 @@ pub(crate) fn search_arrow_ipc_cancellable(
         let batch_rows = batch.num_rows() as u64;
         let remaining = opts
             .max_count
-            .map(|limit| limit.saturating_sub(stats.schema_matches + stats.value_matches));
+            .map(|limit| limit.saturating_sub(stats.total_matches()));
 
         stats.value_matches += search_record_batch(
             path,
@@ -125,7 +141,7 @@ pub(crate) fn search_arrow_ipc_cancellable(
         stats.rows_scanned = row_offset;
 
         if let Some(limit) = opts.max_count
-            && stats.schema_matches + stats.value_matches >= limit
+            && stats.total_matches() >= limit
         {
             break;
         }

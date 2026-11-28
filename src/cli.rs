@@ -43,13 +43,17 @@ pub struct Cli {
     #[arg(short = 'F', long)]
     pub fixed_strings: bool,
 
-    /// Search only schema (column names), skipping cell values.
-    #[arg(long, conflicts_with = "values_only")]
+    /// Search only schema (column and nested field names), skipping cell values and metadata.
+    #[arg(long, conflicts_with_all = ["values_only", "metadata_only"])]
     pub schema_only: bool,
 
-    /// Search only text cell values, skipping schema column names.
-    #[arg(long, conflicts_with = "schema_only")]
+    /// Search only text cell values, skipping schema and metadata.
+    #[arg(long, conflicts_with_all = ["schema_only", "metadata_only"])]
     pub values_only: bool,
+
+    /// Search only file/container metadata entries, skipping schema and values.
+    #[arg(long, conflicts_with_all = ["schema_only", "values_only"])]
+    pub metadata_only: bool,
 
     /// Restrict search to the specified column name (repeatable).
     #[arg(short = 'c', long = "column", value_name = "NAME")]
@@ -84,15 +88,11 @@ impl Cli {
     /// Convert parsed CLI arguments into a [`SearchConfig`].
     pub fn into_config(self) -> SearchConfig {
         let scope = if self.schema_only {
-            SearchScope {
-                schema: true,
-                values: false,
-            }
+            SearchScope::schema_only()
         } else if self.values_only {
-            SearchScope {
-                schema: false,
-                values: true,
-            }
+            SearchScope::values_only()
+        } else if self.metadata_only {
+            SearchScope::metadata_only()
         } else {
             SearchScope::default()
         };

@@ -15,7 +15,7 @@ use crate::error::DripError;
 use crate::format::{FileSearchOptions, select_text_column_indices};
 use crate::matcher::Matcher;
 use crate::model::{FileStats, SearchEvent};
-use crate::text::{search_record_batch, search_schema};
+use crate::text::{search_metadata, search_record_batch, search_schema};
 
 #[derive(Default)]
 pub(crate) struct RowGroupResult {
@@ -31,11 +31,60 @@ pub(crate) enum ParquetPlan {
     FanOut {
         metadata: ArrowReaderMetadata,
         text_indices: Arc<[usize]>,
-        schema_events: Vec<SearchEvent>,
+        header_events: Vec<SearchEvent>,
         schema_matches: u64,
+        metadata_matches: u64,
         columns_scanned: usize,
         row_groups: Vec<(usize, u64)>,
     },
+}
+
+fn search_parquet_headers(
+    path: &Path,
+    reader_meta: &ArrowReaderMetadata,
+    matcher: &Matcher,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    if opts.scope.schema {
+        stats.schema_matches = search_schema(
+            path,
+            reader_meta.schema(),
+            matcher,
+            &opts.columns,
+            opts.max_count,
+            sink,
+        );
+    }
+
+    if opts.scope.metadata && opts.columns.is_empty() {
+        let remaining = opts
+            .max_count
+            .map(|limit| limit.saturating_sub(stats.schema_matches));
+        if remaining != Some(0) {
+            let mut entries: Vec<(&str, &str)> = reader_meta
+                .schema()
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            if let Some(kv_list) = reader_meta.metadata().file_metadata().key_value_metadata() {
+                for kv in kv_list {
+                    if kv.key == "ARROW:schema" {
+                        continue;
+                    }
+                    let val = kv.value.as_deref().unwrap_or("");
+                    if !entries.iter().any(|(ek, ev)| *ek == kv.key && *ev == val) {
+                        entries.push((kv.key.as_str(), val));
+                    }
+                }
+            }
+            entries.sort_unstable();
+            stats.metadata_matches =
+                search_metadata(path, entries.into_iter(), matcher, remaining, sink);
+        }
+    }
 }
 
 /// Search a Parquet file's schema and/or projected text columns sequentially.
@@ -61,23 +110,13 @@ pub(crate) fn search_parquet_cancellable(
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
-
-    if opts.scope.schema {
-        stats.schema_matches = search_schema(
-            path,
-            arrow_schema,
-            matcher,
-            &opts.columns,
-            opts.max_count,
-            sink,
-        );
-    }
+    search_parquet_headers(path, &reader_meta, matcher, opts, &mut stats, sink);
 
     if !opts.scope.values
         || cancel.load(Ordering::Relaxed)
         || opts
             .max_count
-            .is_some_and(|limit| stats.schema_matches >= limit)
+            .is_some_and(|limit| stats.total_matches() >= limit)
     {
         return Ok(stats);
     }
@@ -113,27 +152,24 @@ pub(crate) fn prepare_parquet(
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
-    let mut schema_events = Vec::new();
-
-    if opts.scope.schema {
-        stats.schema_matches = search_schema(
-            path,
-            arrow_schema,
-            matcher,
-            &opts.columns,
-            opts.max_count,
-            &mut |ev| schema_events.push(ev),
-        );
-    }
+    let mut header_events = Vec::new();
+    search_parquet_headers(
+        path,
+        &reader_meta,
+        matcher,
+        opts,
+        &mut stats,
+        &mut |ev| header_events.push(ev),
+    );
 
     if !opts.scope.values
         || cancel.load(Ordering::Relaxed)
         || opts
             .max_count
-            .is_some_and(|limit| stats.schema_matches >= limit)
+            .is_some_and(|limit| stats.total_matches() >= limit)
     {
         return Ok(ParquetPlan::Completed {
-            events: schema_events,
+            events: header_events,
             stats,
         });
     }
@@ -142,14 +178,14 @@ pub(crate) fn prepare_parquet(
     stats.columns_scanned = text_indices.len();
     if text_indices.is_empty() {
         return Ok(ParquetPlan::Completed {
-            events: schema_events,
+            events: header_events,
             stats,
         });
     }
 
     let num_row_groups = reader_meta.metadata().num_row_groups();
     if !opts.parallel || num_row_groups <= 1 {
-        let mut events = schema_events;
+        let mut events = header_events;
         let stats = scan_parquet_sequential(
             path,
             file,
@@ -180,8 +216,9 @@ pub(crate) fn prepare_parquet(
     Ok(ParquetPlan::FanOut {
         metadata: reader_meta,
         text_indices: Arc::from(text_indices),
-        schema_events,
+        header_events,
         schema_matches: stats.schema_matches,
+        metadata_matches: stats.metadata_matches,
         columns_scanned: stats.columns_scanned,
         row_groups,
     })
@@ -277,7 +314,7 @@ fn scan_parquet_sequential(
         let batch_rows = batch.num_rows() as u64;
         let remaining = opts
             .max_count
-            .map(|limit| limit.saturating_sub(stats.schema_matches + stats.value_matches));
+            .map(|limit| limit.saturating_sub(stats.total_matches()));
 
         stats.value_matches += search_record_batch(
             path,
@@ -293,7 +330,7 @@ fn scan_parquet_sequential(
         stats.rows_scanned = row_offset;
 
         if let Some(limit) = opts.max_count
-            && stats.schema_matches + stats.value_matches >= limit
+            && stats.total_matches() >= limit
         {
             break;
         }

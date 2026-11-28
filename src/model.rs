@@ -47,21 +47,33 @@ pub struct MatchSpan {
     pub end: usize,
 }
 
-/// Payload distinguishing schema matches from cell value matches.
+/// Payload distinguishing schema, cell value, and metadata/header matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MatchKind {
-    /// A match against a column name in the file's schema.
+    /// A match against a column name (or nested struct field name) in the file's schema.
     Schema {
         column: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_path: Option<String>,
         data_type: String,
         spans: Vec<MatchSpan>,
     },
-    /// A match against a text cell value.
+    /// A match against a text cell value (top-level or nested).
     Value {
         row: u64,
         column: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_path: Option<String>,
         value: String,
+        spans: Vec<MatchSpan>,
+    },
+    /// A match against file/container metadata or header entries (no row index).
+    Metadata {
+        key: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        key_spans: Vec<MatchSpan>,
         spans: Vec<MatchSpan>,
     },
 }
@@ -71,8 +83,17 @@ pub enum MatchKind {
 pub struct FileStats {
     pub schema_matches: u64,
     pub value_matches: u64,
+    #[serde(default)]
+    pub metadata_matches: u64,
     pub rows_scanned: u64,
     pub columns_scanned: usize,
+}
+
+impl FileStats {
+    /// Total matches emitted across schema, values, and metadata.
+    pub fn total_matches(self) -> u64 {
+        self.schema_matches + self.value_matches + self.metadata_matches
+    }
 }
 
 /// Streaming NDJSON search event emitted during a search.
