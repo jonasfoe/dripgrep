@@ -53,20 +53,22 @@ fn is_sqlite_lock_error(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn build_immutable_uri(path: &Path) -> String {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let mut s = abs.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix("//?/") {
+fn build_immutable_uri_from_str(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("//?/UNC/") {
+        s = format!("//{}", &s[8..]);
+    } else if let Some(stripped) = s.strip_prefix("//?/") {
         s = stripped.to_owned();
     }
-    let mut encoded = String::with_capacity(s.len() + 32);
-    encoded.push_str("file:");
+
+    let mut encoded = String::with_capacity(s.len() + 36);
+    if s.starts_with("//") {
+        // UNC path (`//host/share/...`): `file://` + `//host/...` produces `file:////host/...`
+        // (empty authority in SQLite's `sqlite3ParseUri`, avoiding `invalid uri authority`).
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:");
+    }
     for ch in s.chars() {
         match ch {
             '%' => encoded.push_str("%25"),
@@ -77,6 +79,17 @@ fn build_immutable_uri(path: &Path) -> String {
     }
     encoded.push_str("?mode=ro&immutable=1");
     encoded
+}
+
+fn build_immutable_uri(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    build_immutable_uri_from_str(&abs.to_string_lossy())
 }
 
 /// Search all user tables in a SQLite database read-only, emitting `table: Some(...)` coordinates.
@@ -478,4 +491,33 @@ fn search_sqlite_table_where(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_immutable_uri_from_str;
+
+    #[test]
+    fn builds_unc_and_posix_immutable_uris() {
+        assert_eq!(
+            build_immutable_uri_from_str("/home/jonas/data/a#b?1%.sqlite"),
+            "file:/home/jonas/data/a%23b%3F1%25.sqlite?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            build_immutable_uri_from_str(r"C:\data\chinook.sqlite"),
+            "file:C:/data/chinook.sqlite?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            build_immutable_uri_from_str(r"\\?\C:\data\chinook.sqlite"),
+            "file:C:/data/chinook.sqlite?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            build_immutable_uri_from_str(r"\\wsl.localhost\Ubuntu\home\chinook.sqlite"),
+            "file:////wsl.localhost/Ubuntu/home/chinook.sqlite?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            build_immutable_uri_from_str(r"\\?\UNC\wsl.localhost\Ubuntu\home\chinook.sqlite"),
+            "file:////wsl.localhost/Ubuntu/home/chinook.sqlite?mode=ro&immutable=1"
+        );
+    }
 }
