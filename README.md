@@ -61,13 +61,23 @@ dg --json -m 5 "gmail" ./testdata
 
 ### Example Output
 
-**Human-readable (default):**
+**Terminal (default when stdout is a TTY, or force with `--heading`):**
 
 ```text
 data/users.parquet
   [schema] email (Utf8)
   2:email: bob+email@berlin.de
   41:notes: Contact via email
+```
+
+**Piped / bash-friendly (default when stdout is piped, or force with `--no-heading`):**
+
+Every line is self-contained (with no blank separator lines and newlines escaped) so standard tools like `grep`, `awk`, `cut`, and `wc -l` work directly:
+
+```text
+data/users.parquet:[schema]:email (Utf8)
+data/users.parquet:2:email: bob+email@berlin.de
+data/users.parquet:41:notes: Contact via email
 ```
 
 **Streaming NDJSON (`--json`):**
@@ -92,6 +102,8 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--values-only` | Search text cell values only (skip schema) |
 | `-c`, `--column <NAME>` | Restrict search to column `NAME` (repeatable) |
 | `-m`, `--max-count <N>` | Stop searching a file after `N` matches |
+| `--heading` | Group matches under file paths (default on a TTY) |
+| `--no-heading` | Prefix every match line with its file path (default when piped) |
 | `--json` | Emit streaming NDJSON events |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
 | `-j`, `--threads <NUM>` | Worker thread count (`0` = auto, `1` = sequential) |

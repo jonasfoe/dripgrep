@@ -1,5 +1,6 @@
 //! Human-readable and NDJSON output printers for [`SearchEvent`].
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -18,20 +19,35 @@ pub struct Printer<W: Write, E: Write> {
     format: OutputFormat,
     out: W,
     err: E,
+    heading: bool,
     current_file: Option<PathBuf>,
     printed_header: bool,
+    any_file_printed: bool,
 }
 
 impl<W: Write, E: Write> Printer<W, E> {
     /// Create a new printer writing matches to `out` and warnings (in human mode) to `err`.
+    ///
+    /// Human output defaults to grouped file headings (`heading = true`); use
+    /// [`Printer::with_heading`] to switch between grouped terminal headings and
+    /// self-contained per-line file prefixes.
     pub fn new(format: OutputFormat, out: W, err: E) -> Self {
         Self {
             format,
             out,
             err,
+            heading: true,
             current_file: None,
             printed_header: false,
+            any_file_printed: false,
         }
+    }
+
+    /// Control whether human output groups matches under a file-path heading (`true`)
+    /// or prefixes every match line with its file path (`false`).
+    pub fn with_heading(mut self, heading: bool) -> Self {
+        self.heading = heading;
+        self
     }
 
     /// Emit a single [`SearchEvent`].
@@ -58,25 +74,63 @@ impl<W: Write, E: Write> Printer<W, E> {
                 self.printed_header = false;
                 Ok(())
             }
-            SearchEvent::Match { path, kind, .. } => {
-                if !self.printed_header || self.current_file.as_ref() != Some(path) {
-                    if self.printed_header {
-                        writeln!(self.out)?;
+            SearchEvent::Match {
+                path, table, kind, ..
+            } => {
+                if self.heading {
+                    if !self.printed_header || self.current_file.as_ref() != Some(path) {
+                        if self.any_file_printed {
+                            writeln!(self.out)?;
+                        }
+                        writeln!(self.out, "{}", path.display())?;
+                        self.current_file = Some(path.clone());
+                        self.printed_header = true;
+                        self.any_file_printed = true;
                     }
-                    writeln!(self.out, "{}", path.display())?;
-                    self.current_file = Some(path.clone());
-                    self.printed_header = true;
-                }
-                match kind {
-                    MatchKind::Schema {
-                        column, data_type, ..
-                    } => {
-                        writeln!(self.out, "  [schema] {column} ({data_type})")
+                    match kind {
+                        MatchKind::Schema {
+                            column, data_type, ..
+                        } => match table {
+                            Some(tbl) => {
+                                writeln!(self.out, "  {tbl}:[schema] {column} ({data_type})")
+                            }
+                            None => writeln!(self.out, "  [schema] {column} ({data_type})"),
+                        },
+                        MatchKind::Value {
+                            row, column, value, ..
+                        } => {
+                            let val = single_line(value);
+                            match table {
+                                Some(tbl) => writeln!(self.out, "  {tbl}:{row}:{column}: {val}"),
+                                None => writeln!(self.out, "  {row}:{column}: {val}"),
+                            }
+                        }
                     }
-                    MatchKind::Value {
-                        row, column, value, ..
-                    } => {
-                        writeln!(self.out, "  {row}:{column}: {value}")
+                } else {
+                    let path_display = path.display();
+                    match kind {
+                        MatchKind::Schema {
+                            column, data_type, ..
+                        } => match table {
+                            Some(tbl) => writeln!(
+                                self.out,
+                                "{path_display}:{tbl}:[schema]:{column} ({data_type})"
+                            ),
+                            None => {
+                                writeln!(self.out, "{path_display}:[schema]:{column} ({data_type})")
+                            }
+                        },
+                        MatchKind::Value {
+                            row, column, value, ..
+                        } => {
+                            let val = single_line(value);
+                            match table {
+                                Some(tbl) => {
+                                    writeln!(self.out, "{path_display}:{tbl}:{row}:{column}: {val}")
+                                }
+                                None => writeln!(self.out, "{path_display}:{row}:{column}: {val}"),
+                            }
+                        }
                     }
                 }
             }
@@ -86,4 +140,19 @@ impl<W: Write, E: Write> Printer<W, E> {
             SearchEvent::End { .. } => Ok(()),
         }
     }
+}
+
+fn single_line(s: &str) -> Cow<'_, str> {
+    if !s.contains(['\n', '\r']) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
 }

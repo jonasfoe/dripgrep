@@ -615,3 +615,124 @@ fn cli_broken_pipe_exits_zero() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn human_output_heading_and_no_heading_modes() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "email",
+        DataType::Utf8,
+        false,
+    )]));
+    let batch_a = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec![
+            "alice+email@example.org",
+            "line1\nemail\r\nline2",
+        ]))],
+    )
+    .unwrap();
+    let batch_b = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(StringArray::from(vec!["bob+email@berlin.de"]))],
+    )
+    .unwrap();
+
+    let a_path = dir.path().join("a.parquet");
+    let b_path = dir.path().join("b.parquet");
+    write_parquet(&a_path, &batch_a);
+    write_parquet(&b_path, &batch_b);
+
+    let mut cfg = SearchConfig::new("email", vec![a_path.clone(), b_path.clone()]);
+    cfg.threads = 1;
+
+    // Grouped heading mode (TTY style): blank line between files, escaped newlines.
+    let mut out_heading = Vec::new();
+    let mut err_heading = Vec::new();
+    {
+        let mut printer = Printer::new(OutputFormat::Human, &mut out_heading, &mut err_heading)
+            .with_heading(true);
+        search_paths(&cfg, &mut |ev| {
+            printer.write_event(&ev).unwrap();
+        })
+        .unwrap();
+        printer.flush().unwrap();
+    }
+    assert!(err_heading.is_empty());
+    let heading_str = String::from_utf8(out_heading).unwrap();
+    let expected_heading = format!(
+        "{}\n  [schema] email (Utf8)\n  0:email: alice+email@example.org\n  1:email: line1\\nemail\\r\\nline2\n\n{}\n  [schema] email (Utf8)\n  0:email: bob+email@berlin.de\n",
+        a_path.display(),
+        b_path.display()
+    );
+    assert_eq!(heading_str, expected_heading);
+
+    // Self-contained line mode (piped style): every line prefixed with path, zero blank lines.
+    let mut out_flat = Vec::new();
+    let mut err_flat = Vec::new();
+    {
+        let mut printer =
+            Printer::new(OutputFormat::Human, &mut out_flat, &mut err_flat).with_heading(false);
+        search_paths(&cfg, &mut |ev| {
+            printer.write_event(&ev).unwrap();
+        })
+        .unwrap();
+        printer.flush().unwrap();
+    }
+    assert!(err_flat.is_empty());
+    let flat_str = String::from_utf8(out_flat).unwrap();
+    let expected_flat = format!(
+        "{}:[schema]:email (Utf8)\n{}:0:email: alice+email@example.org\n{}:1:email: line1\\nemail\\r\\nline2\n{}:[schema]:email (Utf8)\n{}:0:email: bob+email@berlin.de\n",
+        a_path.display(),
+        a_path.display(),
+        a_path.display(),
+        b_path.display(),
+        b_path.display()
+    );
+    assert_eq!(flat_str, expected_flat);
+}
+
+#[test]
+fn cli_piped_defaults_to_no_heading_and_flag_overrides() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.parquet");
+    let b_path = dir.path().join("b.parquet");
+    write_parquet(&a_path, &build_fixture_batch());
+    write_parquet(&b_path, &build_fixture_batch());
+
+    // Piped stdout defaults to self-contained lines (no headings, no blank lines).
+    let piped = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["-j", "1", "email"])
+        .arg(dir.path())
+        .output()
+        .expect("run dripgrep piped");
+    assert!(piped.status.success());
+    let piped_out = String::from_utf8(piped.stdout).unwrap();
+    let lines: Vec<&str> = piped_out.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.is_empty() && l.contains(".parquet:"))
+    );
+
+    // --heading forces grouped headings even when piped.
+    let forced_heading = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["-j", "1", "--heading", "email"])
+        .arg(dir.path())
+        .output()
+        .expect("run dripgrep --heading");
+    assert!(forced_heading.status.success());
+    let heading_out = String::from_utf8(forced_heading.stdout).unwrap();
+    assert!(heading_out.contains("\n  [schema] email (Utf8)\n"));
+    assert!(heading_out.contains("\n\n"));
+
+    // Last flag wins: --heading --no-heading yields self-contained lines.
+    let overridden = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["-j", "1", "--heading", "--no-heading", "email"])
+        .arg(dir.path())
+        .output()
+        .expect("run dripgrep --heading --no-heading");
+    assert!(overridden.status.success());
+    assert_eq!(String::from_utf8(overridden.stdout).unwrap(), piped_out);
+}

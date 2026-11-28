@@ -1,6 +1,6 @@
 //! Command-line interface for `dripgrep` / `dg`.
 
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, IsTerminal};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +63,14 @@ pub struct Cli {
     #[arg(long)]
     pub json: bool,
 
+    /// Print file paths above grouped matches (default when stdout is a terminal).
+    #[arg(long, overrides_with = "no_heading")]
+    pub heading: bool,
+
+    /// Print file path prefix on every match line (default when stdout is piped).
+    #[arg(long = "no-heading", overrides_with = "heading")]
+    pub no_heading: bool,
+
     /// Respect .gitignore / .ignore rules (disabled by default).
     #[arg(long)]
     pub respect_gitignore: bool,
@@ -118,11 +126,19 @@ pub fn run() -> ExitCode {
     } else {
         OutputFormat::Human
     };
+    let stdout = io::stdout();
+    let heading = if cli.heading {
+        true
+    } else if cli.no_heading {
+        false
+    } else {
+        stdout.is_terminal()
+    };
     let config = cli.into_config();
 
-    let stdout = io::stdout();
     let stderr = io::stderr();
-    let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock());
+    let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())
+        .with_heading(heading);
 
     let cancel = Arc::new(AtomicBool::new(false));
     let mut io_err: Option<io::Error> = None;
