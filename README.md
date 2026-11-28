@@ -11,12 +11,33 @@
   </p>
 </div>
 
+## Installation
+
+Requires a Rust toolchain (`rustup` / `cargo`, edition 2024). Installing places both `dripgrep` and the `dg` shorthand binary on your Cargo `PATH` (`~/.cargo/bin` by default):
+
+```bash
+# Install directly from GitHub
+cargo install --git https://github.com/jonasfoe/dripgrep
+
+# Or install from a local clone
+git clone https://github.com/jonasfoe/dripgrep.git
+cd dripgrep
+cargo install --path .
+```
+
+To try it out without installing:
+
+```bash
+cargo run --release -- --help
+cargo run --release --bin dg -- "email" ./testdata
+```
+
 ## Current Scope
 
 - **Formats:** Apache Parquet (`.parquet`) and Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`)
 - **Search targets:** Schema column names + UTF-8 text columns (`Utf8`, `LargeUtf8`, `Utf8View`, and `Dictionary<_, Utf8|LargeUtf8|Utf8View>`)
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
-- **Parallelism:** Shared `rayon` worker pool across files and Parquet row-group chunks (`-j` / `--threads`, default auto; `-j 1` for sequential deterministic order)
+- **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
 - **Defaults:** Searches both schema and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in)
 
 ## Usage
@@ -28,16 +49,61 @@ dg "email"
 # Case-insensitive regex search on a specific directory using 4 threads
 dg -j 4 -i "germany|france" ./testdata
 
-# Schema-only search (decodes metadata only for Parquet)
+# Restrict search to specific columns (values only)
+dg --values-only -c email -c notes "berlin" ./testdata
+
+# Schema-only search (decodes Parquet metadata without scanning row data)
 dg --schema-only "first_name" ./testdata
 
-# Streaming NDJSON output for editor/tool integrations
+# Streaming NDJSON output capped at 5 matches per file
 dg --json -m 5 "gmail" ./testdata
 ```
 
+### Example Output
+
+**Human-readable (default):**
+
+```text
+data/users.parquet
+  [schema] email (Utf8)
+  2:email: bob+email@berlin.de
+  41:notes: Contact via email
+```
+
+**Streaming NDJSON (`--json`):**
+
+Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` or `kind: "value"`), and an `end` summary frame (or a non-fatal `warning` frame if an individual file fails to parse):
+
+```json
+{"type":"begin","path":"data/users.parquet","format":"parquet"}
+{"type":"match","path":"data/users.parquet","table":null,"kind":"schema","column":"email","data_type":"Utf8","spans":[{"start":0,"end":5}]}
+{"type":"match","path":"data/users.parquet","table":null,"kind":"value","row":2,"column":"email","value":"bob+email@berlin.de","spans":[{"start":4,"end":9}]}
+{"type":"end","path":"data/users.parquet","stats":{"schema_matches":1,"value_matches":1,"rows_scanned":1000,"columns_scanned":2}}
+```
+
+## Options & Exit Codes
+
+| Flag | Description |
+| --- | --- |
+| `-i`, `--ignore-case` | Case-insensitive matching |
+| `-S`, `--smart-case` | Case-insensitive unless pattern has uppercase characters |
+| `-F`, `--fixed-strings` | Treat pattern as a literal string |
+| `--schema-only` | Search column names only (skip cell values) |
+| `--values-only` | Search text cell values only (skip schema) |
+| `-c`, `--column <NAME>` | Restrict search to column `NAME` (repeatable) |
+| `-m`, `--max-count <N>` | Stop searching a file after `N` matches |
+| `--json` | Emit streaming NDJSON events |
+| `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
+| `-j`, `--threads <NUM>` | Worker thread count (`0` = auto, `1` = sequential) |
+
+**Exit codes** (matching `ripgrep`):
+- `0`: One or more matches found (or clean exit on `BrokenPipe`, e.g. `dg ... | head`)
+- `1`: No matches found
+- `2`: Invalid arguments/pattern or fatal I/O error
+
 ## Planned Backlog
 
-- Additional formats: CSV/TSV, JSONL, DuckDB
+- Additional formats: CSV/TSV, JSONL, SQLite, DuckDB
 - Format filtering: `--no-text` (skip uncompressed plain-text formats) and `-t`/`-T` format include/exclude flags
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Nested text traversal (`List`, `Struct`, `Map`)

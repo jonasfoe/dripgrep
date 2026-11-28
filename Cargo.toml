@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "ripgrep-class search for structured columnar data (Parquet, Arrow, and more)"
+default-run = "dripgrep"
 
 [lib]
 name = "dripgrep"
