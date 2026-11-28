@@ -145,6 +145,121 @@ pub(crate) fn search_jsonl_cancellable(
     Ok(stats)
 }
 
+/// Search a standalone `.json` / `.json.gz` file (array of objects -> rows, or single object -> row 0).
+pub(crate) fn search_json_cancellable(
+    path: &Path,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    let mut stats = FileStats::default();
+
+    let schema_only = match query {
+        SearchQuery::Pattern(_) => {
+            if !opts.scope.schema && !opts.scope.values {
+                return Ok(stats);
+            }
+            opts.scope.schema && !opts.scope.values
+        }
+        SearchQuery::Where(preds) => {
+            if !opts.scope.values || preds.is_empty() {
+                return Ok(stats);
+            }
+            false
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(stats);
+    }
+
+    let reader = open_maybe_gzip_bufread(path)?;
+    let root: Value = serde_json::from_reader(reader)?;
+    let mut seen_schema_paths: HashSet<String> = HashSet::new();
+    let mut seen_top_cols: HashSet<String> = HashSet::new();
+
+    match root {
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let row_idx = idx as u64;
+                if schema_only && row_idx >= SCHEMA_ONLY_SAMPLE_LINES {
+                    break;
+                }
+                if (row_idx & 255) == 0 && cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(limit) = opts.max_count
+                    && stats.total_matches() >= limit
+                {
+                    break;
+                }
+                match query {
+                    SearchQuery::Pattern(matcher) => search_json_record_pattern(
+                        path,
+                        row_idx,
+                        item,
+                        matcher,
+                        opts,
+                        &mut stats,
+                        &mut seen_schema_paths,
+                        &mut seen_top_cols,
+                        sink,
+                    ),
+                    SearchQuery::Where(preds) => search_json_record_where(
+                        path,
+                        row_idx,
+                        item,
+                        preds,
+                        opts,
+                        &mut stats,
+                        &mut seen_top_cols,
+                        sink,
+                    ),
+                }
+                stats.rows_scanned = row_idx + 1;
+            }
+        }
+        other => {
+            if !opts
+                .max_count
+                .is_some_and(|limit| stats.total_matches() >= limit)
+            {
+                match query {
+                    SearchQuery::Pattern(matcher) => search_json_record_pattern(
+                        path,
+                        0,
+                        &other,
+                        matcher,
+                        opts,
+                        &mut stats,
+                        &mut seen_schema_paths,
+                        &mut seen_top_cols,
+                        sink,
+                    ),
+                    SearchQuery::Where(preds) => search_json_record_where(
+                        path,
+                        0,
+                        &other,
+                        preds,
+                        opts,
+                        &mut stats,
+                        &mut seen_top_cols,
+                        sink,
+                    ),
+                }
+                stats.rows_scanned = 1;
+            }
+        }
+    }
+
+    if opts.scope.values {
+        stats.columns_scanned = seen_top_cols.len();
+    }
+
+    Ok(stats)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_json_record_pattern(
     path: &Path,

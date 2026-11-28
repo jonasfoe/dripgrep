@@ -34,11 +34,11 @@ cargo run --release --bin dg -- "email" ./testdata
 
 ## Current Scope
 
-- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), and streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`) — including multi-member / BGZF `.gz` streams. Plain `.json` files are intentionally skipped.
+- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
 - **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`) top-level and inside nested Parquet/Arrow (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures, plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, and strings without brittle CSV type inference)
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
 - **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
-- **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `--no-text` to skip uncompressed `.csv`/`.tsv`/`.jsonl`/`.ndjson` files while keeping binary formats and `.gz` streams
+- **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `--no-text` to skip uncompressed `.csv`/`.tsv`/`.jsonl`/`.json` files while keeping binary formats and `.gz` streams, or `-t`/`-T` (`--type-list`) to filter formats
 
 ## Usage
 
@@ -66,6 +66,11 @@ dg --where "user_id*:1000" --where "status:failed" ./testdata
 
 # Skip uncompressed CSV/TSV/JSONL (keep Parquet, Arrow, and .csv.gz/.tsv.gz/.jsonl.gz)
 dg --no-text "email" ./testdata
+
+# Inspect supported formats or filter by format type (-t / -T)
+dg --type-list
+dg -t parquet -t json "berlin" ./testdata
+dg -T csv "berlin" ./testdata
 
 # Streaming NDJSON output capped at 5 matches per file
 dg --json -m 5 "gmail" ./testdata
@@ -120,7 +125,10 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--no-heading` | Prefix every match line with its file path (default when piped) |
 | `--json` | Emit streaming NDJSON events |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
-| `--no-text` | Skip uncompressed plain-text formats (`.csv`, `.tsv`, `.jsonl`, `.ndjson`), keeping binary and `.gz` files |
+| `--no-text` | Skip uncompressed plain-text formats (`.csv`, `.tsv`, `.jsonl`, `.json`), keeping binary and `.gz` files |
+| `-t`, `--type <TYPE>` | Search only files matching `TYPE` (repeatable; e.g. `-t parquet`, `-t json`) |
+| `-T`, `--type-not <TYPE>` | Exclude files matching `TYPE` (repeatable; e.g. `-T csv`) |
+| `--type-list` | Print all supported format types and extensions (combine with `--json` for machine output) |
 | `-j`, `--threads <NUM>` | Worker thread count (`0` = auto, `1` = sequential) |
 
 **Exit codes** (matching `ripgrep`):
@@ -131,7 +139,6 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 ## Planned Backlog
 
 - Additional formats: SQLite, DuckDB, and bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
-- Format filtering: `rg`-style `-t`/`-T` format include/exclude flags
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
 

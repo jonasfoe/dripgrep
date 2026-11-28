@@ -42,4 +42,8 @@ pub enum DripError {
     /// File extension or header is not a supported format.
     #[error("unsupported format for {0}")]
     UnsupportedFormat(PathBuf),
+
+    /// Unknown format specifier passed to `-t` / `-T`.
+    #[error("unknown format type '{0}' (run --type-list to see supported formats)")]
+    UnknownFormat(String),
 }

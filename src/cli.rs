@@ -10,8 +10,10 @@ use std::sync::atomic::AtomicBool;
 use clap::Parser;
 
 use crate::SearchConfig;
+use crate::error::DripError;
 use crate::format::SearchScope;
 use crate::matcher::MatcherOptions;
+use crate::model::Format;
 use crate::output::{OutputFormat, Printer};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
@@ -85,14 +87,36 @@ pub struct Cli {
     #[arg(long)]
     pub no_text: bool,
 
+    /// Only search files matching TYPE (repeatable; run --type-list to see types).
+    #[arg(short = 't', long = "type", value_name = "TYPE")]
+    pub include_types: Vec<String>,
+
+    /// Exclude files matching TYPE (repeatable; run --type-list to see types).
+    #[arg(short = 'T', long = "type-not", value_name = "TYPE")]
+    pub exclude_types: Vec<String>,
+
+    /// List all supported file format types and extensions, then exit.
+    #[arg(long)]
+    pub type_list: bool,
+
     /// Number of worker threads (0 = automatic).
     #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0)]
     pub threads: usize,
 }
 
+fn parse_format_list(raw: &[String]) -> Result<Vec<Format>, DripError> {
+    raw.iter()
+        .map(|s| {
+            Format::parse_type_name(s).ok_or_else(|| DripError::UnknownFormat(s.clone()))
+        })
+        .collect()
+}
+
 impl Cli {
-    /// Convert parsed CLI arguments into a [`SearchConfig`].
-    pub fn into_config(self) -> SearchConfig {
+    /// Convert parsed CLI arguments into a [`SearchConfig`], validating `-t` / `-T` types.
+    pub fn try_into_config(self) -> Result<SearchConfig, DripError> {
+        let include_types = parse_format_list(&self.include_types)?;
+        let exclude_types = parse_format_list(&self.exclude_types)?;
         let scope = if self.schema_only {
             SearchScope::schema_only()
         } else if self.values_only {
@@ -122,7 +146,7 @@ impl Cli {
             (String::new(), paths)
         };
 
-        SearchConfig {
+        Ok(SearchConfig {
             pattern,
             where_clauses: self.where_clauses,
             paths,
@@ -134,13 +158,20 @@ impl Cli {
             walk: WalkOptions {
                 respect_gitignore: self.respect_gitignore,
                 no_text: self.no_text,
+                include_types,
+                exclude_types,
                 ..WalkOptions::default()
             },
             scope,
             columns: self.columns,
             max_count: self.max_count,
             threads: self.threads,
-        }
+        })
+    }
+
+    /// Convert parsed CLI arguments into a [`SearchConfig`].
+    pub fn into_config(self) -> SearchConfig {
+        self.try_into_config().expect("valid CLI arguments")
     }
 }
 
@@ -148,6 +179,44 @@ impl Cli {
 /// `0` if matches were found, `1` if no matches were found, `2` on error.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    if cli.type_list {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        if cli.json {
+            let res = serde_json::to_writer(&mut lock, Format::all_specs())
+                .map_err(io::Error::other)
+                .and_then(|()| {
+                    use std::io::Write;
+                    writeln!(lock)
+                });
+            if let Err(err) = res {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("dripgrep: write error: {err}");
+                return ExitCode::from(2);
+            }
+            return ExitCode::SUCCESS;
+        }
+        use std::io::Write;
+        for spec in Format::all_specs() {
+            let exts: Vec<String> = spec.extensions.iter().map(|e| format!("*{e}")).collect();
+            let note = if spec.default_enabled {
+                ""
+            } else {
+                " (off by default; enable with -t)"
+            };
+            if let Err(err) = writeln!(lock, "{}: {}{note}", spec.id, exts.join(", ")) {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("dripgrep: write error: {err}");
+                return ExitCode::from(2);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
     if cli.where_clauses.is_empty() && cli.args.is_empty() {
         eprintln!("dripgrep: missing search <PATTERN> (or specify --where <COL:VALUE>)");
         return ExitCode::from(2);
@@ -165,7 +234,13 @@ pub fn run() -> ExitCode {
     } else {
         stdout.is_terminal()
     };
-    let config = cli.into_config();
+    let config = match cli.try_into_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("dripgrep: {err}");
+            return ExitCode::from(2);
+        }
+    };
 
     let stderr = io::stderr();
     let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())

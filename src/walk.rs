@@ -15,16 +15,32 @@ use ignore::{WalkBuilder, WalkState};
 use crate::model::{Format, is_uncompressed_text};
 
 /// Options controlling recursive file discovery.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalkOptions {
     pub respect_gitignore: bool,
     pub follow_links: bool,
     pub max_depth: Option<usize>,
     pub no_text: bool,
+    pub include_types: Vec<Format>,
+    pub exclude_types: Vec<Format>,
 }
 
 fn accepted_format(path: &Path, opts: &WalkOptions) -> Option<Format> {
-    Format::from_path(path).filter(|&fmt| !(opts.no_text && is_uncompressed_text(path, fmt)))
+    let fmt = Format::from_path(path)?;
+    if !opts.include_types.is_empty() {
+        if !opts.include_types.contains(&fmt) {
+            return None;
+        }
+    } else if !fmt.default_enabled() {
+        return None;
+    }
+    if opts.exclude_types.contains(&fmt) {
+        return None;
+    }
+    if opts.no_text && is_uncompressed_text(path, fmt) {
+        return None;
+    }
+    Some(fmt)
 }
 
 /// A discovered structured data file with format and size metadata.
@@ -122,11 +138,12 @@ pub fn discover_files_streaming(
     }
     configure_walk_builder(&mut builder, opts);
     builder.threads(walk_threads.clamp(1, 4));
-    let opts = *opts;
+    let opts = opts.clone();
 
     builder.build_parallel().run(|| {
         let tx = tx.clone();
         let cancel = Arc::clone(cancel);
+        let opts = opts.clone();
         Box::new(move |result| {
             if cancel.load(Ordering::Relaxed) {
                 return WalkState::Quit;

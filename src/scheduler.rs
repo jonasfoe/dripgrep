@@ -513,7 +513,7 @@ fn process_open_file(
                 warned: true,
             }),
         },
-        Format::ArrowIpc | Format::Csv | Format::Tsv | Format::Jsonl => {
+        Format::ArrowIpc | Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
             let mut match_events = Vec::new();
             match search_file_cancellable(
                 &file.path,

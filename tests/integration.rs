@@ -1535,3 +1535,135 @@ fn no_text_flag_and_parallel_flat_files_parity() {
     assert!(!stdout.contains("b.csv"));
     assert!(stdout.contains("e.csv.gz"));
 }
+
+#[test]
+fn type_list_and_type_filters_with_default_excluded_json() {
+    // 1. `--type-list --json` emits all supported FormatSpecs cleanly
+    let list_json = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--type-list", "--json"])
+        .output()
+        .expect("run --type-list --json");
+    assert!(list_json.status.success());
+    let specs: Vec<Value> = serde_json::from_slice(&list_json.stdout).expect("valid JSON array");
+    let ids: Vec<&str> = specs.iter().filter_map(|s| s["id"].as_str()).collect();
+    assert_eq!(ids, vec!["parquet", "arrow_ipc", "csv", "tsv", "jsonl", "json"]);
+    assert_eq!(
+        specs.iter().find(|s| s["id"] == "json").unwrap()["defaultEnabled"],
+        false
+    );
+
+    let list_human = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .arg("--type-list")
+        .output()
+        .expect("run --type-list");
+    assert!(list_human.status.success());
+    let list_text = String::from_utf8(list_human.stdout).unwrap();
+    assert!(list_text.contains("parquet: *.parquet"));
+    assert!(list_text.contains("json: *.json, *.json.gz (off by default"));
+
+    // 2. Setup mixed directory including .json array, .json.gz object, .csv, and .parquet
+    let dir = tempdir().unwrap();
+    write_parquet(&dir.path().join("users.parquet"), &build_fixture_batch());
+    fs::write(dir.path().join("users.csv"), "id,city\n1,berlin\n").unwrap();
+    fs::write(
+        dir.path().join("items.json"),
+        r#"[{"id":10,"city":"Paris"},{"id":20,"city":"Berlin"}]"#,
+    )
+    .unwrap();
+    write_gz(
+        &dir.path().join("config.json.gz"),
+        &[br#"{"id":30,"meta":{"city":"berlin-gz"}}"#],
+    );
+
+    // Default search skips `.json` and `.json.gz`, searches parquet & csv
+    let default_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "-i", "berlin"])
+        .arg(dir.path())
+        .output()
+        .expect("default search");
+    assert!(default_out.status.success());
+    let default_str = String::from_utf8(default_out.stdout).unwrap();
+    assert!(default_str.contains("users.parquet"));
+    assert!(default_str.contains("users.csv"));
+    assert!(!default_str.contains("items.json"));
+    assert!(!default_str.contains("config.json.gz"));
+
+    // `-t json` searches `.json` (array rows) AND `.json.gz` (object row 0)
+    let json_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "-t", "json", "-i", "berlin"])
+        .arg(dir.path())
+        .output()
+        .expect("-t json search");
+    assert!(json_out.status.success());
+    let json_events: Vec<Value> = String::from_utf8(json_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(json_events.iter().any(|e| {
+        e["type"] == "match"
+            && e["kind"] == "value"
+            && e["row"] == 1
+            && e["column"] == "city"
+            && e["path"].as_str().is_some_and(|p| p.ends_with("items.json"))
+    }));
+    assert!(json_events.iter().any(|e| {
+        e["type"] == "match"
+            && e["kind"] == "value"
+            && e["row"] == 0
+            && e["column"] == "meta"
+            && e["field_path"] == "city"
+            && e["path"].as_str().is_some_and(|p| p.ends_with("config.json.gz"))
+    }));
+
+    // `-t json --where id:20` works on JSON arrays too (matches items.json, not config.json.gz)
+    let json_where = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "-t", "json", "--where", "id:20"])
+        .arg(dir.path())
+        .output()
+        .expect("-t json --where");
+    assert!(json_where.status.success());
+    let json_where_matches: Vec<Value> = String::from_utf8(json_where.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &Value| e["type"] == "match")
+        .collect();
+    assert_eq!(json_where_matches.len(), 1);
+    assert!(
+        json_where_matches[0]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("items.json"))
+    );
+    assert_eq!(json_where_matches[0]["row"], 1);
+
+    // `-t json --no-text` skips `.json` while keeping `.json.gz`
+    let json_no_text = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "-t", "json", "--no-text", "-i", "berlin"])
+        .arg(dir.path())
+        .output()
+        .expect("-t json --no-text");
+    assert!(json_no_text.status.success());
+    let json_no_text_str = String::from_utf8(json_no_text.stdout).unwrap();
+    assert!(!json_no_text_str.contains("items.json"));
+    assert!(json_no_text_str.contains("config.json.gz"));
+
+    // `-T csv` excludes CSV while keeping Parquet; `-t parquet` includes only Parquet
+    let exclude_csv = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "-T", "csv", "berlin"])
+        .arg(dir.path())
+        .output()
+        .expect("-T csv");
+    assert!(exclude_csv.status.success());
+    let exclude_csv_str = String::from_utf8(exclude_csv.stdout).unwrap();
+    assert!(exclude_csv_str.contains("users.parquet"));
+    assert!(!exclude_csv_str.contains("users.csv"));
+
+    // Unknown type `-t bogus` exits with code 2
+    let unknown = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["-t", "bogus", "berlin"])
+        .arg(dir.path())
+        .output()
+        .expect("unknown -t");
+    assert_eq!(unknown.status.code(), Some(2));
+}

@@ -22,7 +22,72 @@ pub enum Format {
     Csv,
     Tsv,
     Jsonl,
+    Json,
 }
+
+/// Machine- and human-readable metadata describing a supported file format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub aliases: &'static [&'static str],
+    pub extensions: &'static [&'static str],
+    pub has_plain_text: bool,
+    pub default_enabled: bool,
+}
+
+/// Canonical registry of all formats supported by this build of `dripgrep`.
+pub const FORMAT_SPECS: &[FormatSpec] = &[
+    FormatSpec {
+        id: "parquet",
+        label: "Parquet",
+        aliases: &["pq"],
+        extensions: &[".parquet"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "arrow_ipc",
+        label: "Arrow / IPC",
+        aliases: &["arrow", "feather", "ipc"],
+        extensions: &[".arrow", ".arrows", ".ipc", ".feather"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "csv",
+        label: "CSV",
+        aliases: &[],
+        extensions: &[".csv", ".csv.gz"],
+        has_plain_text: true,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "tsv",
+        label: "TSV",
+        aliases: &[],
+        extensions: &[".tsv", ".tsv.gz"],
+        has_plain_text: true,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "jsonl",
+        label: "JSONL",
+        aliases: &["ndjson"],
+        extensions: &[".jsonl", ".ndjson", ".jsonl.gz", ".ndjson.gz"],
+        has_plain_text: true,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "json",
+        label: "JSON",
+        aliases: &[],
+        extensions: &[".json", ".json.gz"],
+        has_plain_text: true,
+        default_enabled: false,
+    },
+];
 
 /// Return `true` if `path` ends with a `.gz` extension (case-insensitive).
 pub fn is_gzip_path(path: &Path) -> bool {
@@ -34,12 +99,39 @@ pub fn is_gzip_path(path: &Path) -> bool {
 /// Return `true` if `(path, format)` is an uncompressed plain-text tabular/line format
 /// skipped by `--no-text`.
 pub fn is_uncompressed_text(path: &Path, format: Format) -> bool {
-    matches!(format, Format::Csv | Format::Tsv | Format::Jsonl) && !is_gzip_path(path)
+    matches!(
+        format,
+        Format::Csv | Format::Tsv | Format::Jsonl | Format::Json
+    ) && !is_gzip_path(path)
 }
 
 impl Format {
+    /// Return metadata specs for all formats supported by `dripgrep`.
+    pub fn all_specs() -> &'static [FormatSpec] {
+        FORMAT_SPECS
+    }
+
+    /// Return `true` when this format is searched by default without `-t <type>`.
+    pub fn default_enabled(self) -> bool {
+        !matches!(self, Self::Json)
+    }
+
+    /// Parse a CLI format type ID or alias (case-insensitive).
+    pub fn parse_type_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "parquet" | "pq" => Some(Self::Parquet),
+            "arrow_ipc" | "arrow" | "feather" | "ipc" => Some(Self::ArrowIpc),
+            "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
+            "jsonl" | "ndjson" => Some(Self::Jsonl),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
     /// Infer a supported format from a file path's extension (case-insensitive),
-    /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, and `.ndjson.gz`.
+    /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, `.ndjson.gz`, and `.json.gz`.
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
         if let Some(stem) = name.strip_suffix(".gz") {
@@ -51,6 +143,7 @@ impl Format {
                 "csv" => Some(Self::Csv),
                 "tsv" => Some(Self::Tsv),
                 "jsonl" | "ndjson" => Some(Self::Jsonl),
+                "json" => Some(Self::Json),
                 _ => None,
             };
         }
@@ -65,6 +158,7 @@ impl Format {
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
             "jsonl" | "ndjson" => Some(Self::Jsonl),
+            "json" => Some(Self::Json),
             _ => None,
         }
     }
@@ -72,7 +166,7 @@ impl Format {
     /// Return the scheduler resource class for this format.
     pub fn engine_class(self) -> EngineClass {
         match self {
-            Self::Parquet | Self::ArrowIpc | Self::Csv | Self::Tsv | Self::Jsonl => {
+            Self::Parquet | Self::ArrowIpc | Self::Csv | Self::Tsv | Self::Jsonl | Self::Json => {
                 EngineClass::Lightweight
             }
         }

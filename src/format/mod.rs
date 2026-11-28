@@ -129,6 +129,7 @@ pub(crate) fn search_file_cancellable(
             delimited::search_delimited_cancellable(path, b'\t', query, opts, cancel, sink)
         }
         Format::Jsonl => jsonl::search_jsonl_cancellable(path, query, opts, cancel, sink),
+        Format::Json => jsonl::search_json_cancellable(path, query, opts, cancel, sink),
     }
 }
 
