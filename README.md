@@ -1,6 +1,15 @@
-# dripgrep (`dg`)
-
-`ripgrep`-inspired search for structured columnar data.
+<div align="center">
+  <img src="assets/logo.svg" alt="dripgrep logo" width="80" />
+  <h1>dripgrep (<code>dg</code>)</h1>
+  <p>
+    <code>ripgrep</code>-class search for structured data — dripping with speed. Wring schema and value matches out of Parquet, Arrow, and DuckDB in milliseconds.
+  </p>
+  <p>
+    <a href="#ai-native-development">
+      <img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" />
+    </a>
+  </p>
+</div>
 
 ## Current Scope
 
@@ -33,3 +42,11 @@ dg --json -m 5 "gmail" ./testdata
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Nested text traversal (`List`, `Struct`, `Map`)
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
+
+## AI-Native Development
+
+This project is built using an **AI-native workflow**: AI coding agents write a large share of the implementation, while architecture, design decisions, review, and automated verification are human-directed. Every change is still expected to meet normal engineering standards — clean architecture, strict typing, tests, and real verification against actual data files.
+
+**Contributions:** AI-assisted PRs and issues are explicitly welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)). The bar is the same regardless of how the code was written: keep changes focused, make sure tests and checks pass, and be able to explain and stand behind what you submit.
+
+If you prefer software developed strictly without AI assistance, this probably isn't the project for you — no hard feelings.

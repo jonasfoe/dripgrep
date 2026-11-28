@@ -1,0 +1,30 @@
+# Contributing to dripgrep
+
+Thanks for your interest in contributing to `dripgrep` (`dg`).
+
+## AI-Assisted Contributions
+
+`dripgrep` is built using an **AI-native workflow**. AI-assisted pull requests and issues are explicitly welcome.
+
+The engineering bar is the same regardless of how a change was authored:
+
+- **Keep changes focused:** One logical improvement or fix per PR.
+- **Verify against real data:** Make sure formatting, linting, and tests pass locally before opening a PR.
+- **Own what you submit:** Be ready to explain what changed, why it works, and what was tested — drive-by unreviewed slop will be closed.
+
+If you prefer software developed strictly without AI assistance, this probably isn't the project for you — no hard feelings.
+
+## Local Development
+
+**Prerequisites:** Rust toolchain (`cargo`, `rustc`)
+
+```bash
+cargo test
+cargo run --bin dg -- --help
+```
+
+## Pull Request Checklist
+
+1. Ensure `cargo test` passes with no new warnings (`cargo clippy` if installed).
+2. Add unit or integration tests for new flags, matchers, or format adapters.
+3. Keep CLI ergonomics and `--json` NDJSON output backwards-compatible.

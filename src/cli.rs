@@ -16,9 +16,13 @@ use crate::output::{OutputFormat, Printer};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
 
-/// ripgrep-inspired search for structured columnar data (Parquet and Arrow IPC).
+/// ripgrep-class search for structured columnar data — dripping with speed.
 #[derive(Debug, Parser)]
-#[command(name = "dripgrep", version, about)]
+#[command(
+    name = "dripgrep",
+    version,
+    about = "ripgrep-class search for structured columnar data — dripping with speed."
+)]
 pub struct Cli {
     /// Regular expression (or literal string with -F) to search for.
     pub pattern: String,
