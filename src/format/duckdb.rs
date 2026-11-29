@@ -108,8 +108,10 @@ pub(crate) fn search_duckdb_cancellable(
 ) -> Result<FileStats, DripError> {
     let config = Config::default()
         .access_mode(AccessMode::ReadOnly)?
-        .threads(1)?;
+        .threads(1)?
+        .enable_autoload_extension(false)?;
     let conn = Connection::open_with_flags(path, config)?;
+    let _ = conn.execute_batch("SET enable_external_access = false;");
 
     let tables: Vec<(String, String)> = {
         let mut stmt = conn.prepare(

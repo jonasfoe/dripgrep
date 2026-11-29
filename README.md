@@ -1,19 +1,63 @@
 <div align="center">
-  <img src="assets/logo.svg" alt="dripgrep logo" width="80" />
+  <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/logo.svg" alt="dripgrep logo" width="80" />
   <h1>dripgrep</h1>
   <p>
-    <code>ripgrep</code>-class search for structured data — dripping with speed. Wring schema and value matches out of Parquet, Arrow, and DuckDB in milliseconds.
+    <code>ripgrep</code>-class search for structured data — dripping with speed. Wring schema and value matches out of Parquet, Arrow, DuckDB, SQLite, Excel, and text streams in milliseconds.
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Parquet-50ABF1?style=flat-square" alt="Apache Parquet" />
+    <img src="https://img.shields.io/badge/Arrow_%2F_Feather-1E293B?style=flat-square" alt="Apache Arrow / Feather" />
+    <img src="https://img.shields.io/badge/DuckDB-FFF000?style=flat-square" alt="DuckDB" />
+    <img src="https://img.shields.io/badge/SQLite-003B57?style=flat-square" alt="SQLite" />
+    <img src="https://img.shields.io/badge/Excel_(.xlsx)-217346?style=flat-square" alt="Excel (.xlsx)" />
+    <img src="https://img.shields.io/badge/CSV_%2F_TSV-475569?style=flat-square" alt="CSV / TSV" />
+    <img src="https://img.shields.io/badge/JSONL_%2F_JSON-334155?style=flat-square" alt="JSONL / JSON" />
+    <img src="https://img.shields.io/badge/.gz_Streams-64748B?style=flat-square" alt="Gzip Streams" />
+    <a href="#current-scope">
+      <img src="https://img.shields.io/badge/%2B_more…-06B6D4?style=flat-square" alt="and many more" />
+    </a>
   </p>
   <p>
     <a href="#ai-native-development">
       <img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" />
     </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square" alt="MIT License" />
+    </a>
   </p>
 </div>
 
+<!-- MEDIA PLACEHOLDER: Add CLI hero screenshot/GIF at https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/screenshot-cli.png (recommended 1280x720 or 960x540) before public launch -->
+
 ## Installation
 
-Requires a Rust toolchain (`rustup` / `cargo`, edition 2024). Installing places `dripgrep` on your Cargo `PATH` (`~/.cargo/bin` by default):
+### Python (`uvx` / `pip`, no Rust toolchain required)
+
+```bash
+# Run directly without installing
+uvx dripgrep "email" ./testdata
+
+# Or install globally
+uv tool install dripgrep
+# or: pip install dripgrep
+```
+
+### Cargo / Rust
+
+```bash
+# Install from crates.io (includes bundled DuckDB, SQLite, Parquet, Arrow, Excel, CSV/JSONL)
+cargo install dripgrep
+
+# Or download a prebuilt binary from GitHub Releases via cargo-binstall
+cargo binstall dripgrep
+
+# Lightweight pure-Rust build (skips compiling bundled libduckdb C++)
+cargo install dripgrep --no-default-features
+```
+
+### From GitHub / Local Source
+
+Requires a Rust toolchain (`rustup` / `cargo`, MSRV 1.89, edition 2024).
 
 ```bash
 # Install directly from GitHub
@@ -153,3 +197,15 @@ This project is built using an **AI-native workflow**: AI coding agents write a 
 **Contributions:** AI-assisted PRs and issues are explicitly welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)). The bar is the same regardless of how the code was written: keep changes focused, make sure tests and checks pass, and be able to explain and stand behind what you submit.
 
 If you prefer software developed strictly without AI assistance, this probably isn't the project for you — no hard feelings.
+
+## Acknowledgments & Licenses
+
+`dripgrep` stands on the shoulders of these open-source projects:
+
+- **[ripgrep](https://github.com/BurntSushi/ripgrep)** (Andrew Gallant / BurntSushi) — CLI ergonomics, exit codes, streaming `--json` event model, and direct reuse of `ignore`, `globset`, and `csv`.
+- **[Apache Arrow® & Apache Parquet® (`arrow-rs`)](https://github.com/apache/arrow-rs)** — Native columnar, IPC/Feather, and Parquet readers (`Apache-2.0`).
+- **[DuckDB](https://duckdb.org/)** (`duckdb-rs`) — Read-only embedded DuckDB database scanning (`MIT`).
+- **[SQLite](https://www.sqlite.org/)** (`rusqlite`) — Read-only SQLite scanning (`MIT` / Public Domain).
+- **[calamine](https://github.com/tafia/calamine)** — Pure-Rust Excel `.xlsx` reader (`MIT`).
+
+Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream attributions and Apache Arrow `NOTICE` notices.

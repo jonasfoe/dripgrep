@@ -10,6 +10,7 @@
 
 pub mod arrow_ipc;
 pub mod delimited;
+#[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod jsonl;
 pub mod parquet;
@@ -136,7 +137,12 @@ pub(crate) fn search_file_cancellable(
         Format::Json => jsonl::search_json_cancellable(path, query, opts, cancel, sink),
         Format::Sqlite => sqlite::search_sqlite_cancellable(path, query, opts, cancel, sink),
         Format::Xlsx => xlsx::search_xlsx_cancellable(path, query, opts, cancel, sink),
+        #[cfg(feature = "duckdb")]
         Format::DuckDb => duckdb::search_duckdb_cancellable(path, query, opts, cancel, sink),
+        #[cfg(not(feature = "duckdb"))]
+        Format::DuckDb => Err(DripError::DuckDb(
+            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)".to_owned(),
+        )),
     }
 }
 

@@ -1,6 +1,6 @@
 # Contributing to dripgrep
 
-Thanks for your interest in contributing to `dripgrep` (`dg`).
+Thanks for your interest in contributing to `dripgrep`.
 
 ## AI-Assisted Contributions
 
@@ -20,7 +20,8 @@ If you prefer software developed strictly without AI assistance, this probably i
 
 ```bash
 cargo test
-cargo run --bin dg -- --help
+cargo test --no-default-features
+cargo run -- --help
 ```
 
 ## Pull Request Checklist

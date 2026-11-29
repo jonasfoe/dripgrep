@@ -48,8 +48,14 @@ pub enum DripError {
     Xlsx(String),
 
     /// Error opening or querying a DuckDB database.
+    #[cfg(feature = "duckdb")]
     #[error("DuckDB error: {0}")]
     DuckDb(#[from] duckdb::Error),
+
+    /// Error opening or querying a DuckDB database when DuckDB support is disabled.
+    #[cfg(not(feature = "duckdb"))]
+    #[error("DuckDB error: {0}")]
+    DuckDb(String),
 
     /// File extension or header is not a supported format.
     #[error("unsupported format for {0}")]

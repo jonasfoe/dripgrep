@@ -1546,20 +1546,20 @@ fn type_list_and_type_filters_with_default_excluded_json() {
     assert!(list_json.status.success());
     let specs: Vec<Value> = serde_json::from_slice(&list_json.stdout).expect("valid JSON array");
     let ids: Vec<&str> = specs.iter().filter_map(|s| s["id"].as_str()).collect();
-    assert_eq!(
-        ids,
-        vec![
-            "parquet",
-            "arrow_ipc",
-            "csv",
-            "tsv",
-            "jsonl",
-            "json",
-            "sqlite",
-            "xlsx",
-            "duckdb"
-        ]
-    );
+    let mut expected_ids = vec![
+        "parquet",
+        "arrow_ipc",
+        "csv",
+        "tsv",
+        "jsonl",
+        "json",
+        "sqlite",
+        "xlsx",
+    ];
+    if cfg!(feature = "duckdb") {
+        expected_ids.push("duckdb");
+    }
+    assert_eq!(ids, expected_ids);
     assert_eq!(
         specs.iter().find(|s| s["id"] == "json").unwrap()["defaultEnabled"],
         false
@@ -1868,7 +1868,6 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
         .join("testdata")
         .join("chinook");
     let chinook_xlsx = chinook.join("chinook.xlsx");
-    let chinook_duck = chinook.join("chinook.duckdb");
 
     if chinook_xlsx.exists() {
         let cfg = SearchConfig::new("Berlin", vec![chinook_xlsx.clone()]);
@@ -1906,82 +1905,87 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
         assert_eq!(cust_rows.iter().filter(|(t, _)| t == "Invoice").count(), 7);
     }
 
-    // Synthetic DuckDB + magic-byte `.db` + corrupt warning test
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("sample.duckdb");
+    #[cfg(feature = "duckdb")]
     {
-        let conn = duckdb::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE users (id INTEGER, email VARCHAR, active BOOLEAN);
-             INSERT INTO users VALUES (36, 'hannah@berlin.de', true), (38, 'niklas@berlin.de', false);
-             CREATE SCHEMA analytics;
-             CREATE TABLE analytics.events (user_id INTEGER, status VARCHAR);
-             INSERT INTO analytics.events VALUES (36, 'failed'), (36, 'ok');",
-        )
-        .unwrap();
-    }
-    let magic_db = dir.path().join("copy_magic.db");
-    fs::copy(&db_path, &magic_db).unwrap();
-    let corrupt_duck = dir.path().join("broken.duckdb");
-    fs::write(&corrupt_duck, b"not a duckdb database").unwrap();
+        let chinook_duck = chinook.join("chinook.duckdb");
 
-    let duck_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
-    let duck_evs = collect_events(&duck_cfg);
-    assert!(duck_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Begin { path, format: Format::DuckDb } if path == &db_path
-    )));
-    assert!(duck_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Begin { path, format: Format::DuckDb } if path == &magic_db
-    )));
-    assert!(duck_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Warning { path, .. } if path == &corrupt_duck
-    )));
-    assert!(duck_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            path,
-            table: Some(t),
-            kind: MatchKind::Value { row: 0, column, .. },
-        } if path == &db_path && t == "users" && column == "email"
-    )));
+        // Synthetic DuckDB + magic-byte `.db` + corrupt warning test
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sample.duckdb");
+        {
+            let conn = duckdb::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id INTEGER, email VARCHAR, active BOOLEAN);
+                 INSERT INTO users VALUES (36, 'hannah@berlin.de', true), (38, 'niklas@berlin.de', false);
+                 CREATE SCHEMA analytics;
+                 CREATE TABLE analytics.events (user_id INTEGER, status VARCHAR);
+                 INSERT INTO analytics.events VALUES (36, 'failed'), (36, 'ok');",
+            )
+            .unwrap();
+        }
+        let magic_db = dir.path().join("copy_magic.db");
+        fs::copy(&db_path, &magic_db).unwrap();
+        let corrupt_duck = dir.path().join("broken.duckdb");
+        fs::write(&corrupt_duck, b"not a duckdb database").unwrap();
 
-    // Multi-schema + multi-predicate `--where` AND
-    let and_cfg = SearchConfig::new_where(
-        vec!["user_id:36".to_owned(), "status:failed".to_owned()],
-        vec![db_path],
-    );
-    let and_evs = collect_events(&and_cfg);
-    assert!(and_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            table: Some(t),
-            kind: MatchKind::Value { row: 0, column, .. },
-            ..
-        } if t == "analytics.events" && column == "status"
-    )));
+        let duck_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+        let duck_evs = collect_events(&duck_cfg);
+        assert!(duck_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Begin { path, format: Format::DuckDb } if path == &db_path
+        )));
+        assert!(duck_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Begin { path, format: Format::DuckDb } if path == &magic_db
+        )));
+        assert!(duck_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { path, .. } if path == &corrupt_duck
+        )));
+        assert!(duck_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                path,
+                table: Some(t),
+                kind: MatchKind::Value { row: 0, column, .. },
+            } if path == &db_path && t == "users" && column == "email"
+        )));
 
-    if chinook_duck.exists() {
-        let chinook_cfg = SearchConfig::new_where(
-            vec!["CustomerId:36".to_owned()],
-            vec![chinook_duck],
+        // Multi-schema + multi-predicate `--where` AND
+        let and_cfg = SearchConfig::new_where(
+            vec!["user_id:36".to_owned(), "status:failed".to_owned()],
+            vec![db_path],
         );
-        let chinook_evs = collect_events(&chinook_cfg);
-        let cust_rows: Vec<(String, u64)> = chinook_evs
-            .iter()
-            .filter_map(|ev| match ev {
-                SearchEvent::Match {
-                    table: Some(t),
-                    kind: MatchKind::Value { row, .. },
-                    ..
-                } => Some((t.clone(), *row)),
-                _ => None,
-            })
-            .collect();
-        assert!(cust_rows.contains(&("Customer".to_owned(), 35)));
-        assert_eq!(cust_rows.iter().filter(|(t, _)| t == "Invoice").count(), 7);
+        let and_evs = collect_events(&and_cfg);
+        assert!(and_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 0, column, .. },
+                ..
+            } if t == "analytics.events" && column == "status"
+        )));
+
+        if chinook_duck.exists() {
+            let chinook_cfg = SearchConfig::new_where(
+                vec!["CustomerId:36".to_owned()],
+                vec![chinook_duck],
+            );
+            let chinook_evs = collect_events(&chinook_cfg);
+            let cust_rows: Vec<(String, u64)> = chinook_evs
+                .iter()
+                .filter_map(|ev| match ev {
+                    SearchEvent::Match {
+                        table: Some(t),
+                        kind: MatchKind::Value { row, .. },
+                        ..
+                    } => Some((t.clone(), *row)),
+                    _ => None,
+                })
+                .collect();
+            assert!(cust_rows.contains(&("Customer".to_owned(), 35)));
+            assert_eq!(cust_rows.iter().filter(|(t, _)| t == "Invoice").count(), 7);
+        }
     }
 }
 
@@ -2095,8 +2099,9 @@ fn all_types_and_duckdb_variant_search() {
     .unwrap();
 
     // 5. DuckDB with numeric, BLOB, VARCHAR, and DuckDB 2.0 VARIANT
-    let duck_path = dir.path().join("sample.duckdb");
-    {
+    #[cfg(feature = "duckdb")]
+    let duck_path = {
+        let duck_path = dir.path().join("sample.duckdb");
         let conn = duckdb::Connection::open(&duck_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE metrics (id INTEGER, score DOUBLE, active BOOLEAN, raw BLOB, note VARCHAR);
@@ -2110,7 +2115,8 @@ fn all_types_and_duckdb_variant_search() {
                (5, {'city': 'Berlin'}::VARIANT);",
         )
         .unwrap();
-    }
+        duck_path
+    };
 
     // Default mode (all_types = false): numbers, bools, and numeric VARIANT scalars are skipped.
     let mut cfg_num_default = SearchConfig::new("101", vec![dir.path().to_path_buf()]);
@@ -2121,35 +2127,38 @@ fn all_types_and_duckdb_variant_search() {
         SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
     )));
 
-    let cfg_var_num_default = SearchConfig::new("999888", vec![duck_path.clone()]);
-    let evs_var_num = collect_events(&cfg_var_num_default);
-    assert!(!evs_var_num.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
-    )));
+    #[cfg(feature = "duckdb")]
+    {
+        let cfg_var_num_default = SearchConfig::new("999888", vec![duck_path.clone()]);
+        let evs_var_num = collect_events(&cfg_var_num_default);
+        assert!(!evs_var_num.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
+        )));
 
-    // Default mode still searches string & complex VARIANT values (Option A).
-    let cfg_var_str = SearchConfig::new("hello-world", vec![duck_path.clone()]);
-    let evs_var_str = collect_events(&cfg_var_str);
-    assert!(evs_var_str.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            table: Some(t),
-            kind: MatchKind::Value { row: 0, column, .. },
-            ..
-        } if t == "events" && column == "payload"
-    )));
+        // Default mode still searches string & complex VARIANT values (Option A).
+        let cfg_var_str = SearchConfig::new("hello-world", vec![duck_path.clone()]);
+        let evs_var_str = collect_events(&cfg_var_str);
+        assert!(evs_var_str.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 0, column, .. },
+                ..
+            } if t == "events" && column == "payload"
+        )));
 
-    let cfg_var_obj = SearchConfig::new("Berlin", vec![duck_path.clone()]);
-    let evs_var_obj = collect_events(&cfg_var_obj);
-    assert!(evs_var_obj.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            table: Some(t),
-            kind: MatchKind::Value { row: 4, column, .. },
-            ..
-        } if t == "events" && column == "payload"
-    )));
+        let cfg_var_obj = SearchConfig::new("Berlin", vec![duck_path.clone()]);
+        let evs_var_obj = collect_events(&cfg_var_obj);
+        assert!(evs_var_obj.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 4, column, .. },
+                ..
+            } if t == "events" && column == "payload"
+        )));
+    }
 
     // --all-types enabled: finds 101 across Parquet, Arrow, SQLite, JSONL, DuckDB with j=1 vs j=4 parity.
     let mut cfg_all_j1 = SearchConfig::new("101", vec![dir.path().to_path_buf()]);
@@ -2196,6 +2205,7 @@ fn all_types_and_duckdb_variant_search() {
     assert!(coords_j1.contains(&("sample.arrow".to_owned(), None, 0, "id".to_owned(), None)));
     assert!(coords_j1.contains(&("sample.sqlite".to_owned(), Some("items".to_owned()), 0, "id".to_owned(), None)));
     assert!(coords_j1.contains(&("sample.jsonl".to_owned(), None, 0, "id".to_owned(), None)));
+    #[cfg(feature = "duckdb")]
     assert!(coords_j1.contains(&("sample.duckdb".to_owned(), Some("metrics".to_owned()), 0, "id".to_owned(), None)));
 
     // Nested Parquet non-text leaf + numeric VARIANT + booleans found with all_types = true
@@ -2210,17 +2220,20 @@ fn all_types_and_duckdb_variant_search() {
         } if column == "meta" && fp == "code" && value == "77"
     )));
 
-    let mut cfg_var_num_all = SearchConfig::new("999888", vec![duck_path.clone()]);
-    cfg_var_num_all.all_types = true;
-    let evs_var_num_all = collect_events(&cfg_var_num_all);
-    assert!(evs_var_num_all.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            table: Some(t),
-            kind: MatchKind::Value { row: 1, column, value, .. },
-            ..
-        } if t == "events" && column == "payload" && value == "999888"
-    )));
+    #[cfg(feature = "duckdb")]
+    {
+        let mut cfg_var_num_all = SearchConfig::new("999888", vec![duck_path.clone()]);
+        cfg_var_num_all.all_types = true;
+        let evs_var_num_all = collect_events(&cfg_var_num_all);
+        assert!(evs_var_num_all.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 1, column, value, .. },
+                ..
+            } if t == "events" && column == "payload" && value == "999888"
+        )));
+    }
 
     let mut cfg_bool = SearchConfig::new("true", vec![dir.path().to_path_buf()]);
     cfg_bool.all_types = true;
@@ -2232,6 +2245,7 @@ fn all_types_and_duckdb_variant_search() {
             ..
         } if column == "ok"
     )));
+    #[cfg(feature = "duckdb")]
     assert!(evs_bool.iter().any(|ev| matches!(
         ev,
         SearchEvent::Match {
@@ -2251,17 +2265,20 @@ fn all_types_and_duckdb_variant_search() {
     )));
 
     // DuckDB --where on VARIANT must not fail on LogicalTypeId::Variant
-    let cfg_where_var = SearchConfig::new_where(vec!["payload:999888".to_owned()], vec![duck_path.clone()]);
-    let evs_where_var = collect_events(&cfg_where_var);
-    assert!(!evs_where_var.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })));
-    assert!(evs_where_var.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            table: Some(t),
-            kind: MatchKind::Value { row: 1, column, .. },
-            ..
-        } if t == "events" && column == "payload"
-    )));
+    #[cfg(feature = "duckdb")]
+    {
+        let cfg_where_var = SearchConfig::new_where(vec!["payload:999888".to_owned()], vec![duck_path.clone()]);
+        let evs_where_var = collect_events(&cfg_where_var);
+        assert!(!evs_where_var.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+        assert!(evs_where_var.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 1, column, .. },
+                ..
+            } if t == "events" && column == "payload"
+        )));
+    }
 
     // Chinook XLSX --all-types sanity check (numeric CustomerId 36)
     let chinook_xlsx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2282,4 +2299,277 @@ fn all_types_and_duckdb_variant_search() {
             } if t == "Customer" && column == "CustomerId"
         )));
     }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = u32::try_from(data.len()).unwrap();
+        let name_len = u16::try_from(name_bytes.len()).unwrap();
+        let local_offset = u32::try_from(out.len()).unwrap();
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = u32::try_from(out.len()).unwrap();
+    let cd_size = u32::try_from(central.len()).unwrap();
+    let count = u16::try_from(entries.len()).unwrap();
+    out.extend_from_slice(&central);
+
+    // End of central directory
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    fs::write(path, out).unwrap();
+}
+
+fn write_minimal_xlsx(path: &Path) {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+
+    let rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+
+    let workbook = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Users" sheetId="1" r:id="rId1"/>
+    <sheet name="Orders" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+
+    let workbook_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+
+    let sheet1 = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>id</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>email</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>active</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>36</v></c>
+      <c r="B2" t="inlineStr"><is><t>hannah@berlin.de</t></is></c>
+      <c r="C2" t="b"><v>1</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><v>38</v></c>
+      <c r="B3" t="inlineStr"><is><t>niklas@paris.fr</t></is></c>
+      <c r="C3" t="b"><v>0</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    let sheet2 = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>user_id</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>status</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>36</v></c>
+      <c r="B2" t="inlineStr"><is><t>failed</t></is></c>
+    </row>
+    <row r="3">
+      <c r="A3"><v>36</v></c>
+      <c r="B3" t="inlineStr"><is><t>ok</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    write_stored_zip(
+        path,
+        &[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/worksheets/sheet2.xml", sheet2),
+        ],
+    );
+}
+
+#[test]
+fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
+    let dir = tempdir().unwrap();
+    let xlsx_path = dir.path().join("workbook.xlsx");
+    write_minimal_xlsx(&xlsx_path);
+
+    let corrupt_xlsx = dir.path().join("broken.xlsx");
+    fs::write(&corrupt_xlsx, b"not a valid zip xlsx").unwrap();
+
+    // 1. Combined pattern search finds metadata sheet names, schema columns, and cell values
+    let cfg = SearchConfig::new("berlin|Orders|email", vec![dir.path().to_path_buf()]);
+    let evs = collect_events(&cfg);
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Xlsx } if path == &xlsx_path
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning { path, .. } if path == &corrupt_xlsx
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            path,
+            table: Some(t),
+            kind: MatchKind::Metadata { key, value, .. },
+        } if path == &xlsx_path && t == "Orders" && key == "sheet" && value == "Orders"
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            path,
+            table: Some(t),
+            kind: MatchKind::Schema { column, .. },
+        } if path == &xlsx_path && t == "Users" && column == "email"
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            path,
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, value, .. },
+        } if path == &xlsx_path && t == "Users" && column == "email" && value == "hannah@berlin.de"
+    )));
+
+    // 2. Typed `--where` predicates across multiple sheets + same-row AND
+    let where_id = SearchConfig::new_where(vec!["*id:36".to_owned()], vec![xlsx_path.clone()]);
+    let where_id_evs = collect_events(&where_id);
+    assert!(where_id_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+            ..
+        } if t == "Users" && column == "id"
+    )));
+    assert_eq!(
+        where_id_evs
+            .iter()
+            .filter(|ev| matches!(
+                ev,
+                SearchEvent::Match {
+                    table: Some(t),
+                    kind: MatchKind::Value { .. },
+                    ..
+                } if t == "Orders"
+            ))
+            .count(),
+        2
+    );
+
+    let where_and = SearchConfig::new_where(
+        vec!["user_id:36".to_owned(), "status:failed".to_owned()],
+        vec![xlsx_path.clone()],
+    );
+    let where_and_evs = collect_events(&where_and);
+    assert_eq!(
+        where_and_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        2
+    );
+
+    // 3. Numbers and booleans skipped by default, matched with `--all-types`
+    let default_num = SearchConfig::new("^36$", vec![xlsx_path.clone()]);
+    assert!(!collect_events(&default_num).iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+    )));
+
+    let mut all_types_num = SearchConfig::new("^36$", vec![xlsx_path.clone()]);
+    all_types_num.all_types = true;
+    let all_num_evs = collect_events(&all_types_num);
+    assert!(all_num_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+            ..
+        } if t == "Users" && column == "id"
+    )));
+
+    let mut all_types_bool = SearchConfig::new("^true$", vec![xlsx_path]);
+    all_types_bool.all_types = true;
+    assert!(collect_events(&all_types_bool).iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+            ..
+        } if t == "Users" && column == "active"
+    )));
 }

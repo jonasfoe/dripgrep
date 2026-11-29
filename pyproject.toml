@@ -1,0 +1,37 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "dripgrep"
+dynamic = ["version"]
+description = "ripgrep-class search for structured columnar data (Parquet, Arrow, DuckDB, SQLite, Excel, CSV/TSV, JSONL)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+  { name = "Jonas / dripgrep contributors" },
+]
+keywords = ["search", "parquet", "arrow", "duckdb", "sqlite", "cli", "ripgrep"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Rust",
+  "Topic :: Database",
+  "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/jonasfoe/dripgrep"
+Repository = "https://github.com/jonasfoe/dripgrep"
+Issues = "https://github.com/jonasfoe/dripgrep/issues"
+Changelog = "https://github.com/jonasfoe/dripgrep/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+bindings = "bin"
+strip = true
+include = ["LICENSE", "THIRD_PARTY_NOTICES.md"]

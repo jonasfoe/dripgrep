@@ -2,8 +2,14 @@
 name = "dripgrep"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
-description = "ripgrep-class search for structured columnar data (Parquet, Arrow, and more)"
+description = "ripgrep-class search for structured columnar data (Parquet, Arrow, DuckDB, SQLite, Excel, CSV/TSV, JSONL)"
+repository = "https://github.com/jonasfoe/dripgrep"
+readme = "README.md"
+keywords = ["search", "parquet", "arrow", "duckdb", "cli"]
+categories = ["command-line-utilities", "database"]
+exclude = [".github/*", "assets/*", "pyproject.toml"]
 
 [lib]
 name = "dripgrep"
@@ -13,6 +19,10 @@ path = "src/lib.rs"
 name = "dripgrep"
 path = "src/main.rs"
 
+[features]
+default = ["duckdb"]
+duckdb = ["dep:duckdb"]
+
 [dependencies]
 arrow-array = "60"
 arrow-cast = "60"
@@ -21,7 +31,7 @@ arrow-schema = "60"
 calamine = "0.38"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"] }
+duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"], optional = true }
 flate2 = "1"
 globset = "0.4"
 ignore = "0.4"
@@ -34,3 +44,37 @@ thiserror = "2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[package.metadata.docs.rs]
+no-default-features = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.{ archive-format }"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-linux-x64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-linux-x64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-linux-arm64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-linux-arm64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-darwin-arm64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-darwin-x64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-win32-x64.zip"
+pkg-fmt = "zip"
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -146,7 +146,7 @@ fn try_search_sqlite(
         c.busy_timeout(Duration::from_millis(250))?;
         c
     };
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
     let mut sink = |ev: SearchEvent| events.push(ev);
     let sink: &mut dyn FnMut(SearchEvent) = &mut sink;
 

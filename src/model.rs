@@ -109,6 +109,7 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         has_plain_text: false,
         default_enabled: true,
     },
+    #[cfg(feature = "duckdb")]
     FormatSpec {
         id: "duckdb",
         label: "DuckDB",
@@ -215,13 +216,16 @@ impl Format {
             "json" => Some(Self::Json),
             "sqlite" | "sqlite3" => Some(Self::Sqlite),
             "xlsx" => Some(Self::Xlsx),
+            #[cfg(feature = "duckdb")]
             "duckdb" | "ddb" => Some(Self::DuckDb),
             "db" => {
                 if has_sqlite_magic(path) {
                     Some(Self::Sqlite)
-                } else if has_duckdb_magic(path) {
-                    Some(Self::DuckDb)
                 } else {
+                    #[cfg(feature = "duckdb")]
+                    if has_duckdb_magic(path) {
+                        return Some(Self::DuckDb);
+                    }
                     None
                 }
             }
