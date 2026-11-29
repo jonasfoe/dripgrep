@@ -105,6 +105,8 @@ jobs:
 
       - name: Build Python binary wheel
         uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         with:
           target: ${{ matrix.target }}
           args: --release --out dist
