@@ -75,6 +75,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-darwin-x64.tar.gz"
 pkg-url = "{ repo }/releases/download/v{ version }/dripgrep-win32-x64.zip"
 pkg-fmt = "zip"
 
+[profile.dev]
+debug = 0
+
 [profile.release]
 strip = true
 lto = "thin"
