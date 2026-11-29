@@ -4,28 +4,53 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Target to build (all for full release matrix)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - win32-x64
+          - linux-x64
+          - linux-arm64
+          - darwin-arm64
+          - darwin-x64
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: python
+        env:
+          TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          import json, os
+
+          full = [
+              {"target": "linux-x64", "maturin_target": "x86_64", "os": "ubuntu-latest", "manylinux": "2_28", "bin_name": "dripgrep"},
+              {"target": "linux-arm64", "maturin_target": "aarch64", "os": "ubuntu-24.04-arm", "manylinux": "2_28", "bin_name": "dripgrep"},
+              {"target": "darwin-arm64", "maturin_target": "aarch64", "os": "macos-15", "manylinux": "", "bin_name": "dripgrep"},
+              {"target": "darwin-x64", "maturin_target": "x86_64", "os": "macos-15-intel", "manylinux": "", "bin_name": "dripgrep"},
+              {"target": "win32-x64", "maturin_target": "x64", "os": "windows-latest", "manylinux": "", "bin_name": "dripgrep.exe"},
+          ]
+          sel = os.environ["TARGET"]
+          items = full if sel == "all" else [m for m in full if m["target"] == sel]
+          if not items:
+              raise ValueError(f"Unknown target: {sel}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps(items)}\n")
+
   build:
+    needs: [prepare]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: linux-x64
-            os: ubuntu-latest
-            ext: ""
-          - target: linux-arm64
-            os: ubuntu-24.04-arm
-            ext: ""
-          - target: darwin-arm64
-            os: macos-15
-            ext: ""
-          - target: darwin-x64
-            os: macos-15-intel
-            ext: ""
-          - target: win32-x64
-            os: windows-latest
-            ext: ".exe"
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     runs-on: ${{ matrix.os }}
 
@@ -42,27 +67,63 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-bin
+          key: release-wheel-${{ matrix.target }}
 
-      - run: cargo build --release --bins
+      - name: Build Python binary wheel (and release binary)
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          target: ${{ matrix.maturin_target }}
+          args: --release --out dist
+          manylinux: ${{ matrix.manylinux }}
+          sccache: "false"
 
-      - name: Stage archive files (Unix)
-        if: matrix.target != 'win32-x64'
-        shell: bash
+      - name: Fix target ownership for cache (Linux)
+        if: runner.os == 'Linux'
+        run: sudo chown -R "$(id -u):$(id -g)" target || true
+
+      - name: Package CLI binary archive from wheel
+        shell: python
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
         run: |
-          mkdir -p dist-stage
-          cp target/release/dripgrep dist-stage/dripgrep
-          cp LICENSE THIRD_PARTY_NOTICES.md dist-stage/
-          tar -C dist-stage -czf "dripgrep-${{ matrix.target }}.tar.gz" dripgrep LICENSE THIRD_PARTY_NOTICES.md
+          import glob, os, shutil, tarfile, zipfile
 
-      - name: Stage archive files (Windows)
-        if: matrix.target == 'win32-x64'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist-stage | Out-Null
-          Copy-Item target/release/dripgrep.exe dist-stage/dripgrep.exe
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist-stage/
-          Compress-Archive -Path dist-stage/* -DestinationPath "dripgrep-${{ matrix.target }}.zip"
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              raise RuntimeError(f"Expected 1 wheel in dist/, found {wheels}")
+
+          target = os.environ["TARGET"]
+          bin_name = os.environ["BIN_NAME"]
+          stage = "dist-stage"
+          os.makedirs(stage, exist_ok=True)
+          bin_out = os.path.join(stage, bin_name)
+
+          with zipfile.ZipFile(wheels[0], "r") as zf:
+              matches = [n for n in zf.namelist() if n.endswith(f".data/scripts/{bin_name}")]
+              if len(matches) != 1:
+                  raise RuntimeError(f"Expected 1 binary matching .data/scripts/{bin_name}, found {matches}")
+              with zf.open(matches[0]) as src, open(bin_out, "wb") as dst:
+                  shutil.copyfileobj(src, dst)
+
+          if target != "win32-x64":
+              os.chmod(bin_out, 0o755)
+          shutil.copy2("LICENSE", os.path.join(stage, "LICENSE"))
+          shutil.copy2("THIRD_PARTY_NOTICES.md", os.path.join(stage, "THIRD_PARTY_NOTICES.md"))
+
+          if target == "win32-x64":
+              with zipfile.ZipFile(f"dripgrep-{target}.zip", "w", zipfile.ZIP_DEFLATED) as out:
+                  for name in (bin_name, "LICENSE", "THIRD_PARTY_NOTICES.md"):
+                      out.write(os.path.join(stage, name), arcname=name)
+          else:
+              with tarfile.open(f"dripgrep-{target}.tar.gz", "w:gz") as out:
+                  for name in (bin_name, "LICENSE", "THIRD_PARTY_NOTICES.md"):
+                      info = out.gettarinfo(os.path.join(stage, name), arcname=name)
+                      info.mode = 0o755 if name == bin_name else 0o644
+                      with open(os.path.join(stage, name), "rb") as f:
+                          out.addfile(info, f)
 
       - uses: actions/upload-artifact@v6
         with:
@@ -71,54 +132,13 @@ jobs:
             dripgrep-*.tar.gz
             dripgrep-*.zip
 
-  wheels:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64
-            os: ubuntu-latest
-            manylinux: 2_28
-          - target: aarch64
-            os: ubuntu-24.04-arm
-            manylinux: 2_28
-          - target: aarch64
-            os: macos-15
-            manylinux: ""
-          - target: x86_64
-            os: macos-15-intel
-            manylinux: ""
-          - target: x64
-            os: windows-latest
-            manylinux: ""
-
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - name: Free disk space (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
-      - uses: actions/checkout@v6
-
-      - name: Build Python binary wheel
-        uses: PyO3/maturin-action@v1
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-        with:
-          target: ${{ matrix.target }}
-          args: --release --out dist
-          manylinux: ${{ matrix.manylinux }}
-          sccache: "false"
-
       - uses: actions/upload-artifact@v6
         with:
-          name: pypi-wheels-${{ matrix.os }}-${{ matrix.target }}
+          name: pypi-wheels-${{ matrix.target }}
           path: dist/*.whl
 
   sdist:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all'
     runs-on: ubuntu-latest
 
     steps:
@@ -173,7 +193,7 @@ jobs:
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
-    needs: [wheels, sdist]
+    needs: [build, sdist]
     runs-on: ubuntu-latest
     environment:
       name: pypi
