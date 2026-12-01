@@ -664,6 +664,7 @@ dependencies = [
  "arrow-cast",
  "arrow-ipc",
  "arrow-schema",
+ "bytes",
  "calamine",
  "clap",
  "csv",

@@ -10,14 +10,16 @@ use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
+use parquet::file::reader::ChunkReader;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
+use crate::format::container::{ByteRange, FileSlice};
 use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
-    NestedPlan, WherePlan, search_metadata, search_record_batch_where_filtered,
+    NestedPlan, WherePlan, search_metadata_for_table, search_record_batch_where_filtered,
     search_record_batch_with_options_filtered, search_schema_filtered,
 };
 
@@ -277,6 +279,7 @@ fn build_parquet_projection(
 #[allow(clippy::too_many_arguments)]
 fn search_parquet_headers(
     path: &Path,
+    table: Option<&str>,
     reader_meta: &ArrowReaderMetadata,
     matcher: &Matcher,
     col_filter: &ColumnFilter,
@@ -289,7 +292,7 @@ fn search_parquet_headers(
     if opts.scope.schema {
         stats.schema_matches = search_schema_filtered(
             path,
-            None,
+            table,
             reader_meta.schema(),
             matcher,
             col_filter,
@@ -324,7 +327,7 @@ fn search_parquet_headers(
             }
             entries.sort_unstable();
             stats.metadata_matches =
-                search_metadata(path, entries.into_iter(), matcher, remaining, sink);
+                search_metadata_for_table(path, table, entries.into_iter(), matcher, remaining, sink);
         }
     }
 }
@@ -348,18 +351,33 @@ pub(crate) fn search_parquet_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let file = File::open(path)?;
+    search_parquet_reader(path, None, file, query, opts, cancel, sink)
+}
+
+/// Search a Parquet [`ChunkReader`] (e.g., a whole `File` or bounded [`FileSlice`])
+/// with an optional container `table` / member name.
+pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
+    path: &Path,
+    table: Option<&str>,
+    reader: R,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let file = File::open(path)?;
-    let reader_meta = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())?;
+    let reader_meta = ArrowReaderMetadata::load(&reader, ArrowReaderOptions::new())?;
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
     if let SearchQuery::Pattern(matcher) = query {
         search_parquet_headers(
             path,
+            table,
             &reader_meta,
             matcher,
             &col_filter,
@@ -407,7 +425,8 @@ pub(crate) fn search_parquet_cancellable(
 
     let stats = scan_parquet_sequential(
         path,
-        file,
+        table,
+        reader,
         reader_meta,
         projection,
         query,
@@ -433,12 +452,43 @@ pub(crate) fn prepare_parquet(
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
 ) -> Result<ParquetPlan, DripError> {
+    prepare_parquet_source(path, None, None, query, opts, cancel)
+}
+
+/// Parse Parquet metadata for a whole file or a bounded container [`ByteRange`].
+pub(crate) fn prepare_parquet_source(
+    path: &Path,
+    table: Option<&str>,
+    slice: Option<ByteRange>,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+) -> Result<ParquetPlan, DripError> {
+    match slice {
+        None => {
+            let file = File::open(path)?;
+            prepare_parquet_with_reader(path, table, file, query, opts, cancel)
+        }
+        Some(range) => {
+            let file_slice = FileSlice::open(path, range)?;
+            prepare_parquet_with_reader(path, table, file_slice, query, opts, cancel)
+        }
+    }
+}
+
+fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
+    path: &Path,
+    table: Option<&str>,
+    reader: R,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+) -> Result<ParquetPlan, DripError> {
     let col_filter = opts.effective_column_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let file = File::open(path)?;
-    let reader_meta = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())?;
+    let reader_meta = ArrowReaderMetadata::load(&reader, ArrowReaderOptions::new())?;
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
@@ -446,6 +496,7 @@ pub(crate) fn prepare_parquet(
     if let SearchQuery::Pattern(matcher) = query {
         search_parquet_headers(
             path,
+            table,
             &reader_meta,
             matcher,
             &col_filter,
@@ -508,7 +559,8 @@ pub(crate) fn prepare_parquet(
         let mut events = header_events;
         let stats = scan_parquet_sequential(
             path,
-            file,
+            table,
+            reader,
             reader_meta,
             projection,
             query,
@@ -555,6 +607,8 @@ pub(crate) fn prepare_parquet(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_parquet_row_group(
     path: &Path,
+    table: Option<&str>,
+    slice: Option<ByteRange>,
     metadata: &ArrowReaderMetadata,
     projection: &ProjectionMask,
     rg_idx: usize,
@@ -572,12 +626,61 @@ pub(crate) fn scan_parquet_row_group(
         return Ok(RowGroupResult::default());
     }
 
+    match slice {
+        None => {
+            let rg_file = File::open(path)?;
+            scan_parquet_row_group_reader(
+                path,
+                table,
+                rg_file,
+                metadata,
+                projection,
+                rg_idx,
+                rg_row_offset,
+                query,
+                opts,
+                matched,
+                cancel,
+            )
+        }
+        Some(range) => {
+            let rg_slice = FileSlice::open(path, range)?;
+            scan_parquet_row_group_reader(
+                path,
+                table,
+                rg_slice,
+                metadata,
+                projection,
+                rg_idx,
+                rg_row_offset,
+                query,
+                opts,
+                matched,
+                cancel,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
+    path: &Path,
+    table: Option<&str>,
+    reader: R,
+    metadata: &ArrowReaderMetadata,
+    projection: &ProjectionMask,
+    rg_idx: usize,
+    rg_row_offset: u64,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    matched: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<RowGroupResult, DripError> {
     let col_filter = opts.effective_column_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut dummy_truncated = false;
 
-    let rg_file = File::open(path)?;
-    let rg_builder = ParquetRecordBatchReaderBuilder::new_with_metadata(rg_file, metadata.clone());
+    let rg_builder = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata.clone());
     let reader = rg_builder
         .with_projection(projection.clone())
         .with_row_groups(vec![rg_idx])
@@ -604,7 +707,7 @@ pub(crate) fn scan_parquet_row_group(
         let batch_matches = match query {
             SearchQuery::Pattern(matcher) => search_record_batch_with_options_filtered(
                 path,
-                None,
+                table,
                 &batch,
                 local_row_offset,
                 matcher,
@@ -617,7 +720,7 @@ pub(crate) fn scan_parquet_row_group(
             ),
             SearchQuery::Where(preds) => search_record_batch_where_filtered(
                 path,
-                None,
+                table,
                 &batch,
                 local_row_offset,
                 preds,
@@ -638,9 +741,10 @@ pub(crate) fn scan_parquet_row_group(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_parquet_sequential(
+fn scan_parquet_sequential<R: ChunkReader + 'static>(
     path: &Path,
-    file: File,
+    table: Option<&str>,
+    reader: R,
     reader_meta: ArrowReaderMetadata,
     projection: ProjectionMask,
     query: &SearchQuery,
@@ -651,7 +755,7 @@ fn scan_parquet_sequential(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
-    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, reader_meta);
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, reader_meta);
     let reader = builder.with_projection(projection).build()?;
     let mut dummy_truncated = false;
 
@@ -669,7 +773,7 @@ fn scan_parquet_sequential(
         stats.value_matches += match query {
             SearchQuery::Pattern(matcher) => search_record_batch_with_options_filtered(
                 path,
-                None,
+                table,
                 &batch,
                 row_offset,
                 matcher,
@@ -682,7 +786,7 @@ fn scan_parquet_sequential(
             ),
             SearchQuery::Where(preds) => search_record_batch_where_filtered(
                 path,
-                None,
+                table,
                 &batch,
                 row_offset,
                 preds,
@@ -705,4 +809,286 @@ fn scan_parquet_sequential(
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Fields, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use tempfile::NamedTempFile;
+
+    use super::*;
+    use crate::format::SearchScope;
+    use crate::matcher::{FieldPredicate, MatcherOptions};
+    use crate::model::MatchKind;
+
+    fn build_nested_parquet_bytes(rows_per_rg: usize) -> Vec<u8> {
+        let addr_fields = Fields::from(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("zip", DataType::Utf8, false),
+        ]);
+        let schema = Arc::new(
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("address", DataType::Struct(addr_fields.clone()), false),
+                Field::new(
+                    "tags",
+                    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                    false,
+                ),
+            ])
+            .with_metadata(HashMap::from([("dataset".to_owned(), "mzpeak-demo".to_owned())])),
+        );
+
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue {
+                key: "mzpeak_table".to_owned(),
+                value: Some("spectra_metadata".to_owned()),
+            }]))
+            .build();
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+            for batch_idx in 0..2 {
+                let mut ids = Vec::new();
+                let mut addr_builder = StructBuilder::from_fields(addr_fields.clone(), rows_per_rg);
+                let mut tags_builder = ListBuilder::new(StringBuilder::new());
+                for i in 0..rows_per_rg {
+                    let global = (batch_idx * rows_per_rg + i) as i64;
+                    ids.push(global + 100);
+
+                    let city_b = addr_builder.field_builder::<StringBuilder>(0).unwrap();
+                    city_b.append_value(if global == 2 { "Berlin" } else { "Paris" });
+                    let zip_b = addr_builder.field_builder::<StringBuilder>(1).unwrap();
+                    zip_b.append_value(format!("10{global:03}"));
+                    addr_builder.append(true);
+
+                    tags_builder.values().append_value(if global == 1 {
+                        "proteomics"
+                    } else {
+                        "raw"
+                    });
+                    tags_builder.append(true);
+                }
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(ids)) as ArrayRef,
+                        Arc::new(addr_builder.finish()),
+                        Arc::new(tags_builder.finish()),
+                    ],
+                )
+                .unwrap();
+                writer.write(&batch).unwrap();
+                writer.flush().unwrap();
+            }
+            writer.close().unwrap();
+        }
+        buf
+    }
+
+    fn write_wrapped_container(payload: &[u8]) -> (NamedTempFile, ByteRange) {
+        let prefix = b"PK\x03\x04SYNTHETIC_ZIP_HEADER_GARBAGE_BYTES_0123456789";
+        let suffix = b"PK\x01\x02TRAILING_CENTRAL_DIRECTORY_GARBAGE_9876543210";
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(prefix).unwrap();
+        tmp.write_all(payload).unwrap();
+        tmp.write_all(suffix).unwrap();
+        tmp.flush().unwrap();
+        let range = ByteRange {
+            offset: prefix.len() as u64,
+            len: payload.len() as u64,
+        };
+        (tmp, range)
+    }
+
+    #[test]
+    fn sliced_parquet_supports_schema_metadata_values_and_projection() {
+        let pq_bytes = build_nested_parquet_bytes(2);
+        let (tmp, range) = write_wrapped_container(&pq_bytes);
+
+        let matcher = Matcher::new("Berlin|city|mzpeak", MatcherOptions::default()).unwrap();
+        let query = SearchQuery::Pattern(matcher);
+        let opts = FileSearchOptions {
+            scope: SearchScope::default(),
+            columns: vec!["address.city".to_owned()],
+            ..Default::default()
+        };
+
+        let slice = FileSlice::open(tmp.path(), range).unwrap();
+        let mut events = Vec::new();
+        let stats = search_parquet_reader(
+            tmp.path(),
+            Some("sub/spectra_metadata.parquet"),
+            slice,
+            &query,
+            &opts,
+            &AtomicBool::new(false),
+            &mut |ev| events.push(ev),
+        )
+        .unwrap();
+
+        assert_eq!(stats.rows_scanned, 4);
+        assert_eq!(stats.schema_matches, 1);
+        assert_eq!(stats.value_matches, 1);
+        // Metadata skipped when -c filter is active.
+        assert_eq!(stats.metadata_matches, 0);
+
+        for ev in &events {
+            if let SearchEvent::Match { table, kind, .. } = ev {
+                assert_eq!(table.as_deref(), Some("sub/spectra_metadata.parquet"));
+                match kind {
+                    MatchKind::Schema {
+                        column, field_path, ..
+                    } => {
+                        assert_eq!(column, "address");
+                        assert_eq!(field_path.as_deref(), Some("city"));
+                    }
+                    MatchKind::Value {
+                        row,
+                        column,
+                        field_path,
+                        value,
+                        ..
+                    } => {
+                        assert_eq!(*row, 2);
+                        assert_eq!(column, "address");
+                        assert_eq!(field_path.as_deref(), Some("city"));
+                        assert_eq!(value, "Berlin");
+                    }
+                    MatchKind::Metadata { .. } => panic!("unexpected metadata under -c"),
+                }
+            }
+        }
+
+        // Now verify metadata + --where without -c on the same sliced container.
+        let meta_matcher = Matcher::new("mzpeak", MatcherOptions::default()).unwrap();
+        let meta_opts = FileSearchOptions {
+            scope: SearchScope::metadata_only(),
+            ..Default::default()
+        };
+        let mut meta_events = Vec::new();
+        let meta_stats = search_parquet_reader(
+            tmp.path(),
+            Some("sub/spectra_metadata.parquet"),
+            FileSlice::open(tmp.path(), range).unwrap(),
+            &SearchQuery::Pattern(meta_matcher),
+            &meta_opts,
+            &AtomicBool::new(false),
+            &mut |ev| meta_events.push(ev),
+        )
+        .unwrap();
+        assert_eq!(meta_stats.metadata_matches, 2);
+        assert!(meta_events.iter().all(|ev| matches!(
+            ev,
+            SearchEvent::Match { table: Some(t), kind: MatchKind::Metadata { .. }, .. }
+                if t == "sub/spectra_metadata.parquet"
+        )));
+
+        let where_query = SearchQuery::Where(vec![
+            FieldPredicate::parse("tags[]:proteomics", MatcherOptions::default()).unwrap(),
+        ]);
+        let mut where_events = Vec::new();
+        let where_stats = search_parquet_reader(
+            tmp.path(),
+            Some("sub/spectra_metadata.parquet"),
+            FileSlice::open(tmp.path(), range).unwrap(),
+            &where_query,
+            &FileSearchOptions::default(),
+            &AtomicBool::new(false),
+            &mut |ev| where_events.push(ev),
+        )
+        .unwrap();
+        assert_eq!(where_stats.value_matches, 1);
+        assert!(matches!(
+            where_events.as_slice(),
+            [SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 1, column, field_path: Some(fp), value, .. },
+                ..
+            }] if t == "sub/spectra_metadata.parquet" && column == "tags" && fp == "[]" && value == "proteomics"
+        ));
+    }
+
+    #[test]
+    fn sliced_parquet_fanout_matches_row_offsets() {
+        let pq_bytes = build_nested_parquet_bytes(2);
+        let (tmp, range) = write_wrapped_container(&pq_bytes);
+
+        let matcher = Matcher::new("Berlin|proteomics", MatcherOptions::default()).unwrap();
+        let query = SearchQuery::Pattern(matcher);
+        let opts = FileSearchOptions {
+            parallel: true,
+            ..Default::default()
+        };
+
+        let plan = prepare_parquet_source(
+            tmp.path(),
+            Some("spectra.parquet"),
+            Some(range),
+            &query,
+            &opts,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        match plan {
+            ParquetPlan::FanOut {
+                metadata,
+                projection,
+                row_groups,
+                ..
+            } => {
+                assert_eq!(row_groups, vec![(0, 0), (1, 2)]);
+                let matched = AtomicU64::new(0);
+                let cancel = AtomicBool::new(false);
+                let mut all_hits = Vec::new();
+                for (rg_idx, row_offset) in row_groups {
+                    let rg_res = scan_parquet_row_group(
+                        tmp.path(),
+                        Some("spectra.parquet"),
+                        Some(range),
+                        &metadata,
+                        &projection,
+                        rg_idx,
+                        row_offset,
+                        &query,
+                        &opts,
+                        &matched,
+                        &cancel,
+                    )
+                    .unwrap();
+                    assert_eq!(rg_res.rows_scanned, 2);
+                    all_hits.extend(rg_res.events);
+                }
+                assert_eq!(all_hits.len(), 2);
+                assert!(all_hits.iter().any(|ev| matches!(
+                    ev,
+                    SearchEvent::Match {
+                        table: Some(t),
+                        kind: MatchKind::Value { row: 1, column, value, .. },
+                        ..
+                    } if t == "spectra.parquet" && column == "tags" && value == "proteomics"
+                )));
+                assert!(all_hits.iter().any(|ev| matches!(
+                    ev,
+                    SearchEvent::Match {
+                        table: Some(t),
+                        kind: MatchKind::Value { row: 2, column, value, .. },
+                        ..
+                    } if t == "spectra.parquet" && column == "address" && value == "Berlin"
+                )));
+            }
+            ParquetPlan::Completed { .. } => panic!("expected multi-row-group FanOut plan"),
+        }
+    }
 }

@@ -13,6 +13,7 @@ use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 
 use crate::SearchConfig;
 use crate::error::DripError;
+use crate::format::container::ByteRange;
 use crate::format::{FileSearchOptions, search_file_cancellable};
 use crate::format::parquet::{
     ParquetPlan, RowGroupResult, prepare_parquet, scan_parquet_row_group,
@@ -124,6 +125,8 @@ impl EngineBudget {
 
 pub(crate) struct ParquetFileCoordinator {
     path: PathBuf,
+    table: Option<String>,
+    slice: Option<ByteRange>,
     format: Format,
     metadata: ArrowReaderMetadata,
     projection: ProjectionMask,
@@ -489,6 +492,8 @@ fn process_open_file(
 
                 let coordinator = Arc::new(ParquetFileCoordinator {
                     path: file.path,
+                    table: None,
+                    slice: None,
                     format: file.format,
                     metadata,
                     projection,
@@ -688,6 +693,8 @@ pub(crate) fn run_parallel_search(
                         } => {
                             let res = scan_parquet_row_group(
                                 &coordinator.path,
+                                coordinator.table.as_deref(),
+                                coordinator.slice,
                                 &coordinator.metadata,
                                 &coordinator.projection,
                                 rg_idx,
@@ -807,6 +814,8 @@ mod tests {
 
         let coord = Arc::new(ParquetFileCoordinator {
             path: PathBuf::from("f_1.parquet"),
+            table: None,
+            slice: None,
             format: Format::Parquet,
             metadata: dummy_meta,
             projection: ProjectionMask::all(),

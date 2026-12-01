@@ -9,6 +9,7 @@
 //! 5. **Non-fatal errors & `--no-text`:** surface per-file corruption via `Err(DripError::...)` so the caller emits `SearchEvent::Warning`, and wire `is_uncompressed_text` in `model.rs` if applicable.
 
 pub mod arrow_ipc;
+pub mod container;
 pub mod delimited;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;

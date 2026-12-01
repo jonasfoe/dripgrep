@@ -133,6 +133,18 @@ pub fn search_metadata<'a>(
     max_count: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
+    search_metadata_for_table(path, None, entries, matcher, max_count, sink)
+}
+
+/// Search file/container metadata entries scoped to an optional `table` / member name.
+pub fn search_metadata_for_table<'a>(
+    path: &Path,
+    table: Option<&str>,
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+    matcher: &Matcher,
+    max_count: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
     let mut emitted = 0u64;
     for (key, value) in entries {
         if let Some(limit) = max_count
@@ -146,7 +158,7 @@ pub fn search_metadata<'a>(
             emitted += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
-                table: None,
+                table: table.map(str::to_owned),
                 kind: MatchKind::Metadata {
                     key: key.to_owned(),
                     value: value.to_owned(),

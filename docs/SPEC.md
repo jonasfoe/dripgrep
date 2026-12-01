@@ -119,4 +119,16 @@ Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}
 | `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` streams; flexible extra columns named `column_<idx>` |
 | `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` streams; `--schema-only` samples up to first `1000` records |
 | `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items |
-| *Upcoming (`hdf5`, `zarr`, `mzpeak`)* | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`, `"spectra_metadata.parquet"`) | Format-dependent | Attributes / manifests / member names | Reserved conventions per §5 |
+| *Upcoming (`hdf5`, `zarr`, `mzpeak`)* | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`, `"spectra_metadata.parquet"`) | Format-dependent | Attributes / manifests / member names | Reserved conventions per §5 and §9 |
+
+---
+
+## 9. Container & Slice Architecture
+
+Future archive/container adapters (such as `mzPeak` Parquet-in-ZIP, `QPX` bundles, HDF5 `.h5ad`/`.h5mu`, and Zarr) build on the shared container slice and normalization primitives in `src/format/container.rs` and `src/format/parquet.rs`:
+
+- **Member `table` path normalization (`normalize_container_table`):** Converts `\` to `/`, strips leading/trailing `/` and `.` segments, and rejects any path containing `..` traversal segments (returning `None`). Valid normalized paths become `table: Some("<member_path>")` per §5.
+- **Zero-extraction `ChunkReader` slices (`ByteRange` + `FileSlice`):** Uncompressed (`Stored`) archive members (e.g., Parquet tables inside `mzPeak` ZIP archives) are opened as bounded `[offset, offset + len)` `FileSlice` windows implementing `parquet::file::reader::ChunkReader` and routed through `search_parquet_reader`, `prepare_parquet_source`, and `scan_parquet_row_group`. This reuses the full Parquet schema/metadata fast path, `ProjectionMask::leaves` I/O pruning, `--where` evaluation, and multi-row-group parallel fan-out without extracting files to disk.
+- **Compressed (`Deflate`) member policy:** Compressed Parquet-in-ZIP entries cannot be randomly sought in place; container adapters must use bounded streaming extraction or emit a size-capped non-fatal `SearchEvent::Warning` to protect against zip bombs and unbounded memory growth.
+- **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `datapackage.json`, SDRF/JSON sidecars) emit `MatchKind::Metadata` with `table: null` (or the normalized manifest member path when disambiguating multiple manifests), while per-member schema/metadata/value matches set `table: Some("<normalized_member_path>")`.
+- **Directory-based bundles (`QPX` folders):** Multi-file directory datasets remain file-centric by default (each `.parquet`/`.h5ad` file keeps its own `path`), preserving `--json` `path` compatibility.
