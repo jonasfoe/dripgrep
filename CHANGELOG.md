@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 - **Canonical coordinate & nesting specification ([`docs/SPEC.md`](docs/SPEC.md)):** Documented `--json` NDJSON vs. human output guarantees, unified 2-primitive `field_path` rules, `table` naming conventions, column filtering, depth bounds, and the per-format capability matrix.
 - **Path, glob & subtree `-c`/`--column` and `--icolumn`:** `-c`/`--column <GLOB>` (case-sensitive) and `--icolumn <GLOB>` (case-insensitive) now support nested paths (e.g., `-c address.city`, `-c "*.city"`, `-c "tags[].name"`), container subtree inheritance, glob patterns across all formats, and leaf-level Parquet I/O pruning via `ProjectionMask::leaves`.
