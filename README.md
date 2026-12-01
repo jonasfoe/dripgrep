@@ -73,7 +73,7 @@ cargo run --release -- "email" ./testdata
 ## Current Scope
 
 - **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db`), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy fallback), Excel (`.xlsx` multi-sheet workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
-- **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite/DuckDB table names and `.xlsx` sheet names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite/DuckDB `TEXT`/`VARCHAR`, DuckDB `VARIANT` text/object/array values, Excel strings) top-level and inside nested Parquet/Arrow (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures, opt-in non-text scalar pattern scanning (`--all-types` for numbers, booleans, dates, and scalar `VARIANT`), plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, `VARIANT`, and strings without brittle CSV type inference)
+- **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite/DuckDB table names and `.xlsx` sheet names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite/DuckDB `TEXT`/`VARCHAR`, DuckDB `VARIANT` text/object/array values, Excel strings) top-level and inside nested Parquet/Arrow/DuckDB (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures using the unified `.name` / `[]` / `[].key` / `[].value` path model, opt-in non-text scalar pattern scanning (`--all-types` for numbers, booleans, dates, and scalar `VARIANT`), plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, `VARIANT`, and strings without brittle CSV type inference). See [docs/SPEC.md](docs/SPEC.md) for the full coordinate, filtering, and format matrix specification.
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
 - **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
 - **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `--no-text` to skip uncompressed `.csv`/`.tsv`/`.jsonl`/`.json` files while keeping binary formats and `.gz` streams, or `-t`/`-T` (`--type-list`) to filter formats
@@ -87,8 +87,8 @@ dripgrep "email"
 # Case-insensitive regex search on a specific directory using 4 threads
 dripgrep -j 4 -i "germany|france" ./testdata
 
-# Restrict search to specific columns (values only)
-dripgrep --values-only -c email -c notes "berlin" ./testdata
+# Restrict search to specific columns or nested paths (values only)
+dripgrep --values-only -c email -c address.city "berlin" ./testdata
 
 # Schema-only search (decodes Parquet metadata without scanning row data)
 dripgrep --schema-only "first_name" ./testdata
@@ -160,8 +160,10 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--values-only` | Search text cell values only (skip schema and metadata) |
 | `--metadata-only` | Search file/container metadata entries only (skip schema and values) |
 | `--where <COL:VALUE>` | Typed `COLUMN_GLOB:VALUE` predicate (repeatable, ANDed per row; skips `PATTERN`) |
-| `-c`, `--column <NAME>` | Restrict search to column `NAME` (repeatable) |
+| `-c`, `--column <GLOB>` | Restrict search to columns matching `GLOB` (case-sensitive, supports nested paths like `address.city` and Parquet leaf pruning; repeatable) |
+| `--icolumn <GLOB>` | Restrict search to columns matching `GLOB` (case-insensitive, supports nested paths; repeatable) |
 | `-m`, `--max-count <N>` | Stop searching a file after `N` matches |
+| `--max-field-depth <N>` | Maximum nested field depth to descend (`0` = top-level only; default safety cap `64` emits a warning when exceeded) |
 | `--heading` | Group matches under file paths (default on a TTY) |
 | `--no-heading` | Prefix every match line with its file path (default when piped) |
 | `--json` | Emit streaming NDJSON events |

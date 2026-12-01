@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
-use crate::matcher::{FieldPredicate, Matcher, MatcherOptions, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery};
 use crate::model::{Format, SearchEvent, SearchSummary};
 use crate::scheduler::{effective_threads, run_parallel_search};
 use crate::walk::{WalkOptions, discover_files};
@@ -38,12 +38,16 @@ pub struct SearchConfig {
     pub walk: WalkOptions,
     /// Scope (schema, values, or both).
     pub scope: SearchScope,
-    /// Optional column name filters (exact case-sensitive match; empty = all).
+    /// Optional column path/glob filters (case-sensitive, supports nested paths; empty = all).
     pub columns: Vec<String>,
+    /// Optional case-insensitive column path/glob filters (empty = all).
+    pub icolumns: Vec<String>,
     /// Also pattern-search non-text scalar columns (numbers, booleans, dates, VARIANT).
     pub all_types: bool,
     /// Optional maximum number of matches per file.
     pub max_count: Option<u64>,
+    /// Maximum nested field depth to descend (`None` = default safety cap 64 with warning).
+    pub max_field_depth: Option<usize>,
     /// Number of worker threads (`0` = automatic, `1` = single-threaded).
     pub threads: usize,
 }
@@ -59,8 +63,10 @@ impl SearchConfig {
             walk: WalkOptions::default(),
             scope: SearchScope::default(),
             columns: Vec::new(),
+            icolumns: Vec::new(),
             all_types: false,
             max_count: None,
+            max_field_depth: None,
             threads: 0,
         }
     }
@@ -75,8 +81,10 @@ impl SearchConfig {
             walk: WalkOptions::default(),
             scope: SearchScope::default(),
             columns: Vec::new(),
+            icolumns: Vec::new(),
             all_types: false,
             max_count: None,
+            max_field_depth: None,
             threads: 0,
         }
     }
@@ -89,7 +97,7 @@ fn run_single_file_cancellable(
     file_opts: &FileSearchOptions,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
-) -> (u64, bool) {
+) -> (u64, u64) {
     if sink(SearchEvent::Begin {
         path: path.to_path_buf(),
         format,
@@ -97,13 +105,17 @@ fn run_single_file_cancellable(
     .is_break()
     {
         cancel.store(true, Ordering::Release);
-        return (0, false);
+        return (0, 0);
     }
 
     let mut cancelled_by_sink = false;
+    let mut in_scan_warnings = 0u64;
     let res = search_file_cancellable(path, format, query, file_opts, cancel, &mut |ev| {
         if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
             return;
+        }
+        if matches!(ev, SearchEvent::Warning { .. }) {
+            in_scan_warnings += 1;
         }
         if sink(ev).is_break() {
             cancelled_by_sink = true;
@@ -112,7 +124,7 @@ fn run_single_file_cancellable(
     });
 
     if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
-        return (0, false);
+        return (0, 0);
     }
 
     match res {
@@ -126,7 +138,7 @@ fn run_single_file_cancellable(
             {
                 cancel.store(true, Ordering::Release);
             }
-            (matches, false)
+            (matches, in_scan_warnings)
         }
         Err(err) => {
             if sink(SearchEvent::Warning {
@@ -137,7 +149,7 @@ fn run_single_file_cancellable(
             {
                 cancel.store(true, Ordering::Release);
             }
-            (0, true)
+            (0, in_scan_warnings + 1)
         }
     }
 }
@@ -176,13 +188,17 @@ pub fn search_paths_cancellable(
             .collect::<Result<Vec<_>, _>>()?;
         SearchQuery::Where(preds)
     };
+    let compiled_column_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
     let threads = effective_threads(config.threads);
     let file_opts = FileSearchOptions {
         scope: config.scope,
         columns: config.columns.clone(),
+        icolumns: config.icolumns.clone(),
         all_types: config.all_types,
         max_count: config.max_count,
+        max_field_depth: config.max_field_depth,
         parallel: threads > 1,
+        compiled_column_filter: Some(compiled_column_filter),
     };
 
     if threads <= 1 {
@@ -196,12 +212,10 @@ pub fn search_paths_cancellable(
                 break;
             }
             summary.files_searched += 1;
-            let (matches, warned) =
+            let (matches, warnings) =
                 run_single_file_cancellable(&path, format, &query, &file_opts, &cancel, sink);
             summary.total_matches += matches;
-            if warned {
-                summary.warnings += 1;
-            }
+            summary.warnings += warnings;
             if cancel.load(Ordering::Acquire) {
                 break;
             }

@@ -11,9 +11,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
-use crate::matcher::{FieldPredicate, Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
-use crate::text::column_allowed;
 
 struct SqliteCol {
     name: String,
@@ -131,6 +130,7 @@ fn try_search_sqlite(
     cancel: &AtomicBool,
     events: &mut Vec<SearchEvent>,
 ) -> Result<FileStats, DripError> {
+    let col_filter = opts.effective_column_filter()?;
     let conn = if let Some(uri) = immutable_uri {
         Connection::open_with_flags(
             uri,
@@ -195,6 +195,7 @@ fn try_search_sqlite(
                     &quoted_table,
                     &cols,
                     matcher,
+                    &col_filter,
                     opts,
                     &mut stats,
                     cancel,
@@ -212,6 +213,7 @@ fn try_search_sqlite(
                     &quoted_table,
                     &cols,
                     preds,
+                    &col_filter,
                     opts,
                     &mut stats,
                     cancel,
@@ -232,13 +234,14 @@ fn search_sqlite_table_pattern(
     quoted_table: &str,
     cols: &[SqliteCol],
     matcher: &Matcher,
+    col_filter: &ColumnFilter,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
     if opts.scope.metadata
-        && opts.columns.is_empty()
+        && col_filter.is_empty()
         && !opts
             .max_count
             .is_some_and(|limit| stats.total_matches() >= limit)
@@ -266,7 +269,7 @@ fn search_sqlite_table_pattern(
             {
                 break;
             }
-            if !column_allowed(&col.name, &opts.columns) {
+            if !col_filter.matches_flat(&col.name) {
                 continue;
             }
             let spans = matcher.find_spans(&col.name);
@@ -297,7 +300,7 @@ fn search_sqlite_table_pattern(
 
     let selected: Vec<&SqliteCol> = cols
         .iter()
-        .filter(|c| column_allowed(&c.name, &opts.columns))
+        .filter(|c| col_filter.matches_flat(&c.name))
         .collect();
     if selected.is_empty() {
         return Ok(());
@@ -368,6 +371,7 @@ fn search_sqlite_table_where(
     quoted_table: &str,
     cols: &[SqliteCol],
     preds: &[FieldPredicate],
+    col_filter: &ColumnFilter,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
@@ -379,7 +383,7 @@ fn search_sqlite_table_where(
     for pred in preds {
         let mut matched_cols = Vec::new();
         for (idx, col) in cols.iter().enumerate() {
-            if column_allowed(&col.name, &opts.columns) && pred.matches_column(&col.name) {
+            if col_filter.matches_flat(&col.name) && pred.matches_column(&col.name) {
                 matched_cols.push(idx);
                 unique_indices.insert(idx);
             }

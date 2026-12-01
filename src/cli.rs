@@ -59,13 +59,21 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["schema_only", "values_only"])]
     pub metadata_only: bool,
 
-    /// Restrict search to the specified column name (repeatable).
-    #[arg(short = 'c', long = "column", value_name = "NAME")]
+    /// Restrict search to columns matching GLOB (case-sensitive, supports nested paths like address.city; repeatable).
+    #[arg(short = 'c', long = "column", value_name = "GLOB")]
     pub columns: Vec<String>,
+
+    /// Restrict search to columns matching GLOB (case-insensitive, supports nested paths; repeatable).
+    #[arg(long = "icolumn", value_name = "GLOB")]
+    pub icolumns: Vec<String>,
 
     /// Stop searching a file after N matches.
     #[arg(short = 'm', long = "max-count", value_name = "N")]
     pub max_count: Option<u64>,
+
+    /// Maximum nested field depth to descend (0 = top-level columns only; default safety cap 64 emits a warning when exceeded).
+    #[arg(long = "max-field-depth", value_name = "N")]
+    pub max_field_depth: Option<usize>,
 
     /// Emit streaming NDJSON events instead of human-readable output.
     #[arg(long)]
@@ -168,8 +176,10 @@ impl Cli {
             },
             scope,
             columns: self.columns,
+            icolumns: self.icolumns,
             all_types: self.all_types,
             max_count: self.max_count,
+            max_field_depth: self.max_field_depth,
             threads: self.threads,
         })
     }

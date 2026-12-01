@@ -8,9 +8,8 @@ use calamine::{Data, Reader, Xlsx, open_workbook};
 
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
-use crate::matcher::{FieldPredicate, Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
-use crate::text::column_allowed;
 
 fn cell_header_name(cell: &Data, idx: usize) -> String {
     match cell {
@@ -77,6 +76,7 @@ pub(crate) fn search_xlsx_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let col_filter = opts.effective_column_filter()?;
     let mut workbook = open_workbook::<Xlsx<std::io::BufReader<std::fs::File>>, _>(path)
         .map_err(|e| DripError::Xlsx(e.to_string()))?;
     let sheet_names = workbook.sheet_names();
@@ -93,7 +93,7 @@ pub(crate) fn search_xlsx_cancellable(
 
         if let SearchQuery::Pattern(matcher) = query
             && opts.scope.metadata
-            && opts.columns.is_empty()
+            && col_filter.is_empty()
         {
             let spans = matcher.find_spans(&sheet_name);
             if !spans.is_empty() {
@@ -142,6 +142,7 @@ pub(crate) fn search_xlsx_cancellable(
                     &headers,
                     rows_iter,
                     matcher,
+                    &col_filter,
                     opts,
                     &mut stats,
                     cancel,
@@ -155,6 +156,7 @@ pub(crate) fn search_xlsx_cancellable(
                     &headers,
                     rows_iter,
                     preds,
+                    &col_filter,
                     opts,
                     &mut stats,
                     cancel,
@@ -174,6 +176,7 @@ fn search_sheet_pattern<'a>(
     headers: &[String],
     rows_iter: impl Iterator<Item = &'a [Data]>,
     matcher: &Matcher,
+    col_filter: &ColumnFilter,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
@@ -186,7 +189,7 @@ fn search_sheet_pattern<'a>(
             {
                 break;
             }
-            if !column_allowed(col, &opts.columns) {
+            if !col_filter.matches_flat(col) {
                 continue;
             }
             let spans = matcher.find_spans(col);
@@ -218,7 +221,7 @@ fn search_sheet_pattern<'a>(
     let selected: Vec<usize> = headers
         .iter()
         .enumerate()
-        .filter_map(|(idx, h)| column_allowed(h, &opts.columns).then_some(idx))
+        .filter_map(|(idx, h)| col_filter.matches_flat(h).then_some(idx))
         .collect();
     if selected.is_empty() {
         return;
@@ -294,6 +297,7 @@ fn search_sheet_where<'a>(
     headers: &[String],
     rows_iter: impl Iterator<Item = &'a [Data]>,
     preds: &[FieldPredicate],
+    col_filter: &ColumnFilter,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
@@ -305,7 +309,7 @@ fn search_sheet_where<'a>(
     for pred in preds {
         let mut matched_cols = Vec::new();
         for (idx, header) in headers.iter().enumerate() {
-            if column_allowed(header, &opts.columns) && pred.matches_column(header) {
+            if col_filter.matches_flat(header) && pred.matches_column(header) {
                 matched_cols.push(idx);
                 unique_cols.insert(idx);
             }

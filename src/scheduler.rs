@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 
 use crate::SearchConfig;
@@ -125,8 +126,9 @@ pub(crate) struct ParquetFileCoordinator {
     path: PathBuf,
     format: Format,
     metadata: ArrowReaderMetadata,
-    text_indices: Arc<[usize]>,
+    projection: ProjectionMask,
     header_events: Mutex<Vec<SearchEvent>>,
+    depth_warning: Mutex<Option<SearchEvent>>,
     schema_matches: u64,
     metadata_matches: u64,
     columns_scanned: usize,
@@ -331,7 +333,7 @@ impl WorkQueue {
 struct FileOutcome {
     events: Vec<SearchEvent>,
     matches: u64,
-    warned: bool,
+    warnings: u64,
 }
 
 fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
@@ -357,7 +359,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                         },
                     ],
                     matches: 0,
-                    warned: true,
+                    warnings: 1,
                 };
             }
             None => {
@@ -373,14 +375,15 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                         },
                     ],
                     matches: 0,
-                    warned: true,
+                    warnings: 1,
                 };
             }
         }
     }
 
     let header_events = std::mem::take(&mut *coord.header_events.lock().unwrap());
-    let mut events = Vec::with_capacity(header_events.len() + 2);
+    let depth_warning = coord.depth_warning.lock().unwrap().take();
+    let mut events = Vec::with_capacity(header_events.len() + 3);
     events.push(SearchEvent::Begin {
         path: coord.path.clone(),
         format: coord.format,
@@ -408,6 +411,12 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         }
     }
 
+    let mut warnings = 0u64;
+    if let Some(warn_ev) = depth_warning {
+        warnings = 1;
+        events.push(warn_ev);
+    }
+
     let total_matches = stats.total_matches();
     events.push(SearchEvent::End {
         path: coord.path.clone(),
@@ -417,7 +426,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
     FileOutcome {
         events,
         matches: total_matches,
-        warned: false,
+        warnings,
     }
 }
 
@@ -440,14 +449,20 @@ fn process_open_file(
         Format::Parquet => match prepare_parquet(&file.path, query, file_opts, cancel) {
             Ok(ParquetPlan::Completed {
                 events: inner_events,
+                depth_warning,
                 stats,
             }) => {
-                let mut events = Vec::with_capacity(inner_events.len() + 2);
+                let mut events = Vec::with_capacity(inner_events.len() + 3);
                 events.push(SearchEvent::Begin {
                     path: file.path.clone(),
                     format: file.format,
                 });
                 events.extend(inner_events);
+                let mut warnings = 0u64;
+                if let Some(warn_ev) = depth_warning {
+                    warnings = 1;
+                    events.push(warn_ev);
+                }
                 events.push(SearchEvent::End {
                     path: file.path,
                     stats,
@@ -455,13 +470,14 @@ fn process_open_file(
                 Some(FileOutcome {
                     events,
                     matches: stats.total_matches(),
-                    warned: false,
+                    warnings,
                 })
             }
             Ok(ParquetPlan::FanOut {
                 metadata,
-                text_indices,
+                projection,
                 header_events,
+                depth_warning,
                 schema_matches,
                 metadata_matches,
                 columns_scanned,
@@ -475,8 +491,9 @@ fn process_open_file(
                     path: file.path,
                     format: file.format,
                     metadata,
-                    text_indices,
+                    projection,
                     header_events: Mutex::new(header_events),
+                    depth_warning: Mutex::new(depth_warning),
                     schema_matches,
                     metadata_matches,
                     columns_scanned,
@@ -510,7 +527,7 @@ fn process_open_file(
                     },
                 ],
                 matches: 0,
-                warned: true,
+                warnings: 1,
             }),
         },
         Format::ArrowIpc
@@ -531,6 +548,10 @@ fn process_open_file(
                 &mut |ev| match_events.push(ev),
             ) {
                 Ok(stats) => {
+                    let warnings = match_events
+                        .iter()
+                        .filter(|e| matches!(e, SearchEvent::Warning { .. }))
+                        .count() as u64;
                     let mut events = Vec::with_capacity(match_events.len() + 2);
                     events.push(SearchEvent::Begin {
                         path: file.path.clone(),
@@ -544,7 +565,7 @@ fn process_open_file(
                     Some(FileOutcome {
                         events,
                         matches: stats.total_matches(),
-                        warned: false,
+                        warnings,
                     })
                 }
                 Err(err) => Some(FileOutcome {
@@ -559,7 +580,7 @@ fn process_open_file(
                         },
                     ],
                     matches: 0,
-                    warned: true,
+                    warnings: 1,
                 }),
             }
         }
@@ -645,7 +666,9 @@ pub(crate) fn run_parallel_search(
         for _ in 0..worker_threads {
             let worker_out = out_tx.clone();
             let worker_cancel = Arc::clone(cancel);
-            scope.spawn(move || {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
                 while let Some((item, _work_guard)) = queue_ref.pop(&worker_cancel) {
                     let outcome = match item {
                         WorkItem::OpenFile { file_id, file } => process_open_file(
@@ -666,7 +689,7 @@ pub(crate) fn run_parallel_search(
                             let res = scan_parquet_row_group(
                                 &coordinator.path,
                                 &coordinator.metadata,
-                                &coordinator.text_indices,
+                                &coordinator.projection,
                                 rg_idx,
                                 row_offset,
                                 query,
@@ -695,7 +718,8 @@ pub(crate) fn run_parallel_search(
                         break;
                     }
                 }
-            });
+            })
+            .expect("spawn worker thread");
         }
         drop(out_tx);
 
@@ -706,9 +730,7 @@ pub(crate) fn run_parallel_search(
             }
             summary.files_searched += 1;
             summary.total_matches += outcome.matches;
-            if outcome.warned {
-                summary.warnings += 1;
-            }
+            summary.warnings += outcome.warnings;
             let mut stopped = false;
             for event in outcome.events {
                 if sink(event).is_break() {
@@ -787,8 +809,9 @@ mod tests {
             path: PathBuf::from("f_1.parquet"),
             format: Format::Parquet,
             metadata: dummy_meta,
-            text_indices: Arc::from([0usize]),
+            projection: ProjectionMask::all(),
             header_events: Mutex::new(Vec::new()),
+            depth_warning: Mutex::new(None),
             schema_matches: 0,
             metadata_matches: 0,
             columns_scanned: 1,

@@ -1,11 +1,23 @@
 //! Pattern compilation, typed `column:value` predicates, and span matching.
 
+use std::borrow::Cow;
+
 use arrow_schema::DataType;
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 
 use crate::error::DripError;
 use crate::model::MatchSpan;
+
+/// Escape dripgrep's array wildcard `[]` as `[[]]` so `globset` matches literal `[]`
+/// instead of rejecting `[]` as an empty/unclosed character class.
+fn escape_array_wildcard_for_glob(pat: &str) -> Cow<'_, str> {
+    if pat.contains("[]") {
+        Cow::Owned(pat.replace("[]", "[[]]"))
+    } else {
+        Cow::Borrowed(pat)
+    }
+}
 
 /// Configuration flags controlling how a search pattern or predicate is compiled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,7 +98,8 @@ impl FieldPredicate {
             )));
         }
 
-        let column_glob = GlobBuilder::new(col_glob)
+        let escaped_col_glob = escape_array_wildcard_for_glob(col_glob);
+        let column_glob = GlobBuilder::new(&escaped_col_glob)
             .case_insensitive(true)
             .build()?
             .compile_matcher();
@@ -249,4 +262,84 @@ impl FieldPredicate {
 pub enum SearchQuery {
     Pattern(Matcher),
     Where(Vec<FieldPredicate>),
+}
+
+#[derive(Debug, Clone)]
+struct ColumnRule {
+    exact_glob: GlobMatcher,
+    literal_root: Option<String>,
+    case_insensitive: bool,
+}
+
+/// Compiled `-c` / `--column` and `--icolumn` path/glob/subtree filter.
+#[derive(Debug, Clone, Default)]
+pub struct ColumnFilter {
+    rules: Vec<ColumnRule>,
+}
+
+impl ColumnFilter {
+    /// Compile case-sensitive (`columns`) and case-insensitive (`icolumns`) column globs.
+    pub fn new(columns: &[String], icolumns: &[String]) -> Result<Self, DripError> {
+        let mut rules = Vec::with_capacity(columns.len() + icolumns.len());
+        for (patterns, case_insensitive) in [(columns, false), (icolumns, true)] {
+            for pat in patterns {
+                let escaped = escape_array_wildcard_for_glob(pat);
+                let exact_glob = GlobBuilder::new(&escaped)
+                    .case_insensitive(case_insensitive)
+                    .build()?
+                    .compile_matcher();
+                let split_idx = [pat.find('.'), pat.find("[]")]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(pat.len());
+                let prefix = &pat[..split_idx];
+                let literal_root = (!prefix.is_empty()
+                    && !prefix.contains(['*', '?', '[', '{', '}']))
+                .then(|| prefix.to_owned());
+                rules.push(ColumnRule {
+                    exact_glob,
+                    literal_root,
+                    case_insensitive,
+                });
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    /// Return `true` when no column filters are configured.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Return `true` if a flat (non-nested) column name matches any configured rule.
+    pub fn matches_flat(&self, col: &str) -> bool {
+        self.rules.is_empty() || self.rules.iter().any(|r| r.exact_glob.is_match(col))
+    }
+
+    /// Return `true` if a full column path (e.g. `address.city` or `tags[].name`) matches any rule.
+    pub fn matches_path(&self, full_path: &str) -> bool {
+        self.rules.is_empty() || self.rules.iter().any(|r| r.exact_glob.is_match(full_path))
+    }
+
+    /// Return `true` if a top-level nested container `top_col` could match directly or via a child rule.
+    pub fn may_match_container(&self, top_col: &str) -> bool {
+        self.rules.is_empty()
+            || self.rules.iter().any(|r| {
+                if r.exact_glob.is_match(top_col) {
+                    return true;
+                }
+                match &r.literal_root {
+                    None => true,
+                    Some(root) if r.case_insensitive => {
+                        if top_col.is_ascii() && root.is_ascii() {
+                            top_col.eq_ignore_ascii_case(root)
+                        } else {
+                            top_col.to_lowercase() == root.to_lowercase()
+                        }
+                    }
+                    Some(root) => top_col == root,
+                }
+            })
+    }
 }

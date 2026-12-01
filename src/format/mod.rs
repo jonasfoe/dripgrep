@@ -17,6 +17,7 @@ pub mod parquet;
 pub mod sqlite;
 pub mod xlsx;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -26,9 +27,12 @@ use arrow_schema::Schema;
 use flate2::read::MultiGzDecoder;
 
 use crate::error::DripError;
-use crate::matcher::{Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
 use crate::model::{FileStats, Format, SearchEvent, is_gzip_path};
-use crate::text::{column_allowed, contains_printable_type, contains_text_type};
+use crate::text::{NestedPlan, column_allowed, contains_printable_type, contains_text_type};
+
+/// Default safety cap for descending into nested struct/list/map/JSON structures.
+pub const DEFAULT_MAX_FIELD_DEPTH: usize = 64;
 
 /// Which parts of each file to search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,9 +86,40 @@ impl Default for SearchScope {
 pub struct FileSearchOptions {
     pub scope: SearchScope,
     pub columns: Vec<String>,
+    pub icolumns: Vec<String>,
     pub all_types: bool,
     pub max_count: Option<u64>,
+    pub max_field_depth: Option<usize>,
     pub parallel: bool,
+    pub(crate) compiled_column_filter: Option<ColumnFilter>,
+}
+
+impl FileSearchOptions {
+    pub(crate) fn effective_column_filter(&self) -> Result<Cow<'_, ColumnFilter>, DripError> {
+        match &self.compiled_column_filter {
+            Some(filter) => Ok(Cow::Borrowed(filter)),
+            None => Ok(Cow::Owned(ColumnFilter::new(&self.columns, &self.icolumns)?)),
+        }
+    }
+
+    /// Return the active nested-field depth cap (`DEFAULT_MAX_FIELD_DEPTH` when unset).
+    pub fn effective_max_field_depth(&self) -> usize {
+        self.max_field_depth.unwrap_or(DEFAULT_MAX_FIELD_DEPTH)
+    }
+
+    /// Return `true` when exceeding the depth limit should emit a per-file warning.
+    pub fn warn_on_depth_truncation(&self) -> bool {
+        self.max_field_depth.is_none()
+    }
+
+    pub(crate) fn depth_truncation_warning(path: &Path) -> SearchEvent {
+        SearchEvent::Warning {
+            path: path.to_path_buf(),
+            message: format!(
+                "skipped fields nested deeper than default max field depth ({DEFAULT_MAX_FIELD_DEPTH}); use --max-field-depth to adjust"
+            ),
+        }
+    }
 }
 
 /// Search a single file according to `format` and emit [`SearchEvent::Match`] events.
@@ -173,4 +208,30 @@ pub fn select_pattern_column_indices(
 /// and allowed by `column_filter`.
 pub fn select_text_column_indices(schema: &Schema, column_filter: &[String]) -> Vec<usize> {
     select_pattern_column_indices(schema, column_filter, false)
+}
+
+pub(crate) fn select_pattern_column_indices_filtered(
+    schema: &Schema,
+    col_filter: &ColumnFilter,
+    all_types: bool,
+    max_depth: usize,
+    depth_truncated: &mut bool,
+) -> Vec<usize> {
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            NestedPlan::build_root(
+                field.data_type(),
+                field.name(),
+                col_filter,
+                all_types,
+                max_depth,
+                depth_truncated,
+            )
+            .is_some()
+        })
+        .map(|(idx, _)| idx)
+        .collect()
 }

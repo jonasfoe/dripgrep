@@ -13,8 +13,22 @@ use arrow_array::{Array, DictionaryArray, OffsetSizeTrait, RecordBatch};
 use arrow_cast::display::{ArrayFormatter, FormatOptions, array_value_to_string};
 use arrow_schema::{DataType, Schema};
 
-use crate::matcher::{FieldPredicate, Matcher};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher};
 use crate::model::{MatchKind, MatchSpan, SearchEvent};
+
+/// Return `true` if `dt` is a nested Arrow container (`Struct`, `List*`, `Map`).
+pub(crate) fn is_nested_container(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Struct(_)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Map(_, _)
+    )
+}
 
 /// Return `true` if `dt` is a scalar Arrow UTF-8 text column type.
 pub fn is_text_type(dt: &DataType) -> bool {
@@ -96,7 +110,7 @@ pub fn column_allowed(column_name: &str, column_filter: &[String]) -> bool {
 pub(crate) fn join_field_path(prefix: &str, segment: &str) -> String {
     if prefix.is_empty() {
         segment.to_owned()
-    } else if segment.starts_with('[') {
+    } else if segment == "[]" || segment.starts_with("[]") {
         format!("{prefix}{segment}")
     } else {
         format!("{prefix}.{segment}")
@@ -106,7 +120,7 @@ pub(crate) fn join_field_path(prefix: &str, segment: &str) -> String {
 pub(crate) fn format_full_column_path(column: &str, field_path: Option<&str>) -> String {
     match field_path {
         None | Some("") => column.to_owned(),
-        Some(fp) if fp.starts_with('[') => format!("{column}{fp}"),
+        Some(fp) if fp.starts_with("[]") => format!("{column}{fp}"),
         Some(fp) => format!("{column}.{fp}"),
     }
 }
@@ -156,6 +170,33 @@ pub fn search_schema(
     max_count: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
+    let filter = ColumnFilter::new(column_filter, &[]).unwrap_or_default();
+    let mut truncated = false;
+    search_schema_filtered(
+        path,
+        None,
+        schema,
+        matcher,
+        &filter,
+        usize::MAX,
+        &mut truncated,
+        max_count,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_schema_filtered(
+    path: &Path,
+    table: Option<&str>,
+    schema: &Schema,
+    matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
+    max_count: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
     let mut emitted = 0u64;
     for field in schema.fields() {
         if let Some(limit) = max_count
@@ -163,42 +204,67 @@ pub fn search_schema(
         {
             break;
         }
-        if !column_allowed(field.name(), column_filter) {
+        let nested = is_nested_container(field.data_type());
+        if nested {
+            if !col_filter.may_match_container(field.name()) {
+                continue;
+            }
+        } else if !col_filter.matches_flat(field.name()) {
             continue;
         }
-        let spans = matcher.find_spans(field.name());
-        if !spans.is_empty() {
-            emitted += 1;
-            sink(SearchEvent::Match {
-                path: path.to_path_buf(),
-                table: None,
-                kind: MatchKind::Schema {
-                    column: field.name().clone(),
-                    field_path: None,
-                    data_type: field.data_type().to_string(),
-                    spans,
-                },
-            });
+
+        let top_allowed = col_filter.matches_path(field.name());
+        if top_allowed {
+            let spans = matcher.find_spans(field.name());
+            if !spans.is_empty() {
+                emitted += 1;
+                sink(SearchEvent::Match {
+                    path: path.to_path_buf(),
+                    table: table.map(str::to_owned),
+                    kind: MatchKind::Schema {
+                        column: field.name().clone(),
+                        field_path: None,
+                        data_type: field.data_type().to_string(),
+                        spans,
+                    },
+                });
+            }
         }
-        emitted += search_nested_schema_type(
-            path,
-            field.name(),
-            "",
-            field.data_type(),
-            matcher,
-            max_count.map(|limit| limit.saturating_sub(emitted)),
-            sink,
-        );
+
+        if nested {
+            emitted += search_nested_schema_type(
+                path,
+                table,
+                field.name(),
+                "",
+                field.data_type(),
+                matcher,
+                col_filter,
+                top_allowed,
+                0,
+                max_depth,
+                depth_truncated,
+                max_count.map(|limit| limit.saturating_sub(emitted)),
+                sink,
+            );
+        }
     }
     emitted
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_nested_schema_type(
     path: &Path,
+    table: Option<&str>,
     top_column: &str,
     prefix: &str,
     dt: &DataType,
     matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    inherited: bool,
+    depth: usize,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -207,6 +273,10 @@ fn search_nested_schema_type(
     }
     match dt {
         DataType::Struct(fields) => {
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return 0;
+            }
             let mut emitted = 0u64;
             for child in fields {
                 if let Some(limit) = remaining
@@ -215,38 +285,49 @@ fn search_nested_schema_type(
                     break;
                 }
                 let child_path = join_field_path(prefix, child.name());
-                let spans = matcher.find_spans(child.name());
-                if !spans.is_empty() {
-                    let full_display = format_full_column_path(top_column, Some(&child_path));
-                    let offset = full_display.len() - child.name().len();
-                    let shifted_spans = spans
-                        .into_iter()
-                        .map(|s| MatchSpan {
-                            start: s.start + offset,
-                            end: s.end + offset,
-                        })
-                        .collect();
-                    emitted += 1;
-                    sink(SearchEvent::Match {
-                        path: path.to_path_buf(),
-                        table: None,
-                        kind: MatchKind::Schema {
-                            column: top_column.to_owned(),
-                            field_path: Some(child_path.clone()),
-                            data_type: child.data_type().to_string(),
-                            spans: shifted_spans,
-                        },
-                    });
+                let full_display = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full_display);
+                if child_allowed {
+                    let spans = matcher.find_spans(child.name());
+                    if !spans.is_empty() {
+                        let offset = full_display.len() - child.name().len();
+                        let shifted_spans = spans
+                            .into_iter()
+                            .map(|s| MatchSpan {
+                                start: s.start + offset,
+                                end: s.end + offset,
+                            })
+                            .collect();
+                        emitted += 1;
+                        sink(SearchEvent::Match {
+                            path: path.to_path_buf(),
+                            table: table.map(str::to_owned),
+                            kind: MatchKind::Schema {
+                                column: top_column.to_owned(),
+                                field_path: Some(child_path.clone()),
+                                data_type: child.data_type().to_string(),
+                                spans: shifted_spans,
+                            },
+                        });
+                    }
                 }
-                emitted += search_nested_schema_type(
-                    path,
-                    top_column,
-                    &child_path,
-                    child.data_type(),
-                    matcher,
-                    remaining.map(|limit| limit.saturating_sub(emitted)),
-                    sink,
-                );
+                if child_allowed || is_nested_container(child.data_type()) {
+                    emitted += search_nested_schema_type(
+                        path,
+                        table,
+                        top_column,
+                        &child_path,
+                        child.data_type(),
+                        matcher,
+                        col_filter,
+                        child_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                        remaining.map(|limit| limit.saturating_sub(emitted)),
+                        sink,
+                    );
+                }
             }
             emitted
         }
@@ -255,40 +336,72 @@ fn search_nested_schema_type(
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
         | DataType::LargeListView(f) => {
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return 0;
+            }
             let child_path = join_field_path(prefix, "[]");
+            let full_display = format_full_column_path(top_column, Some(&child_path));
+            let child_allowed = inherited || col_filter.matches_path(&full_display);
             search_nested_schema_type(
                 path,
+                table,
                 top_column,
                 &child_path,
                 f.data_type(),
                 matcher,
+                col_filter,
+                child_allowed,
+                depth + 1,
+                max_depth,
+                depth_truncated,
                 remaining,
                 sink,
             )
         }
         DataType::Map(entries_field, _) => {
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return 0;
+            }
             if let DataType::Struct(fields) = entries_field.data_type() {
                 let mut emitted = 0u64;
                 if let Some(key_field) = fields.first() {
-                    let key_path = join_field_path(prefix, "key");
+                    let key_path = join_field_path(prefix, "[].key");
+                    let full_display = format_full_column_path(top_column, Some(&key_path));
+                    let key_allowed = inherited || col_filter.matches_path(&full_display);
                     emitted += search_nested_schema_type(
                         path,
+                        table,
                         top_column,
                         &key_path,
                         key_field.data_type(),
                         matcher,
+                        col_filter,
+                        key_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
                         remaining,
                         sink,
                     );
                 }
                 if let Some(val_field) = fields.get(1) {
-                    let val_path = join_field_path(prefix, "value");
+                    let val_path = join_field_path(prefix, "[].value");
+                    let full_display = format_full_column_path(top_column, Some(&val_path));
+                    let val_allowed = inherited || col_filter.matches_path(&full_display);
                     emitted += search_nested_schema_type(
                         path,
+                        table,
                         top_column,
                         &val_path,
                         val_field.data_type(),
                         matcher,
+                        col_filter,
+                        val_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
                         remaining.map(|limit| limit.saturating_sub(emitted)),
                         sink,
                     );
@@ -340,6 +453,37 @@ pub fn search_record_batch_with_options(
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
+    let filter = ColumnFilter::new(column_filter, &[]).unwrap_or_default();
+    let mut truncated = false;
+    search_record_batch_with_options_filtered(
+        path,
+        None,
+        batch,
+        row_offset,
+        matcher,
+        &filter,
+        all_types,
+        usize::MAX,
+        &mut truncated,
+        remaining,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_record_batch_with_options_filtered(
+    path: &Path,
+    table: Option<&str>,
+    batch: &RecordBatch,
+    row_offset: u64,
+    matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    all_types: bool,
+    max_depth: usize,
+    depth_truncated: &mut bool,
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
     if remaining == Some(0) {
         return 0;
     }
@@ -353,21 +497,16 @@ pub fn search_record_batch_with_options(
         {
             break;
         }
-        let type_ok = if all_types {
-            contains_printable_type(field.data_type())
-        } else {
-            contains_text_type(field.data_type())
-        };
-        if !column_allowed(field.name(), column_filter) || !type_ok {
-            continue;
-        }
-
         let col_remaining = remaining.map(|r| r.saturating_sub(emitted));
         let col_array = batch.column(col_idx).as_ref();
 
         if is_text_type(field.data_type()) {
+            if !col_filter.matches_flat(field.name()) {
+                continue;
+            }
             emitted += search_text_array(
                 path,
+                table,
                 field.name(),
                 col_array,
                 row_offset,
@@ -376,8 +515,12 @@ pub fn search_record_batch_with_options(
                 sink,
             );
         } else if all_types && is_printable_scalar_type(field.data_type()) {
+            if !col_filter.matches_flat(field.name()) {
+                continue;
+            }
             emitted += search_formatted_array(
                 path,
+                table,
                 field.name(),
                 col_array,
                 row_offset,
@@ -385,9 +528,20 @@ pub fn search_record_batch_with_options(
                 col_remaining,
                 sink,
             );
-        } else if let Some(plan) = NestedPlan::build(field.data_type(), "", all_types) {
+        } else if is_nested_container(field.data_type())
+            && col_filter.may_match_container(field.name())
+            && let Some(plan) = NestedPlan::build_root(
+                field.data_type(),
+                field.name(),
+                col_filter,
+                all_types,
+                max_depth,
+                depth_truncated,
+            )
+        {
             emitted += search_nested_column(
                 path,
+                table,
                 field.name(),
                 col_array,
                 &plan,
@@ -402,8 +556,10 @@ pub fn search_record_batch_with_options(
     emitted
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_formatted_array(
     path: &Path,
+    table: Option<&str>,
     column: &str,
     array: &dyn Array,
     row_offset: u64,
@@ -434,7 +590,7 @@ fn search_formatted_array(
             emitted += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
-                table: None,
+                table: table.map(str::to_owned),
                 kind: MatchKind::Value {
                     row: row_offset + idx as u64,
                     column: column.to_owned(),
@@ -448,7 +604,7 @@ fn search_formatted_array(
     emitted
 }
 
-enum NestedPlan {
+pub(crate) enum NestedPlan {
     Leaf {
         field_path: String,
     },
@@ -465,64 +621,241 @@ enum NestedPlan {
 }
 
 impl NestedPlan {
-    fn build(dt: &DataType, prefix: &str, all_types: bool) -> Option<Self> {
+    pub(crate) fn build_root(
+        dt: &DataType,
+        top_column: &str,
+        col_filter: &ColumnFilter,
+        all_types: bool,
+        max_depth: usize,
+        depth_truncated: &mut bool,
+    ) -> Option<Self> {
+        let top_allowed = col_filter.matches_path(top_column);
+        if !is_nested_container(dt) {
+            if !top_allowed {
+                return None;
+            }
+            let leaf_ok = if all_types {
+                is_printable_scalar_type(dt)
+            } else {
+                is_text_type(dt)
+            };
+            return leaf_ok.then(|| Self::Leaf {
+                field_path: String::new(),
+            });
+        }
+        if !col_filter.may_match_container(top_column) {
+            return None;
+        }
+        Self::build(
+            dt,
+            top_column,
+            "",
+            col_filter,
+            top_allowed,
+            all_types,
+            0,
+            max_depth,
+            depth_truncated,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        dt: &DataType,
+        top_column: &str,
+        prefix: &str,
+        col_filter: &ColumnFilter,
+        inherited: bool,
+        all_types: bool,
+        depth: usize,
+        max_depth: usize,
+        depth_truncated: &mut bool,
+    ) -> Option<Self> {
         let leaf_ok = if all_types {
             is_printable_scalar_type(dt)
         } else {
             is_text_type(dt)
         };
         if leaf_ok {
-            return Some(Self::Leaf {
+            return inherited.then(|| Self::Leaf {
                 field_path: prefix.to_owned(),
             });
         }
         match dt {
             DataType::Struct(fields) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let children: Vec<(usize, NestedPlan)> = fields
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, f)| {
                         let child_path = join_field_path(prefix, f.name());
-                        Self::build(f.data_type(), &child_path, all_types).map(|p| (idx, p))
+                        let full = format_full_column_path(top_column, Some(&child_path));
+                        let child_allowed = inherited || col_filter.matches_path(&full);
+                        Self::build(
+                            f.data_type(),
+                            top_column,
+                            &child_path,
+                            col_filter,
+                            child_allowed,
+                            all_types,
+                            depth + 1,
+                            max_depth,
+                            depth_truncated,
+                        )
+                        .map(|p| (idx, p))
                     })
                     .collect();
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
             DataType::List(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path, all_types).map(|p| Self::List(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    all_types,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::List(Box::new(p)))
             }
             DataType::LargeList(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path, all_types)
-                    .map(|p| Self::LargeList(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    all_types,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::LargeList(Box::new(p)))
             }
             DataType::FixedSizeList(f, _) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path, all_types)
-                    .map(|p| Self::FixedSizeList(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    all_types,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::FixedSizeList(Box::new(p)))
             }
             DataType::ListView(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path, all_types)
-                    .map(|p| Self::ListView(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    all_types,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::ListView(Box::new(p)))
             }
             DataType::LargeListView(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), &child_path, all_types)
-                    .map(|p| Self::LargeListView(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    all_types,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::LargeListView(Box::new(p)))
             }
             DataType::Map(entries_field, _) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let DataType::Struct(fields) = entries_field.data_type() else {
                     return None;
                 };
                 let key = fields.first().and_then(|f| {
-                    let key_path = join_field_path(prefix, "key");
-                    Self::build(f.data_type(), &key_path, all_types).map(Box::new)
+                    let key_path = join_field_path(prefix, "[].key");
+                    let full = format_full_column_path(top_column, Some(&key_path));
+                    let key_allowed = inherited || col_filter.matches_path(&full);
+                    Self::build(
+                        f.data_type(),
+                        top_column,
+                        &key_path,
+                        col_filter,
+                        key_allowed,
+                        all_types,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                    )
+                    .map(Box::new)
                 });
                 let value = fields.get(1).and_then(|f| {
-                    let val_path = join_field_path(prefix, "value");
-                    Self::build(f.data_type(), &val_path, all_types).map(Box::new)
+                    let val_path = join_field_path(prefix, "[].value");
+                    let full = format_full_column_path(top_column, Some(&val_path));
+                    let val_allowed = inherited || col_filter.matches_path(&full);
+                    Self::build(
+                        f.data_type(),
+                        top_column,
+                        &val_path,
+                        col_filter,
+                        val_allowed,
+                        all_types,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                    )
+                    .map(Box::new)
                 });
                 (key.is_some() || value.is_some()).then_some(Self::Map { key, value })
             }
@@ -534,6 +867,7 @@ impl NestedPlan {
 #[allow(clippy::too_many_arguments)]
 fn search_nested_column(
     path: &Path,
+    table: Option<&str>,
     top_column: &str,
     array: &dyn Array,
     plan: &NestedPlan,
@@ -552,6 +886,7 @@ fn search_nested_column(
         let step_remaining = remaining.map(|limit| limit.saturating_sub(emitted));
         emitted += visit_nested_value(
             path,
+            table,
             top_column,
             row_offset + row_idx as u64,
             array,
@@ -568,6 +903,7 @@ fn search_nested_column(
 #[allow(clippy::too_many_arguments)]
 fn visit_nested_value(
     path: &Path,
+    table: Option<&str>,
     top_column: &str,
     row: u64,
     array: &dyn Array,
@@ -599,7 +935,7 @@ fn visit_nested_value(
             }
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
-                table: None,
+                table: table.map(str::to_owned),
                 kind: MatchKind::Value {
                     row,
                     column: top_column.to_owned(),
@@ -621,6 +957,7 @@ fn visit_nested_value(
                 }
                 emitted += visit_nested_value(
                     path,
+                    table,
                     top_column,
                     row,
                     struct_arr.column(*child_idx).as_ref(),
@@ -635,6 +972,7 @@ fn visit_nested_value(
         }
         NestedPlan::List(inner) => visit_list_range::<i32>(
             path,
+            table,
             top_column,
             row,
             array,
@@ -646,6 +984,7 @@ fn visit_nested_value(
         ),
         NestedPlan::LargeList(inner) => visit_list_range::<i64>(
             path,
+            table,
             top_column,
             row,
             array,
@@ -662,6 +1001,7 @@ fn visit_nested_value(
             let end = start + len;
             visit_child_slice(
                 path,
+                table,
                 top_column,
                 row,
                 list_arr.values().as_ref(),
@@ -675,6 +1015,7 @@ fn visit_nested_value(
         }
         NestedPlan::ListView(inner) => visit_list_view_range::<i32>(
             path,
+            table,
             top_column,
             row,
             array,
@@ -686,6 +1027,7 @@ fn visit_nested_value(
         ),
         NestedPlan::LargeListView(inner) => visit_list_view_range::<i64>(
             path,
+            table,
             top_column,
             row,
             array,
@@ -704,6 +1046,7 @@ fn visit_nested_value(
             if let Some(key_plan) = key {
                 emitted += visit_child_slice(
                     path,
+                    table,
                     top_column,
                     row,
                     map_arr.keys().as_ref(),
@@ -718,6 +1061,7 @@ fn visit_nested_value(
             if let Some(val_plan) = value {
                 emitted += visit_child_slice(
                     path,
+                    table,
                     top_column,
                     row,
                     map_arr.values().as_ref(),
@@ -737,6 +1081,7 @@ fn visit_nested_value(
 #[allow(clippy::too_many_arguments)]
 fn visit_list_range<O: OffsetSizeTrait>(
     path: &Path,
+    table: Option<&str>,
     top_column: &str,
     row: u64,
     array: &dyn Array,
@@ -752,6 +1097,7 @@ fn visit_list_range<O: OffsetSizeTrait>(
     let end = offsets[idx + 1].as_usize();
     visit_child_slice(
         path,
+        table,
         top_column,
         row,
         list_arr.values().as_ref(),
@@ -767,6 +1113,7 @@ fn visit_list_range<O: OffsetSizeTrait>(
 #[allow(clippy::too_many_arguments)]
 fn visit_list_view_range<O: OffsetSizeTrait>(
     path: &Path,
+    table: Option<&str>,
     top_column: &str,
     row: u64,
     array: &dyn Array,
@@ -781,6 +1128,7 @@ fn visit_list_view_range<O: OffsetSizeTrait>(
     let size = list_arr.sizes()[idx].as_usize();
     visit_child_slice(
         path,
+        table,
         top_column,
         row,
         list_arr.values().as_ref(),
@@ -796,6 +1144,7 @@ fn visit_list_view_range<O: OffsetSizeTrait>(
 #[allow(clippy::too_many_arguments)]
 fn visit_child_slice(
     path: &Path,
+    table: Option<&str>,
     top_column: &str,
     row: u64,
     values: &dyn Array,
@@ -815,6 +1164,7 @@ fn visit_child_slice(
         }
         emitted += visit_nested_value(
             path,
+            table,
             top_column,
             row,
             values,
@@ -864,8 +1214,10 @@ where
     scalar_text_at(dict.values().as_ref(), dict_idx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_text_array(
     path: &Path,
+    table: Option<&str>,
     column: &str,
     array: &dyn Array,
     row_offset: u64,
@@ -878,6 +1230,7 @@ fn search_text_array(
             let arr = array.as_string::<i32>();
             scan_string_values(
                 path,
+                table,
                 column,
                 arr.len(),
                 |i| arr.is_valid(i).then(|| arr.value(i)),
@@ -891,6 +1244,7 @@ fn search_text_array(
             let arr = array.as_string::<i64>();
             scan_string_values(
                 path,
+                table,
                 column,
                 arr.len(),
                 |i| arr.is_valid(i).then(|| arr.value(i)),
@@ -904,6 +1258,7 @@ fn search_text_array(
             let arr = array.as_string_view();
             scan_string_values(
                 path,
+                table,
                 column,
                 arr.len(),
                 |i| arr.is_valid(i).then(|| arr.value(i)),
@@ -916,6 +1271,7 @@ fn search_text_array(
         DataType::Dictionary(key_type, _) => match key_type.as_ref() {
             DataType::Int8 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<Int8Type>(),
                 row_offset,
@@ -925,6 +1281,7 @@ fn search_text_array(
             ),
             DataType::Int16 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<Int16Type>(),
                 row_offset,
@@ -934,6 +1291,7 @@ fn search_text_array(
             ),
             DataType::Int32 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<Int32Type>(),
                 row_offset,
@@ -943,6 +1301,7 @@ fn search_text_array(
             ),
             DataType::Int64 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<Int64Type>(),
                 row_offset,
@@ -952,6 +1311,7 @@ fn search_text_array(
             ),
             DataType::UInt8 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<UInt8Type>(),
                 row_offset,
@@ -961,6 +1321,7 @@ fn search_text_array(
             ),
             DataType::UInt16 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<UInt16Type>(),
                 row_offset,
@@ -970,6 +1331,7 @@ fn search_text_array(
             ),
             DataType::UInt32 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<UInt32Type>(),
                 row_offset,
@@ -979,6 +1341,7 @@ fn search_text_array(
             ),
             DataType::UInt64 => scan_dictionary(
                 path,
+                table,
                 column,
                 array.as_dictionary::<UInt64Type>(),
                 row_offset,
@@ -995,6 +1358,7 @@ fn search_text_array(
 #[allow(clippy::too_many_arguments)]
 fn scan_string_values<'a, F>(
     path: &Path,
+    table: Option<&str>,
     column: &str,
     len: usize,
     value_at: F,
@@ -1021,7 +1385,7 @@ where
             emitted += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
-                table: None,
+                table: table.map(str::to_owned),
                 kind: MatchKind::Value {
                     row: row_offset + idx as u64,
                     column: column.to_owned(),
@@ -1054,8 +1418,10 @@ macro_rules! impl_dict_key_index {
 impl_dict_key_index!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 /// Match the regex once per unique dictionary entry, then scan keys.
+#[allow(clippy::too_many_arguments)]
 fn scan_dictionary<K>(
     path: &Path,
+    table: Option<&str>,
     column: &str,
     dict: &DictionaryArray<K>,
     row_offset: u64,
@@ -1093,7 +1459,7 @@ where
         emitted += 1;
         sink(SearchEvent::Match {
             path: path.to_path_buf(),
-            table: None,
+            table: table.map(str::to_owned),
             kind: MatchKind::Value {
                 row: row_offset + row_idx as u64,
                 column: column.to_owned(),
@@ -1155,7 +1521,9 @@ fn match_dictionary_values<'a>(
 
 /// Return `true` if `top_name` or any reachable nested leaf under `dt` satisfies `pred`.
 pub fn predicate_matches_field(pred: &FieldPredicate, top_name: &str, dt: &DataType) -> bool {
-    WherePlan::build(dt, top_name, "", pred).is_some()
+    let filter = ColumnFilter::default();
+    let mut truncated = false;
+    WherePlan::build_root(dt, top_name, &filter, pred, usize::MAX, &mut truncated).is_some()
 }
 
 /// Select top-level Arrow column indices needed to evaluate all `predicates` (`AND` semantics).
@@ -1167,6 +1535,18 @@ pub fn select_where_column_indices(
     predicates: &[FieldPredicate],
     column_filter: &[String],
 ) -> Option<Vec<usize>> {
+    let filter = ColumnFilter::new(column_filter, &[]).unwrap_or_default();
+    let mut truncated = false;
+    select_where_column_indices_filtered(schema, predicates, &filter, usize::MAX, &mut truncated)
+}
+
+pub(crate) fn select_where_column_indices_filtered(
+    schema: &Schema,
+    predicates: &[FieldPredicate],
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
+) -> Option<Vec<usize>> {
     if predicates.is_empty() {
         return Some(Vec::new());
     }
@@ -1175,10 +1555,16 @@ pub fn select_where_column_indices(
     for pred in predicates {
         let mut pred_matched_any = false;
         for (idx, field) in schema.fields().iter().enumerate() {
-            if !column_allowed(field.name(), column_filter) {
-                continue;
-            }
-            if predicate_matches_field(pred, field.name(), field.data_type()) {
+            if WherePlan::build_root(
+                field.data_type(),
+                field.name(),
+                col_filter,
+                pred,
+                max_depth,
+                depth_truncated,
+            )
+            .is_some()
+            {
                 needed[idx] = true;
                 pred_matched_any = true;
             }
@@ -1205,7 +1591,7 @@ struct WhereHit {
     value: String,
 }
 
-enum WherePlan {
+pub(crate) enum WherePlan {
     Leaf {
         field_path: Option<String>,
     },
@@ -1222,65 +1608,234 @@ enum WherePlan {
 }
 
 impl WherePlan {
-    fn build(dt: &DataType, top_column: &str, prefix: &str, pred: &FieldPredicate) -> Option<Self> {
+    pub(crate) fn build_root(
+        dt: &DataType,
+        top_column: &str,
+        col_filter: &ColumnFilter,
+        pred: &FieldPredicate,
+        max_depth: usize,
+        depth_truncated: &mut bool,
+    ) -> Option<Self> {
+        let top_allowed = col_filter.matches_path(top_column);
+        if !is_nested_container(dt) {
+            if !top_allowed {
+                return None;
+            }
+            return (pred.matches_column(top_column) && pred.is_compatible_scalar_type(dt))
+                .then_some(Self::Leaf { field_path: None });
+        }
+        if !col_filter.may_match_container(top_column) {
+            return None;
+        }
+        Self::build(
+            dt,
+            top_column,
+            "",
+            col_filter,
+            top_allowed,
+            pred,
+            0,
+            max_depth,
+            depth_truncated,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        dt: &DataType,
+        top_column: &str,
+        prefix: &str,
+        col_filter: &ColumnFilter,
+        inherited: bool,
+        pred: &FieldPredicate,
+        depth: usize,
+        max_depth: usize,
+        depth_truncated: &mut bool,
+    ) -> Option<Self> {
         let full_path = format_full_column_path(
             top_column,
             (!prefix.is_empty()).then_some(prefix),
         );
-        if pred.matches_column(&full_path) && pred.is_compatible_scalar_type(dt) {
+        if inherited && pred.matches_column(&full_path) && pred.is_compatible_scalar_type(dt) {
             return Some(Self::Leaf {
                 field_path: (!prefix.is_empty()).then(|| prefix.to_owned()),
             });
         }
         match dt {
             DataType::Struct(fields) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let children: Vec<(usize, WherePlan)> = fields
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, f)| {
                         let child_path = join_field_path(prefix, f.name());
-                        Self::build(f.data_type(), top_column, &child_path, pred)
-                            .map(|p| (idx, p))
+                        let full = format_full_column_path(top_column, Some(&child_path));
+                        let child_allowed = inherited || col_filter.matches_path(&full);
+                        Self::build(
+                            f.data_type(),
+                            top_column,
+                            &child_path,
+                            col_filter,
+                            child_allowed,
+                            pred,
+                            depth + 1,
+                            max_depth,
+                            depth_truncated,
+                        )
+                        .map(|p| (idx, p))
                     })
                     .collect();
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
             DataType::List(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), top_column, &child_path, pred)
-                    .map(|p| Self::List(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    pred,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::List(Box::new(p)))
             }
             DataType::LargeList(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), top_column, &child_path, pred)
-                    .map(|p| Self::LargeList(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    pred,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::LargeList(Box::new(p)))
             }
             DataType::FixedSizeList(f, _) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), top_column, &child_path, pred)
-                    .map(|p| Self::FixedSizeList(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    pred,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::FixedSizeList(Box::new(p)))
             }
             DataType::ListView(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), top_column, &child_path, pred)
-                    .map(|p| Self::ListView(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    pred,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::ListView(Box::new(p)))
             }
             DataType::LargeListView(f) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let child_path = join_field_path(prefix, "[]");
-                Self::build(f.data_type(), top_column, &child_path, pred)
-                    .map(|p| Self::LargeListView(Box::new(p)))
+                let full = format_full_column_path(top_column, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full);
+                Self::build(
+                    f.data_type(),
+                    top_column,
+                    &child_path,
+                    col_filter,
+                    child_allowed,
+                    pred,
+                    depth + 1,
+                    max_depth,
+                    depth_truncated,
+                )
+                .map(|p| Self::LargeListView(Box::new(p)))
             }
             DataType::Map(entries_field, _) => {
+                if depth >= max_depth {
+                    *depth_truncated = true;
+                    return None;
+                }
                 let DataType::Struct(fields) = entries_field.data_type() else {
                     return None;
                 };
                 let key = fields.first().and_then(|f| {
-                    let key_path = join_field_path(prefix, "key");
-                    Self::build(f.data_type(), top_column, &key_path, pred).map(Box::new)
+                    let key_path = join_field_path(prefix, "[].key");
+                    let full = format_full_column_path(top_column, Some(&key_path));
+                    let key_allowed = inherited || col_filter.matches_path(&full);
+                    Self::build(
+                        f.data_type(),
+                        top_column,
+                        &key_path,
+                        col_filter,
+                        key_allowed,
+                        pred,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                    )
+                    .map(Box::new)
                 });
                 let value = fields.get(1).and_then(|f| {
-                    let val_path = join_field_path(prefix, "value");
-                    Self::build(f.data_type(), top_column, &val_path, pred).map(Box::new)
+                    let val_path = join_field_path(prefix, "[].value");
+                    let full = format_full_column_path(top_column, Some(&val_path));
+                    let val_allowed = inherited || col_filter.matches_path(&full);
+                    Self::build(
+                        f.data_type(),
+                        top_column,
+                        &val_path,
+                        col_filter,
+                        val_allowed,
+                        pred,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                    )
+                    .map(Box::new)
                 });
                 (key.is_some() || value.is_some()).then_some(Self::Map { key, value })
             }
@@ -1299,6 +1854,35 @@ pub fn search_record_batch_where(
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
+    let filter = ColumnFilter::new(column_filter, &[]).unwrap_or_default();
+    let mut truncated = false;
+    search_record_batch_where_filtered(
+        path,
+        None,
+        batch,
+        row_offset,
+        predicates,
+        &filter,
+        usize::MAX,
+        &mut truncated,
+        remaining,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_record_batch_where_filtered(
+    path: &Path,
+    table: Option<&str>,
+    batch: &RecordBatch,
+    row_offset: u64,
+    predicates: &[FieldPredicate],
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
     if predicates.is_empty() || remaining == Some(0) {
         return 0;
     }
@@ -1313,10 +1897,14 @@ pub fn search_record_batch_where(
             {
                 break;
             }
-            if !column_allowed(field.name(), column_filter) {
-                continue;
-            }
-            let Some(plan) = WherePlan::build(field.data_type(), field.name(), "", pred) else {
+            let Some(plan) = WherePlan::build_root(
+                field.data_type(),
+                field.name(),
+                col_filter,
+                pred,
+                max_depth,
+                depth_truncated,
+            ) else {
                 continue;
             };
             scan_where_column(
@@ -1334,7 +1922,7 @@ pub fn search_record_batch_where(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
-                        table: None,
+                        table: table.map(str::to_owned),
                         kind: MatchKind::Value {
                             row: row_offset + row_in_batch as u64,
                             column: field.name().clone(),
@@ -1359,10 +1947,14 @@ pub fn search_record_batch_where(
         let mut hits = Vec::new();
         let mut rows_set = HashSet::new();
         for (col_idx, field) in schema.fields().iter().enumerate() {
-            if !column_allowed(field.name(), column_filter) {
-                continue;
-            }
-            let Some(plan) = WherePlan::build(field.data_type(), field.name(), "", pred) else {
+            let Some(plan) = WherePlan::build_root(
+                field.data_type(),
+                field.name(),
+                col_filter,
+                pred,
+                max_depth,
+                depth_truncated,
+            ) else {
                 continue;
             };
             scan_where_column(
@@ -1419,7 +2011,7 @@ pub fn search_record_batch_where(
         let len = hit.value.len();
         sink(SearchEvent::Match {
             path: path.to_path_buf(),
-            table: None,
+            table: table.map(str::to_owned),
             kind: MatchKind::Value {
                 row: row_offset + hit.row_in_batch as u64,
                 column: hit.column,
@@ -1885,5 +2477,117 @@ fn match_where_scalar_at(array: &dyn Array, idx: usize, pred: &FieldPredicate) -
             pred.value_bool().filter(|t| *t == v).map(|_| v.to_string())
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::DEFAULT_MAX_FIELD_DEPTH;
+    use crate::matcher::MatcherOptions;
+    use arrow_schema::{Field, Fields};
+
+    #[test]
+    fn max_depth_truncates_in_memory_schema_and_plans() {
+        let mut current = Field::new("leaf", DataType::Utf8, false);
+        for _ in 0..65 {
+            current = Field::new("n", DataType::Struct(Fields::from(vec![current])), false);
+        }
+        let schema = Schema::new(vec![Field::new(
+            "deep",
+            DataType::Struct(Fields::from(vec![current])),
+            false,
+        )]);
+        let matcher = Matcher::new("leaf", MatcherOptions::default()).unwrap();
+        let pred = FieldPredicate::parse("*.leaf:hit", MatcherOptions::default()).unwrap();
+        let filter = ColumnFilter::default();
+
+        // At DEFAULT_MAX_FIELD_DEPTH (64), all three paths hit depth truncation.
+        let mut schema_truncated = false;
+        let schema_hits = search_schema_filtered(
+            Path::new("mem.parquet"),
+            None,
+            &schema,
+            &matcher,
+            &filter,
+            DEFAULT_MAX_FIELD_DEPTH,
+            &mut schema_truncated,
+            None,
+            &mut |_| {},
+        );
+        assert!(schema_truncated);
+        assert_eq!(schema_hits, 0);
+
+        let mut plan_truncated = false;
+        assert!(
+            NestedPlan::build_root(
+                schema.field(0).data_type(),
+                "deep",
+                &filter,
+                false,
+                DEFAULT_MAX_FIELD_DEPTH,
+                &mut plan_truncated,
+            )
+            .is_none()
+        );
+        assert!(plan_truncated);
+
+        let mut where_truncated = false;
+        assert!(
+            WherePlan::build_root(
+                schema.field(0).data_type(),
+                "deep",
+                &filter,
+                &pred,
+                DEFAULT_MAX_FIELD_DEPTH,
+                &mut where_truncated,
+            )
+            .is_none()
+        );
+        assert!(where_truncated);
+
+        // At max_depth = 70, all three reach depth 66 without truncation.
+        let mut schema_truncated_ok = false;
+        let schema_hits_ok = search_schema_filtered(
+            Path::new("mem.parquet"),
+            None,
+            &schema,
+            &matcher,
+            &filter,
+            70,
+            &mut schema_truncated_ok,
+            None,
+            &mut |_| {},
+        );
+        assert!(!schema_truncated_ok);
+        assert_eq!(schema_hits_ok, 1);
+
+        let mut plan_truncated_ok = false;
+        assert!(
+            NestedPlan::build_root(
+                schema.field(0).data_type(),
+                "deep",
+                &filter,
+                false,
+                70,
+                &mut plan_truncated_ok,
+            )
+            .is_some()
+        );
+        assert!(!plan_truncated_ok);
+
+        let mut where_truncated_ok = false;
+        assert!(
+            WherePlan::build_root(
+                schema.field(0).data_type(),
+                "deep",
+                &filter,
+                &pred,
+                70,
+                &mut where_truncated_ok,
+            )
+            .is_some()
+        );
+        assert!(!where_truncated_ok);
     }
 }

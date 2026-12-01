@@ -4,14 +4,18 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arrow_schema::{FieldRef, Schema};
 use duckdb::types::ValueRef;
 use duckdb::{AccessMode, Config, Connection};
 
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
-use crate::matcher::{FieldPredicate, Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
-use crate::text::column_allowed;
+use crate::text::{
+    NestedPlan, WherePlan, search_record_batch_where_filtered,
+    search_record_batch_with_options_filtered, search_schema_filtered,
+};
 
 struct DuckDbCol {
     name: String,
@@ -20,6 +24,73 @@ struct DuckDbCol {
 
 fn quote_duckdb_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn is_duckdb_nested_type(data_type: &str) -> bool {
+    let upper = data_type.trim().to_ascii_uppercase();
+    !upper.contains("VARIANT")
+        && !upper.starts_with("UNION")
+        && (upper.starts_with("STRUCT(") || upper.starts_with("MAP(") || upper.ends_with(']'))
+}
+
+fn probe_duckdb_arrow_schema(
+    conn: &Connection,
+    qualified_table: &str,
+    col_names: &[&str],
+) -> HashMap<String, FieldRef> {
+    if col_names.is_empty() {
+        return HashMap::new();
+    }
+    let select_list = col_names
+        .iter()
+        .map(|name| quote_duckdb_ident(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select_list} FROM {qualified_table} LIMIT 0");
+    if let Ok(mut stmt) = conn.prepare(&sql)
+        && let Ok(stream) = stmt.stream_arrow([])
+    {
+        return stream
+            .get_schema()
+            .fields()
+            .iter()
+            .map(|f| (f.name().clone(), f.clone()))
+            .collect();
+    }
+
+    let mut probed = HashMap::new();
+    for name in col_names {
+        let single_sql = format!(
+            "SELECT {} FROM {qualified_table} LIMIT 0",
+            quote_duckdb_ident(name)
+        );
+        if let Ok(mut stmt) = conn.prepare(&single_sql)
+            && let Ok(stream) = stmt.stream_arrow([])
+            && let Some(field) = stream.get_schema().fields().first()
+        {
+            probed.insert((*name).to_owned(), field.clone());
+        }
+    }
+    probed
+}
+
+fn can_stream_duckdb_arrow_cols(
+    conn: &Connection,
+    qualified_table: &str,
+    col_names: &[&str],
+) -> bool {
+    if col_names.is_empty() {
+        return false;
+    }
+    let select_list = col_names
+        .iter()
+        .map(|name| quote_duckdb_ident(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select_list} FROM {qualified_table} LIMIT 0");
+    conn.prepare(&sql)
+        .and_then(|mut stmt| stmt.stream_arrow([]).map(|_| ()))
+        .is_ok()
 }
 
 fn is_duckdb_text_type(data_type: &str) -> bool {
@@ -106,6 +177,10 @@ pub(crate) fn search_duckdb_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let col_filter = opts.effective_column_filter()?;
+    let max_depth = opts.effective_max_field_depth();
+    let mut depth_truncated = false;
+
     let config = Config::default()
         .access_mode(AccessMode::ReadOnly)?
         .threads(1)?
@@ -168,6 +243,13 @@ pub(crate) fn search_duckdb_cancellable(
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
+        let nested_candidates: Vec<&str> = cols
+            .iter()
+            .filter(|c| is_duckdb_nested_type(&c.data_type) && col_filter.may_match_container(&c.name))
+            .map(|c| c.name.as_str())
+            .collect();
+        let arrow_nested = probe_duckdb_arrow_schema(&conn, &qualified_table, &nested_candidates);
+
         match query {
             SearchQuery::Pattern(matcher) => {
                 search_duckdb_table_pattern(
@@ -176,7 +258,11 @@ pub(crate) fn search_duckdb_cancellable(
                     &table_label,
                     &qualified_table,
                     &cols,
+                    &arrow_nested,
                     matcher,
+                    &col_filter,
+                    max_depth,
+                    &mut depth_truncated,
                     opts,
                     &mut stats,
                     cancel,
@@ -193,7 +279,11 @@ pub(crate) fn search_duckdb_cancellable(
                     &table_label,
                     &qualified_table,
                     &cols,
+                    &arrow_nested,
                     preds,
+                    &col_filter,
+                    max_depth,
+                    &mut depth_truncated,
                     opts,
                     &mut stats,
                     cancel,
@@ -201,6 +291,10 @@ pub(crate) fn search_duckdb_cancellable(
                 )?;
             }
         }
+    }
+
+    if depth_truncated && opts.warn_on_depth_truncation() {
+        sink(FileSearchOptions::depth_truncation_warning(path));
     }
 
     Ok(stats)
@@ -213,14 +307,18 @@ fn search_duckdb_table_pattern(
     table_label: &str,
     qualified_table: &str,
     cols: &[DuckDbCol],
+    arrow_nested: &HashMap<String, FieldRef>,
     matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
     if opts.scope.metadata
-        && opts.columns.is_empty()
+        && col_filter.is_empty()
         && !opts
             .max_count
             .is_some_and(|limit| stats.total_matches() >= limit)
@@ -248,7 +346,25 @@ fn search_duckdb_table_pattern(
             {
                 break;
             }
-            if !column_allowed(&col.name, &opts.columns) {
+            if let Some(field) = arrow_nested.get(&col.name) {
+                let single_schema = Schema::new(vec![field.as_ref().clone()]);
+                let remaining = opts
+                    .max_count
+                    .map(|limit| limit.saturating_sub(stats.total_matches()));
+                stats.schema_matches += search_schema_filtered(
+                    path,
+                    Some(table_label),
+                    &single_schema,
+                    matcher,
+                    col_filter,
+                    max_depth,
+                    depth_truncated,
+                    remaining,
+                    sink,
+                );
+                continue;
+            }
+            if !col_filter.matches_flat(&col.name) {
                 continue;
             }
             let spans = matcher.find_spans(&col.name);
@@ -277,101 +393,172 @@ fn search_duckdb_table_pattern(
         return Ok(());
     }
 
-    let selected: Vec<&DuckDbCol> = cols
-        .iter()
-        .filter(|c| {
-            column_allowed(&c.name, &opts.columns)
-                && if opts.all_types {
-                    !is_duckdb_binary_type(&c.data_type)
-                } else {
-                    is_duckdb_text_type(&c.data_type) || is_duckdb_variant_type(&c.data_type)
-                }
-        })
-        .collect();
-    if selected.is_empty() {
+    let mut arrow_selected: Vec<&str> = Vec::new();
+    let mut sql_selected: Vec<&DuckDbCol> = Vec::new();
+    for col in cols {
+        if let Some(field) = arrow_nested.get(&col.name) {
+            if NestedPlan::build_root(
+                field.data_type(),
+                field.name(),
+                col_filter,
+                opts.all_types,
+                max_depth,
+                depth_truncated,
+            )
+            .is_some()
+            {
+                arrow_selected.push(col.name.as_str());
+            }
+        } else if col_filter.matches_flat(&col.name)
+            && if opts.all_types {
+                !is_duckdb_binary_type(&col.data_type)
+            } else {
+                is_duckdb_text_type(&col.data_type) || is_duckdb_variant_type(&col.data_type)
+            }
+        {
+            sql_selected.push(col);
+        }
+    }
+
+    if arrow_selected.is_empty() && sql_selected.is_empty() {
         return Ok(());
     }
-    stats.columns_scanned += selected.len();
+    stats.columns_scanned += arrow_selected.len() + sql_selected.len();
 
-    let mut select_exprs = Vec::with_capacity(selected.len() * 2);
-    let mut col_slots: Vec<(&str, usize, Option<usize>)> = Vec::with_capacity(selected.len());
-    for col in &selected {
-        let quoted = quote_duckdb_ident(&col.name);
-        let val_slot = select_exprs.len();
-        if is_duckdb_variant_type(&col.data_type) {
-            select_exprs.push(format!("CAST({quoted} AS VARCHAR)"));
-            let typeof_slot = if !opts.all_types {
-                let slot = select_exprs.len();
-                select_exprs.push(format!("variant_typeof({quoted})"));
-                Some(slot)
+    let mut table_rows_scanned = 0u64;
+
+    if !sql_selected.is_empty() {
+        let mut select_exprs = Vec::with_capacity(sql_selected.len() * 2);
+        let mut col_slots: Vec<(&str, usize, Option<usize>)> =
+            Vec::with_capacity(sql_selected.len());
+        for col in &sql_selected {
+            let quoted = quote_duckdb_ident(&col.name);
+            let val_slot = select_exprs.len();
+            if is_duckdb_variant_type(&col.data_type) {
+                select_exprs.push(format!("CAST({quoted} AS VARCHAR)"));
+                let typeof_slot = if !opts.all_types {
+                    let slot = select_exprs.len();
+                    select_exprs.push(format!("variant_typeof({quoted})"));
+                    Some(slot)
+                } else {
+                    None
+                };
+                col_slots.push((col.name.as_str(), val_slot, typeof_slot));
+            } else if is_duckdb_text_type(&col.data_type) {
+                select_exprs.push(quoted);
+                col_slots.push((col.name.as_str(), val_slot, None));
             } else {
-                None
-            };
-            col_slots.push((col.name.as_str(), val_slot, typeof_slot));
-        } else if is_duckdb_text_type(&col.data_type) {
-            select_exprs.push(quoted);
-            col_slots.push((col.name.as_str(), val_slot, None));
-        } else {
-            select_exprs.push(format!("CAST({quoted} AS VARCHAR)"));
-            col_slots.push((col.name.as_str(), val_slot, None));
+                select_exprs.push(format!("CAST({quoted} AS VARCHAR)"));
+                col_slots.push((col.name.as_str(), val_slot, None));
+            }
         }
-    }
-    let select_list = select_exprs.join(", ");
-    let sql = format!("SELECT {select_list} FROM {qualified_table}");
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
+        let select_list = select_exprs.join(", ");
+        let sql = format!("SELECT {select_list} FROM {qualified_table}");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
 
-    let mut row_idx = 0u64;
-    while let Some(row) = rows.next()? {
-        if (row_idx & 1023) == 0 && cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if let Some(limit) = opts.max_count
-            && stats.total_matches() >= limit
-        {
-            break;
-        }
-
-        for &(col_name, val_slot, typeof_slot) in &col_slots {
+        let mut row_idx = 0u64;
+        while let Some(row) = rows.next()? {
+            if (row_idx & 1023) == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
             if let Some(limit) = opts.max_count
                 && stats.total_matches() >= limit
             {
                 break;
             }
-            if let Some(tpos) = typeof_slot {
-                let is_text = matches!(
-                    row.get_ref(tpos)?,
-                    ValueRef::Text(b) if is_variant_text_like(&String::from_utf8_lossy(b))
-                );
-                if !is_text {
+
+            for &(col_name, val_slot, typeof_slot) in &col_slots {
+                if let Some(limit) = opts.max_count
+                    && stats.total_matches() >= limit
+                {
+                    break;
+                }
+                if let Some(tpos) = typeof_slot {
+                    let is_text = matches!(
+                        row.get_ref(tpos)?,
+                        ValueRef::Text(b) if is_variant_text_like(&String::from_utf8_lossy(b))
+                    );
+                    if !is_text {
+                        continue;
+                    }
+                }
+                let ValueRef::Text(bytes) = row.get_ref(val_slot)? else {
                     continue;
+                };
+                let val = String::from_utf8_lossy(bytes);
+                let spans = matcher.find_spans(&val);
+                if !spans.is_empty() {
+                    stats.value_matches += 1;
+                    sink(SearchEvent::Match {
+                        path: path.to_path_buf(),
+                        table: Some(table_label.to_owned()),
+                        kind: MatchKind::Value {
+                            row: row_idx,
+                            column: col_name.to_owned(),
+                            field_path: None,
+                            value: val.into_owned(),
+                            spans,
+                        },
+                    });
                 }
             }
-            let ValueRef::Text(bytes) = row.get_ref(val_slot)? else {
-                continue;
-            };
-            let val = String::from_utf8_lossy(bytes);
-            let spans = matcher.find_spans(&val);
-            if !spans.is_empty() {
-                stats.value_matches += 1;
-                sink(SearchEvent::Match {
-                    path: path.to_path_buf(),
-                    table: Some(table_label.to_owned()),
-                    kind: MatchKind::Value {
-                        row: row_idx,
-                        column: col_name.to_owned(),
-                        field_path: None,
-                        value: val.into_owned(),
-                        spans,
-                    },
-                });
-            }
-        }
 
-        row_idx += 1;
-        stats.rows_scanned += 1;
+            row_idx += 1;
+        }
+        table_rows_scanned = table_rows_scanned.max(row_idx);
     }
 
+    if !arrow_selected.is_empty()
+        && !cancel.load(Ordering::Relaxed)
+        && !opts
+            .max_count
+            .is_some_and(|limit| stats.total_matches() >= limit)
+    {
+        let select_list = arrow_selected
+            .iter()
+            .map(|name| quote_duckdb_ident(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {select_list} FROM {qualified_table}");
+        let mut stmt = conn.prepare(&sql)?;
+        let stream = stmt.stream_arrow([])?;
+        let mut row_offset = 0u64;
+        let mut dummy_truncated = false;
+
+        for batch_res in stream {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let batch = batch_res?;
+            let batch_rows = batch.num_rows() as u64;
+            let remaining = opts
+                .max_count
+                .map(|limit| limit.saturating_sub(stats.total_matches()));
+            stats.value_matches += search_record_batch_with_options_filtered(
+                path,
+                Some(table_label),
+                &batch,
+                row_offset,
+                matcher,
+                col_filter,
+                opts.all_types,
+                max_depth,
+                &mut dummy_truncated,
+                remaining,
+                sink,
+            );
+            row_offset += batch_rows;
+            if let Some(limit) = opts.max_count
+                && stats.total_matches() >= limit
+            {
+                break;
+            }
+        }
+        table_rows_scanned = table_rows_scanned.max(row_offset);
+    }
+
+    stats.rows_scanned += table_rows_scanned;
     Ok(())
 }
 
@@ -382,7 +569,11 @@ fn search_duckdb_table_where(
     table_label: &str,
     qualified_table: &str,
     cols: &[DuckDbCol],
+    arrow_nested: &HashMap<String, FieldRef>,
     preds: &[FieldPredicate],
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
@@ -390,11 +581,31 @@ fn search_duckdb_table_where(
 ) -> Result<(), DripError> {
     let mut per_pred_cols: Vec<Vec<usize>> = Vec::with_capacity(preds.len());
     let mut unique_indices = BTreeSet::new();
+    let mut touches_nested = false;
 
     for pred in preds {
         let mut matched_cols = Vec::new();
         for (idx, col) in cols.iter().enumerate() {
-            if column_allowed(&col.name, &opts.columns) && pred.matches_column(&col.name) {
+            let matched = if let Some(field) = arrow_nested.get(&col.name) {
+                if WherePlan::build_root(
+                    field.data_type(),
+                    field.name(),
+                    col_filter,
+                    pred,
+                    max_depth,
+                    depth_truncated,
+                )
+                .is_some()
+                {
+                    touches_nested = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                col_filter.matches_flat(&col.name) && pred.matches_column(&col.name)
+            };
+            if matched {
                 matched_cols.push(idx);
                 unique_indices.insert(idx);
             }
@@ -406,12 +617,173 @@ fn search_duckdb_table_where(
     }
 
     let ordered_indices: Vec<usize> = unique_indices.into_iter().collect();
+
+    if touches_nested {
+        let needed_names: Vec<&str> = ordered_indices
+            .iter()
+            .map(|&idx| cols[idx].name.as_str())
+            .collect();
+        if can_stream_duckdb_arrow_cols(conn, qualified_table, &needed_names) {
+            stats.columns_scanned += ordered_indices.len();
+            let select_list = needed_names
+                .iter()
+                .map(|name| quote_duckdb_ident(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT {select_list} FROM {qualified_table}");
+            let mut stmt = conn.prepare(&sql)?;
+            let stream = stmt.stream_arrow([])?;
+            let mut row_offset = 0u64;
+            let mut dummy_truncated = false;
+            for batch_res in stream {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let batch = batch_res?;
+                let batch_rows = batch.num_rows() as u64;
+                let remaining = opts
+                    .max_count
+                    .map(|limit| limit.saturating_sub(stats.total_matches()));
+                stats.value_matches += search_record_batch_where_filtered(
+                    path,
+                    Some(table_label),
+                    &batch,
+                    row_offset,
+                    preds,
+                    col_filter,
+                    max_depth,
+                    &mut dummy_truncated,
+                    remaining,
+                    sink,
+                );
+                row_offset += batch_rows;
+                if let Some(limit) = opts.max_count
+                    && stats.total_matches() >= limit
+                {
+                    break;
+                }
+            }
+            stats.rows_scanned += row_offset;
+            return Ok(());
+        } else if preds.len() == 1 {
+            // Fall back to Arrow-only for nested columns and SQL for remaining columns.
+            let mut arrow_names = Vec::new();
+            let mut sql_indices = Vec::new();
+            for &idx in &ordered_indices {
+                if arrow_nested.contains_key(&cols[idx].name) {
+                    arrow_names.push(cols[idx].name.as_str());
+                } else {
+                    sql_indices.push(idx);
+                }
+            }
+            stats.columns_scanned += ordered_indices.len();
+            let mut table_rows = 0u64;
+            if !sql_indices.is_empty() {
+                table_rows = table_rows.max(search_duckdb_sql_where(
+                    path,
+                    conn,
+                    table_label,
+                    qualified_table,
+                    cols,
+                    preds,
+                    &[sql_indices.clone()],
+                    &sql_indices,
+                    opts,
+                    stats,
+                    cancel,
+                    sink,
+                )?);
+            }
+            if !arrow_names.is_empty()
+                && !cancel.load(Ordering::Relaxed)
+                && !opts
+                    .max_count
+                    .is_some_and(|limit| stats.total_matches() >= limit)
+            {
+                let select_list = arrow_names
+                    .iter()
+                    .map(|name| quote_duckdb_ident(name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {select_list} FROM {qualified_table}");
+                let mut stmt = conn.prepare(&sql)?;
+                let stream = stmt.stream_arrow([])?;
+                let mut row_offset = 0u64;
+                let mut dummy_truncated = false;
+                for batch_res in stream {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let batch = batch_res?;
+                    let batch_rows = batch.num_rows() as u64;
+                    let remaining = opts
+                        .max_count
+                        .map(|limit| limit.saturating_sub(stats.total_matches()));
+                    stats.value_matches += search_record_batch_where_filtered(
+                        path,
+                        Some(table_label),
+                        &batch,
+                        row_offset,
+                        preds,
+                        col_filter,
+                        max_depth,
+                        &mut dummy_truncated,
+                        remaining,
+                        sink,
+                    );
+                    row_offset += batch_rows;
+                    if let Some(limit) = opts.max_count
+                        && stats.total_matches() >= limit
+                    {
+                        break;
+                    }
+                }
+                table_rows = table_rows.max(row_offset);
+            }
+            stats.rows_scanned += table_rows;
+            return Ok(());
+        }
+    }
+
+    stats.columns_scanned += ordered_indices.len();
+    let rows_scanned = search_duckdb_sql_where(
+        path,
+        conn,
+        table_label,
+        qualified_table,
+        cols,
+        preds,
+        &per_pred_cols,
+        &ordered_indices,
+        opts,
+        stats,
+        cancel,
+        sink,
+    )?;
+    stats.rows_scanned += rows_scanned;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_duckdb_sql_where(
+    path: &Path,
+    conn: &Connection,
+    table_label: &str,
+    qualified_table: &str,
+    cols: &[DuckDbCol],
+    preds: &[FieldPredicate],
+    per_pred_cols: &[Vec<usize>],
+    ordered_indices: &[usize],
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<u64, DripError> {
     let idx_to_pos: HashMap<usize, usize> = ordered_indices
         .iter()
         .enumerate()
         .map(|(pos, &col_idx)| (col_idx, pos))
         .collect();
-    stats.columns_scanned += ordered_indices.len();
 
     let select_list = ordered_indices
         .iter()
@@ -508,8 +880,7 @@ fn search_duckdb_table_where(
         }
 
         row_idx += 1;
-        stats.rows_scanned += 1;
     }
 
-    Ok(())
+    Ok(row_idx)
 }

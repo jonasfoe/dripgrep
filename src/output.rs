@@ -187,7 +187,7 @@ impl<W: Write, E: Write> Printer<W, E> {
 fn format_column_path<'a>(column: &'a str, field_path: Option<&str>) -> Cow<'a, str> {
     match field_path {
         None | Some("") => Cow::Borrowed(column),
-        Some(fp) if fp.starts_with('[') => Cow::Owned(format!("{column}{fp}")),
+        Some(fp) if fp.starts_with("[]") => Cow::Owned(format!("{column}{fp}")),
         Some(fp) => Cow::Owned(format!("{column}.{fp}")),
     }
 }

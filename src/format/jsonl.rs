@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, open_maybe_gzip_bufread};
-use crate::matcher::{FieldPredicate, Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
-use crate::text::{column_allowed, format_full_column_path, join_field_path};
+use crate::text::{format_full_column_path, join_field_path};
 
 const SCHEMA_ONLY_SAMPLE_LINES: u64 = 1000;
 
@@ -59,6 +59,9 @@ pub(crate) fn search_jsonl_cancellable(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let mut stats = FileStats::default();
+    let col_filter = opts.effective_column_filter()?;
+    let max_depth = opts.effective_max_field_depth();
+    let mut depth_truncated = false;
 
     let schema_only = match query {
         SearchQuery::Pattern(_) => {
@@ -113,6 +116,9 @@ pub(crate) fn search_jsonl_cancellable(
                     row_idx,
                     &record,
                     matcher,
+                    &col_filter,
+                    max_depth,
+                    &mut depth_truncated,
                     opts,
                     &mut stats,
                     &mut seen_schema_paths,
@@ -126,6 +132,9 @@ pub(crate) fn search_jsonl_cancellable(
                     row_idx,
                     &record,
                     preds,
+                    &col_filter,
+                    max_depth,
+                    &mut depth_truncated,
                     opts,
                     &mut stats,
                     &mut seen_top_cols,
@@ -142,6 +151,10 @@ pub(crate) fn search_jsonl_cancellable(
         stats.columns_scanned = seen_top_cols.len();
     }
 
+    if depth_truncated && opts.warn_on_depth_truncation() {
+        sink(FileSearchOptions::depth_truncation_warning(path));
+    }
+
     Ok(stats)
 }
 
@@ -154,6 +167,9 @@ pub(crate) fn search_json_cancellable(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let mut stats = FileStats::default();
+    let col_filter = opts.effective_column_filter()?;
+    let max_depth = opts.effective_max_field_depth();
+    let mut depth_truncated = false;
 
     let schema_only = match query {
         SearchQuery::Pattern(_) => {
@@ -200,6 +216,9 @@ pub(crate) fn search_json_cancellable(
                         row_idx,
                         item,
                         matcher,
+                        &col_filter,
+                        max_depth,
+                        &mut depth_truncated,
                         opts,
                         &mut stats,
                         &mut seen_schema_paths,
@@ -211,6 +230,9 @@ pub(crate) fn search_json_cancellable(
                         row_idx,
                         item,
                         preds,
+                        &col_filter,
+                        max_depth,
+                        &mut depth_truncated,
                         opts,
                         &mut stats,
                         &mut seen_top_cols,
@@ -231,6 +253,9 @@ pub(crate) fn search_json_cancellable(
                         0,
                         &other,
                         matcher,
+                        &col_filter,
+                        max_depth,
+                        &mut depth_truncated,
                         opts,
                         &mut stats,
                         &mut seen_schema_paths,
@@ -242,6 +267,9 @@ pub(crate) fn search_json_cancellable(
                         0,
                         &other,
                         preds,
+                        &col_filter,
+                        max_depth,
+                        &mut depth_truncated,
                         opts,
                         &mut stats,
                         &mut seen_top_cols,
@@ -257,7 +285,23 @@ pub(crate) fn search_json_cancellable(
         stats.columns_scanned = seen_top_cols.len();
     }
 
+    if depth_truncated && opts.warn_on_depth_truncation() {
+        sink(FileSearchOptions::depth_truncation_warning(path));
+    }
+
     Ok(stats)
+}
+
+fn json_top_allowed(val: &Value, top_col: &str, col_filter: &ColumnFilter) -> Option<bool> {
+    let is_container = matches!(val, Value::Object(_) | Value::Array(_));
+    if is_container {
+        if !col_filter.may_match_container(top_col) {
+            return None;
+        }
+    } else if !col_filter.matches_flat(top_col) {
+        return None;
+    }
+    Some(col_filter.matches_path(top_col))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,6 +310,9 @@ fn search_json_record_pattern(
     row_idx: u64,
     record: &Value,
     matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     seen_schema_paths: &mut HashSet<String>,
@@ -280,14 +327,14 @@ fn search_json_record_pattern(
                 {
                     break;
                 }
-                if !column_allowed(top_col, &opts.columns) {
+                let Some(top_allowed) = json_top_allowed(child, top_col, col_filter) else {
                     continue;
-                }
+                };
                 if opts.scope.values {
                     seen_top_cols.insert(top_col.clone());
                 }
 
-                if opts.scope.schema && seen_schema_paths.insert(top_col.clone()) {
+                if top_allowed && opts.scope.schema && seen_schema_paths.insert(top_col.clone()) {
                     let spans = matcher.find_spans(top_col);
                     if !spans.is_empty() {
                         stats.schema_matches += 1;
@@ -311,6 +358,11 @@ fn search_json_record_pattern(
                     "",
                     child,
                     matcher,
+                    col_filter,
+                    top_allowed,
+                    0,
+                    max_depth,
+                    depth_truncated,
                     opts,
                     stats,
                     seen_schema_paths,
@@ -320,7 +372,7 @@ fn search_json_record_pattern(
         }
         other => {
             let top_col = "value";
-            if column_allowed(top_col, &opts.columns) {
+            if let Some(top_allowed) = json_top_allowed(other, top_col, col_filter) {
                 if opts.scope.values {
                     seen_top_cols.insert(top_col.to_owned());
                 }
@@ -331,6 +383,11 @@ fn search_json_record_pattern(
                     "",
                     other,
                     matcher,
+                    col_filter,
+                    top_allowed,
+                    0,
+                    max_depth,
+                    depth_truncated,
                     opts,
                     stats,
                     seen_schema_paths,
@@ -349,6 +406,11 @@ fn walk_json_pattern(
     prefix: &str,
     val: &Value,
     matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    inherited: bool,
+    depth: usize,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     seen_schema_paths: &mut HashSet<String>,
@@ -361,26 +423,37 @@ fn walk_json_pattern(
     }
 
     match val {
-        Value::String(s) => emit_json_scalar_match(
-            path,
-            row_idx,
-            top_col,
-            prefix,
-            s,
-            matcher,
-            opts,
-            stats,
-            sink,
-        ),
+        Value::String(s) => {
+            if inherited {
+                emit_json_scalar_match(
+                    path, row_idx, top_col, prefix, s, matcher, opts, stats, sink,
+                );
+            }
+        }
         Value::Number(n) if opts.all_types => {
-            let s = n.to_string();
-            emit_json_scalar_match(path, row_idx, top_col, prefix, &s, matcher, opts, stats, sink);
+            if inherited {
+                let s = n.to_string();
+                emit_json_scalar_match(
+                    path, row_idx, top_col, prefix, &s, matcher, opts, stats, sink,
+                );
+            }
         }
         Value::Bool(b) if opts.all_types => {
-            let s = if *b { "true" } else { "false" };
-            emit_json_scalar_match(path, row_idx, top_col, prefix, s, matcher, opts, stats, sink);
+            if inherited {
+                let s = if *b { "true" } else { "false" };
+                emit_json_scalar_match(
+                    path, row_idx, top_col, prefix, s, matcher, opts, stats, sink,
+                );
+            }
         }
         Value::Object(map) => {
+            if map.is_empty() {
+                return;
+            }
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return;
+            }
             for (k, child) in map {
                 if let Some(limit) = opts.max_count
                     && stats.total_matches() >= limit
@@ -388,67 +461,92 @@ fn walk_json_pattern(
                     break;
                 }
                 let child_path = join_field_path(prefix, k);
-                if opts.scope.schema {
-                    let full_display = format_full_column_path(top_col, Some(&child_path));
-                    if seen_schema_paths.insert(full_display.clone()) {
-                        let spans = matcher.find_spans(k);
-                        if !spans.is_empty() {
-                            let offset = full_display.len() - k.len();
-                            let shifted = spans
-                                .into_iter()
-                                .map(|s| MatchSpan {
-                                    start: s.start + offset,
-                                    end: s.end + offset,
-                                })
-                                .collect();
-                            stats.schema_matches += 1;
-                            sink(SearchEvent::Match {
-                                path: path.to_path_buf(),
-                                table: None,
-                                kind: MatchKind::Schema {
-                                    column: top_col.to_owned(),
-                                    field_path: Some(child_path.clone()),
-                                    data_type: json_type_label(child).to_owned(),
-                                    spans: shifted,
-                                },
-                            });
-                        }
+                let full_display = format_full_column_path(top_col, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full_display);
+                if child_allowed
+                    && opts.scope.schema
+                    && seen_schema_paths.insert(full_display.clone())
+                {
+                    let spans = matcher.find_spans(k);
+                    if !spans.is_empty() {
+                        let offset = full_display.len() - k.len();
+                        let shifted = spans
+                            .into_iter()
+                            .map(|s| MatchSpan {
+                                start: s.start + offset,
+                                end: s.end + offset,
+                            })
+                            .collect();
+                        stats.schema_matches += 1;
+                        sink(SearchEvent::Match {
+                            path: path.to_path_buf(),
+                            table: None,
+                            kind: MatchKind::Schema {
+                                column: top_col.to_owned(),
+                                field_path: Some(child_path.clone()),
+                                data_type: json_type_label(child).to_owned(),
+                                spans: shifted,
+                            },
+                        });
                     }
                 }
-                walk_json_pattern(
-                    path,
-                    row_idx,
-                    top_col,
-                    &child_path,
-                    child,
-                    matcher,
-                    opts,
-                    stats,
-                    seen_schema_paths,
-                    sink,
-                );
+                if child_allowed || matches!(child, Value::Object(_) | Value::Array(_)) {
+                    walk_json_pattern(
+                        path,
+                        row_idx,
+                        top_col,
+                        &child_path,
+                        child,
+                        matcher,
+                        col_filter,
+                        child_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                        opts,
+                        stats,
+                        seen_schema_paths,
+                        sink,
+                    );
+                }
             }
         }
         Value::Array(items) => {
+            if items.is_empty() {
+                return;
+            }
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return;
+            }
             let elem_path = join_field_path(prefix, "[]");
+            let full_display = format_full_column_path(top_col, Some(&elem_path));
+            let elem_allowed = inherited || col_filter.matches_path(&full_display);
             for item in items {
                 if let Some(limit) = opts.max_count
                     && stats.total_matches() >= limit
                 {
                     break;
                 }
-                walk_json_pattern(
-                    path,
-                    row_idx,
-                    top_col,
-                    &elem_path,
-                    item,
-                    matcher,
-                    opts,
-                    stats,
-                    seen_schema_paths,
-                    sink,
-                );
+                if elem_allowed || matches!(item, Value::Object(_) | Value::Array(_)) {
+                    walk_json_pattern(
+                        path,
+                        row_idx,
+                        top_col,
+                        &elem_path,
+                        item,
+                        matcher,
+                        col_filter,
+                        elem_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                        opts,
+                        stats,
+                        seen_schema_paths,
+                        sink,
+                    );
+                }
             }
         }
         _ => {}
@@ -499,6 +597,9 @@ fn search_json_record_where(
     row_idx: u64,
     record: &Value,
     preds: &[FieldPredicate],
+    col_filter: &ColumnFilter,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     seen_top_cols: &mut HashSet<String>,
@@ -510,15 +611,20 @@ fn search_json_record_where(
     match record {
         Value::Object(map) => {
             for (top_col, child) in map {
-                if !column_allowed(top_col, &opts.columns) {
+                let Some(top_allowed) = json_top_allowed(child, top_col, col_filter) else {
                     continue;
-                }
+                };
                 seen_top_cols.insert(top_col.clone());
                 walk_json_where(
                     top_col,
                     "",
                     child,
                     preds,
+                    col_filter,
+                    top_allowed,
+                    0,
+                    max_depth,
+                    depth_truncated,
                     &mut pred_matched,
                     &mut hits,
                 );
@@ -526,13 +632,18 @@ fn search_json_record_where(
         }
         other => {
             let top_col = "value";
-            if column_allowed(top_col, &opts.columns) {
+            if let Some(top_allowed) = json_top_allowed(other, top_col, col_filter) {
                 seen_top_cols.insert(top_col.to_owned());
                 walk_json_where(
                     top_col,
                     "",
                     other,
                     preds,
+                    col_filter,
+                    top_allowed,
+                    0,
+                    max_depth,
+                    depth_truncated,
                     &mut pred_matched,
                     &mut hits,
                 );
@@ -564,28 +675,83 @@ fn search_json_record_where(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_json_where(
     top_col: &str,
     prefix: &str,
     val: &Value,
     preds: &[FieldPredicate],
+    col_filter: &ColumnFilter,
+    inherited: bool,
+    depth: usize,
+    max_depth: usize,
+    depth_truncated: &mut bool,
     pred_matched: &mut [bool],
     hits: &mut Vec<JsonWhereHit>,
 ) {
     match val {
         Value::Object(map) => {
+            if map.is_empty() {
+                return;
+            }
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return;
+            }
             for (k, child) in map {
                 let child_path = join_field_path(prefix, k);
-                walk_json_where(top_col, &child_path, child, preds, pred_matched, hits);
+                let full_display = format_full_column_path(top_col, Some(&child_path));
+                let child_allowed = inherited || col_filter.matches_path(&full_display);
+                if child_allowed || matches!(child, Value::Object(_) | Value::Array(_)) {
+                    walk_json_where(
+                        top_col,
+                        &child_path,
+                        child,
+                        preds,
+                        col_filter,
+                        child_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                        pred_matched,
+                        hits,
+                    );
+                }
             }
         }
         Value::Array(items) => {
+            if items.is_empty() {
+                return;
+            }
+            if depth >= max_depth {
+                *depth_truncated = true;
+                return;
+            }
             let elem_path = join_field_path(prefix, "[]");
+            let full_display = format_full_column_path(top_col, Some(&elem_path));
+            let elem_allowed = inherited || col_filter.matches_path(&full_display);
             for item in items {
-                walk_json_where(top_col, &elem_path, item, preds, pred_matched, hits);
+                if elem_allowed || matches!(item, Value::Object(_) | Value::Array(_)) {
+                    walk_json_where(
+                        top_col,
+                        &elem_path,
+                        item,
+                        preds,
+                        col_filter,
+                        elem_allowed,
+                        depth + 1,
+                        max_depth,
+                        depth_truncated,
+                        pred_matched,
+                        hits,
+                    );
+                }
             }
         }
         scalar => {
+            if !inherited {
+                return;
+            }
             let field_path = (!prefix.is_empty()).then(|| prefix.to_owned());
             let full_path = format_full_column_path(top_col, field_path.as_deref());
             let mut already_emitted = false;

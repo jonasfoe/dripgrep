@@ -767,7 +767,7 @@ fn nested_parquet_testdata_fixtures_search_schema_and_values() {
     assert!(
         map_hits
             .iter()
-            .all(|(_, col, fp, _)| col == "a" && fp.as_deref() == Some("key"))
+            .all(|(_, col, fp, _)| col == "a" && fp.as_deref() == Some("[].key"))
     );
 
     // 2. nested_lists.snappy.parquet: List<List<List<Utf8>>> in column `a`
@@ -990,14 +990,14 @@ fn nested_null_masking_and_file_metadata_search() {
             SearchEvent::Match {
                 kind: MatchKind::Value { row: 0, column, field_path, .. },
                 ..
-            } if column == "attrs" && field_path.as_deref() == Some("key")
+            } if column == "attrs" && field_path.as_deref() == Some("[].key")
         )));
         assert!(map_events.iter().any(|ev| matches!(
             ev,
             SearchEvent::Match {
                 kind: MatchKind::Value { row: 1, column, field_path, .. },
                 ..
-            } if column == "attrs" && field_path.as_deref() == Some("value")
+            } if column == "attrs" && field_path.as_deref() == Some("[].value")
         )));
     }
 
@@ -2572,4 +2572,560 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
             ..
         } if t == "Users" && column == "active"
     )));
+}
+
+#[test]
+fn map_brackets_and_nested_struct_values_and_where() {
+    use arrow_array::builder::{MapBuilder, StringBuilder, StructBuilder};
+    use arrow_array::{Array, ArrayRef};
+
+    let dir = tempdir().unwrap();
+
+    let val_fields = arrow_schema::Fields::from(vec![
+        Field::new("city", DataType::Utf8, false),
+        Field::new("notes", DataType::Utf8, false),
+    ]);
+    let val_builder = StructBuilder::new(
+        val_fields.clone(),
+        vec![Box::new(StringBuilder::new()), Box::new(StringBuilder::new())],
+    );
+    let mut map_builder = MapBuilder::new(None, StringBuilder::new(), val_builder);
+
+    map_builder.keys().append_value("hq");
+    {
+        let vb = map_builder.values();
+        vb.field_builder::<StringBuilder>(0).unwrap().append_value("Berlin");
+        vb.field_builder::<StringBuilder>(1).unwrap().append_value("secret_raw_html");
+        vb.append(true);
+    }
+    map_builder.append(true).unwrap();
+
+    map_builder.keys().append_value("branch");
+    {
+        let vb = map_builder.values();
+        vb.field_builder::<StringBuilder>(0).unwrap().append_value("Paris");
+        vb.field_builder::<StringBuilder>(1).unwrap().append_value("main_office");
+        vb.append(true);
+    }
+    map_builder.append(true).unwrap();
+
+    let map_arr = map_builder.finish();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "attrs",
+        map_arr.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(map_arr) as ArrayRef]).unwrap();
+
+    let pq_path = dir.path().join("nested_map_struct.parquet");
+    {
+        let file = File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    let arrow_path = dir.path().join("nested_map_struct.arrow");
+    {
+        let file = File::create(&arrow_path).unwrap();
+        let mut writer = FileWriter::try_new(file, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+
+    for path in [&pq_path, &arrow_path] {
+        let cfg = SearchConfig::new("Berlin|hq", vec![path.clone()]);
+        let evs = collect_events(&cfg);
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+                ..
+            } if column == "attrs" && field_path.as_deref() == Some("[].key") && value == "hq"
+        )));
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+                ..
+            } if column == "attrs" && field_path.as_deref() == Some("[].value.city") && value == "Berlin"
+        )));
+
+        // `-c attrs[].value.city` includes Berlin and excludes `hq` / `secret_raw_html`
+        let mut col_cfg = SearchConfig::new("Berlin|hq|secret_raw_html", vec![path.clone()]);
+        col_cfg.columns = vec!["attrs[].value.city".to_owned()];
+        let col_evs = collect_events(&col_cfg);
+        assert_eq!(
+            col_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            1
+        );
+        assert!(col_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+                ..
+            } if column == "attrs" && field_path.as_deref() == Some("[].value.city") && value == "Berlin"
+        )));
+
+        // Typed `--where` on `[].value.city`
+        let where_cfg = SearchConfig::new_where(
+            vec!["attrs[].value.city:Berlin".to_owned()],
+            vec![path.clone()],
+        );
+        let where_evs = collect_events(&where_cfg);
+        assert!(where_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+                ..
+            } if column == "attrs" && field_path.as_deref() == Some("[].value.city") && value == "Berlin"
+        )));
+    }
+}
+
+#[cfg(feature = "duckdb")]
+#[test]
+fn duckdb_nested_struct_list_array_map_parity() {
+    let dir = tempdir().unwrap();
+    let duck_path = dir.path().join("nested.duckdb");
+    {
+        let conn = duckdb::Connection::open(&duck_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                id INTEGER,
+                address STRUCT(city VARCHAR, zip INTEGER),
+                tags VARCHAR[],
+                pair VARCHAR[2],
+                attrs MAP(VARCHAR, VARCHAR),
+                price DECIMAL(10, 2),
+                payload VARIANT
+             );
+             INSERT INTO users VALUES
+                (1, {'city': 'Berlin', 'zip': 10115}, ['rust', 'arrow'], ['alpha', 'beta'], MAP {'env': 'prod'}, 12.50, '{\"city\":\"Hamburg\"}'::VARIANT),
+                (2, {'city': 'Munich', 'zip': 80331}, ['python'], ['gamma', 'delta'], MAP {'env': 'staging'}, 99.00, 42::VARIANT);",
+        )
+        .unwrap();
+    }
+
+    // 1. Default schema + text value search hits nested STRUCT/LIST/ARRAY/MAP
+    let cfg = SearchConfig::new("Berlin|arrow|beta|prod|zip", vec![duck_path.clone()]);
+    let evs = collect_events(&cfg);
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Schema { column, field_path, .. },
+            ..
+        } if t == "users" && column == "address" && field_path.as_deref() == Some("zip")
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if t == "users" && column == "address" && field_path.as_deref() == Some("city") && value == "Berlin"
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if t == "users" && column == "tags" && field_path.as_deref() == Some("[]") && value == "arrow"
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if t == "users" && column == "pair" && field_path.as_deref() == Some("[]") && value == "beta"
+    )));
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if t == "users" && column == "attrs" && field_path.as_deref() == Some("[].value") && value == "prod"
+    )));
+    // VARIANT still works in the same table
+    let var_evs = collect_events(&SearchConfig::new("Hamburg", vec![duck_path.clone()]));
+    assert!(var_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, .. },
+            ..
+        } if t == "users" && column == "payload"
+    )));
+
+    // 2. `--all-types` searches nested integer leaf `address.zip` and DECIMAL `price`
+    let mut all_cfg = SearchConfig::new("^10115$|^12\\.50$", vec![duck_path.clone()]);
+    all_cfg.all_types = true;
+    let all_evs = collect_events(&all_cfg);
+    assert!(all_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if t == "users" && column == "address" && field_path.as_deref() == Some("zip") && value == "10115"
+    )));
+    assert!(all_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path: None, value, .. },
+            ..
+        } if t == "users" && column == "price" && value == "12.50"
+    )));
+
+    // 3. `-c address.city` narrows to that leaf
+    let mut col_cfg = SearchConfig::new("Berlin|arrow|prod", vec![duck_path.clone()]);
+    col_cfg.columns = vec!["address.city".to_owned()];
+    let col_evs = collect_events(&col_cfg);
+    assert_eq!(
+        col_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+        1
+    );
+
+    // 4. Single and multi-clause `--where` on nested DuckDB columns
+    let where_nested = SearchConfig::new_where(
+        vec!["address.city:Berlin".to_owned()],
+        vec![duck_path.clone()],
+    );
+    assert!(collect_events(&where_nested).iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if t == "users" && column == "address" && field_path.as_deref() == Some("city") && value == "Berlin"
+    )));
+
+    let where_multi = SearchConfig::new_where(
+        vec!["id:1".to_owned(), "address.city:Berlin".to_owned()],
+        vec![duck_path],
+    );
+    let multi_evs = collect_events(&where_multi);
+    assert_eq!(
+        multi_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+        2
+    );
+}
+
+#[test]
+fn column_path_glob_subtree_and_case_sensitivity() {
+    use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
+    use arrow_array::ArrayRef;
+
+    let dir = tempdir().unwrap();
+
+    // Build Parquet & Arrow IPC with `address: Struct<city, notes>`, `tags: List<Struct<name>>`, `Email: Utf8`
+    let addr_fields = arrow_schema::Fields::from(vec![
+        Field::new("city", DataType::Utf8, false),
+        Field::new("notes", DataType::Utf8, false),
+    ]);
+    let mut addr_builder = StructBuilder::new(
+        addr_fields.clone(),
+        vec![Box::new(StringBuilder::new()), Box::new(StringBuilder::new())],
+    );
+    addr_builder.field_builder::<StringBuilder>(0).unwrap().append_value("Berlin");
+    addr_builder.field_builder::<StringBuilder>(1).unwrap().append_value("Berlin_notes");
+    addr_builder.append(true);
+
+    let tag_fields = arrow_schema::Fields::from(vec![Field::new("name", DataType::Utf8, false)]);
+    let tag_sb = StructBuilder::new(tag_fields.clone(), vec![Box::new(StringBuilder::new())]);
+    let mut tags_builder = ListBuilder::new(tag_sb);
+    tags_builder.values().field_builder::<StringBuilder>(0).unwrap().append_value("BerlinTag");
+    tags_builder.values().append(true);
+    tags_builder.append(true);
+
+    let email_arr = StringArray::from(vec!["berlin@example.com"]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("address", DataType::Struct(addr_fields), false),
+        Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Struct(tag_fields), true))),
+            false,
+        ),
+        Field::new("Email", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(addr_builder.finish()) as ArrayRef,
+            Arc::new(tags_builder.finish()) as ArrayRef,
+            Arc::new(email_arr) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let pq_path = dir.path().join("cols.parquet");
+    {
+        let file = File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let arrow_path = dir.path().join("cols.arrow");
+    {
+        let file = File::create(&arrow_path).unwrap();
+        let mut writer = FileWriter::try_new(file, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    let jsonl_path = dir.path().join("cols.jsonl");
+    std::fs::write(
+        &jsonl_path,
+        "{\"address\":{\"city\":\"Berlin\",\"notes\":\"Berlin_notes\"},\"tags\":[{\"name\":\"BerlinTag\"}],\"Email\":\"berlin@example.com\"}\n",
+    )
+    .unwrap();
+    let csv_path = dir.path().join("cols.csv");
+    std::fs::write(&csv_path, "Email,city\nberlin@example.com,Berlin\n").unwrap();
+    let sqlite_path = dir.path().join("cols.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (Email TEXT, city TEXT);
+             INSERT INTO t VALUES ('berlin@example.com', 'Berlin');",
+        )
+        .unwrap();
+    }
+
+    for path in [&pq_path, &arrow_path, &jsonl_path] {
+        // 1. Subtree: `-c address` hits both `address.city` and `address.notes`
+        let mut sub_cfg = SearchConfig::new("Berlin", vec![path.clone()]);
+        sub_cfg.scope = SearchScope::values_only();
+        sub_cfg.columns = vec!["address".to_owned()];
+        let sub_evs = collect_events(&sub_cfg);
+        assert_eq!(
+            sub_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            2
+        );
+
+        // 2. Leaf path: `-c address.city` hits only `address.city`
+        let mut leaf_cfg = SearchConfig::new("Berlin", vec![path.clone()]);
+        leaf_cfg.scope = SearchScope::values_only();
+        leaf_cfg.columns = vec!["address.city".to_owned()];
+        let leaf_evs = collect_events(&leaf_cfg);
+        assert_eq!(
+            leaf_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            1
+        );
+        assert!(leaf_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { column, field_path, .. },
+                ..
+            } if column == "address" && field_path.as_deref() == Some("city")
+        )));
+
+        // 3. Glob `-c "*.city"` and `-c "tags[].name"`
+        let mut glob_cfg = SearchConfig::new("Berlin", vec![path.clone()]);
+        glob_cfg.scope = SearchScope::values_only();
+        glob_cfg.columns = vec!["*.city".to_owned(), "tags[].name".to_owned()];
+        let glob_evs = collect_events(&glob_cfg);
+        assert_eq!(
+            glob_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            2
+        );
+    }
+
+    // 4. Case sensitivity across Parquet, CSV, SQLite: `-c email` excludes `Email`; `--icolumn email` includes `Email`
+    for path in [&pq_path, &csv_path, &sqlite_path] {
+        let mut cs_cfg = SearchConfig::new("berlin@example.com", vec![path.clone()]);
+        cs_cfg.scope = SearchScope::values_only();
+        cs_cfg.columns = vec!["email".to_owned()];
+        assert_eq!(
+            collect_events(&cs_cfg)
+                .iter()
+                .filter(|e| matches!(e, SearchEvent::Match { .. }))
+                .count(),
+            0
+        );
+
+        let mut ci_cfg = SearchConfig::new("berlin@example.com", vec![path.clone()]);
+        ci_cfg.scope = SearchScope::values_only();
+        ci_cfg.icolumns = vec!["email".to_owned()];
+        assert_eq!(
+            collect_events(&ci_cfg)
+                .iter()
+                .filter(|e| matches!(e, SearchEvent::Match { .. }))
+                .count(),
+            1
+        );
+    }
+
+    // 5. CLI invalid glob in `-c` exits with code 2
+    let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["-c", "[invalid", "Berlin"])
+        .arg(&pq_path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn max_field_depth_default_warning_and_explicit_overrides() {
+    let dir = tempdir().unwrap();
+
+    // Build depth-70 JSONL record: top-level `col` + 70 nested `n` objects -> leaf `"deep_hit"` + shallow `"shallow_hit"`
+    let mut json_str = String::from("{\"shallow\":\"shallow_hit\",\"deep\":");
+    for _ in 0..70 {
+        json_str.push_str("{\"n\":");
+    }
+    json_str.push_str("\"deep_hit\"");
+    for _ in 0..70 {
+        json_str.push('}');
+    }
+    json_str.push_str("}\n");
+    let jsonl_path = dir.path().join("deep.jsonl");
+    std::fs::write(&jsonl_path, json_str).unwrap();
+
+    // Build depth-6 Arrow IPC & Parquet (safely within Flatbuffers schema verification depth):
+    // `deep` -> Struct `n` x5 -> `leaf: Utf8` (total depth 6)
+    let mut current_field = Field::new("leaf", DataType::Utf8, false);
+    let mut current_arr: arrow_array::ArrayRef = Arc::new(StringArray::from(vec!["deep_hit"]));
+    for _ in 0..5 {
+        let fields = arrow_schema::Fields::from(vec![current_field]);
+        current_arr = Arc::new(arrow_array::StructArray::new(
+            fields.clone(),
+            vec![current_arr],
+            None,
+        ));
+        current_field = Field::new("n", DataType::Struct(fields), false);
+    }
+    let root_fields = arrow_schema::Fields::from(vec![current_field]);
+    let root_struct: arrow_array::ArrayRef = Arc::new(arrow_array::StructArray::new(
+        root_fields.clone(),
+        vec![current_arr],
+        None,
+    ));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("shallow", DataType::Utf8, false),
+        Field::new("deep", DataType::Struct(root_fields), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["shallow_hit"])),
+            root_struct,
+        ],
+    )
+    .unwrap();
+    let pq_path = dir.path().join("nested_depth.parquet");
+    {
+        let file = File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let arrow_path = dir.path().join("nested_depth.arrow");
+    {
+        let file = File::create(&arrow_path).unwrap();
+        let mut writer = FileWriter::try_new(file, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+
+    // 1. Default safety cap (64) on depth-70 JSONL: matches shallow, skips depth 70, emits 1 warning before End (`-j 1` and `-j 4`)
+    for threads in [1usize, 4] {
+        let mut cfg = SearchConfig::new("hit", vec![jsonl_path.clone()]);
+        cfg.threads = threads;
+        let mut events = Vec::new();
+        let summary = search_paths(&cfg, &mut |ev| events.push(ev)).unwrap();
+        assert_eq!(summary.warnings, 1, "expected 1 warning for jsonl j={threads}");
+        assert_eq!(summary.total_matches, 1);
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, SearchEvent::Warning { .. }))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        // Order: Begin -> Match -> Warning -> End
+        assert!(matches!(events.first(), Some(SearchEvent::Begin { .. })));
+        assert!(matches!(events.get(2), Some(SearchEvent::Warning { .. })));
+        assert!(matches!(events.last(), Some(SearchEvent::End { .. })));
+    }
+
+    // 2. Depth-6 Parquet & Arrow IPC under default safety cap: finds both shallow + deep_hit, 0 warnings
+    for path in [&pq_path, &arrow_path] {
+        let cfg = SearchConfig::new("hit", vec![path.clone()]);
+        let mut events = Vec::new();
+        let summary = search_paths(&cfg, &mut |ev| events.push(ev)).unwrap();
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.total_matches, 2);
+    }
+
+    // 3. Explicit `--max-field-depth 0` and `3`: matches only `shallow_hit`, silent (0 warnings)
+    for path in [&jsonl_path, &pq_path, &arrow_path] {
+        for depth in [0usize, 3] {
+            let mut cfg = SearchConfig::new("hit", vec![path.clone()]);
+            cfg.max_field_depth = Some(depth);
+            let mut events = Vec::new();
+            let summary = search_paths(&cfg, &mut |ev| events.push(ev)).unwrap();
+            assert_eq!(summary.warnings, 0);
+            assert_eq!(summary.total_matches, 1);
+        }
+    }
+
+    // 4. Explicit `--max-field-depth`: depth 80 on JSONL, depth 6 on Parquet/Arrow (`-j 1` and `-j 4`), 0 warnings
+    {
+        let mut cfg = SearchConfig::new("hit", vec![jsonl_path.clone()]);
+        cfg.max_field_depth = Some(80);
+        let summary = search_paths(&cfg, &mut |_| {}).unwrap();
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.total_matches, 2);
+    }
+    for path in [&pq_path, &arrow_path] {
+        for threads in [1usize, 4] {
+            let mut cfg = SearchConfig::new("hit", vec![path.clone()]);
+            cfg.max_field_depth = Some(6);
+            cfg.threads = threads;
+            let summary = search_paths(&cfg, &mut |_| {}).unwrap();
+            assert_eq!(summary.warnings, 0);
+            assert_eq!(summary.total_matches, 2);
+        }
+    }
+
+    // 5. Explicit `--max-field-depth 2` via CLI: skips deeper fields silently (0 warnings)
+    let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "--max-field-depth", "2", "hit"])
+        .arg(&jsonl_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("\"type\":\"warning\""));
+    assert!(!stdout.contains("deep_hit"));
+    assert!(stdout.contains("shallow_hit"));
+}
+
+#[test]
+fn literal_bracket_field_key_in_json() {
+    let dir = tempdir().unwrap();
+    let jsonl_path = dir.path().join("weird.jsonl");
+    std::fs::write(&jsonl_path, "{\"meta\":{\"[weird]\":\"hello\"}}\n").unwrap();
+
+    let cfg = SearchConfig::new("hello", vec![jsonl_path.clone()]);
+    let evs = collect_events(&cfg);
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            kind: MatchKind::Value { row: 0, column, field_path, value, .. },
+            ..
+        } if column == "meta" && field_path.as_deref() == Some("[weird]") && value == "hello"
+    )));
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    {
+        let mut printer = Printer::new(OutputFormat::Human, &mut out, &mut err).with_heading(false);
+        search_paths(&cfg, &mut |ev| printer.write_event(&ev).unwrap()).unwrap();
+        printer.flush().unwrap();
+    }
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("meta.[weird]: hello"), "got: {rendered}");
 }

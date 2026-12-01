@@ -8,7 +8,6 @@ use crate::error::DripError;
 use crate::format::{FileSearchOptions, open_maybe_gzip_bufread};
 use crate::matcher::{FieldPredicate, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
-use crate::text::column_allowed;
 
 /// Search a CSV or TSV file (plain or `.gz`) sequentially using buffered streaming.
 pub(crate) fn search_delimited_cancellable(
@@ -19,6 +18,7 @@ pub(crate) fn search_delimited_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let col_filter = opts.effective_column_filter()?;
     let reader = open_maybe_gzip_bufread(path)?;
     let mut csv_reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
@@ -56,7 +56,7 @@ pub(crate) fn search_delimited_cancellable(
             {
                 break;
             }
-            if !column_allowed(col, &opts.columns) {
+            if !col_filter.matches_flat(col) {
                 continue;
             }
             let spans = matcher.find_spans(col);
@@ -93,11 +93,11 @@ pub(crate) fn search_delimited_cancellable(
             selected_indices = headers
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, col)| column_allowed(col, &opts.columns).then_some(idx))
+                .filter_map(|(idx, col)| col_filter.matches_flat(col).then_some(idx))
                 .collect();
             where_col_indices = Vec::new();
             stats.columns_scanned = selected_indices.len();
-            if selected_indices.is_empty() && !opts.columns.is_empty() {
+            if selected_indices.is_empty() && !col_filter.is_empty() {
                 return Ok(stats);
             }
         }
@@ -111,7 +111,7 @@ pub(crate) fn search_delimited_cancellable(
             for pred in preds {
                 let mut cols = Vec::new();
                 for (idx, header) in headers.iter().enumerate() {
-                    if column_allowed(header, &opts.columns) && pred.matches_column(header) {
+                    if col_filter.matches_flat(header) && pred.matches_column(header) {
                         cols.push(idx);
                         unique_cols.insert(idx);
                     }
@@ -170,7 +170,7 @@ pub(crate) fn search_delimited_cancellable(
                 }
 
                 // Flexible/ragged rows with more fields than header columns (only when no -c filter).
-                if opts.columns.is_empty() && record.len() > headers.len() {
+                if col_filter.is_empty() && record.len() > headers.len() {
                     for extra_idx in headers.len()..record.len() {
                         if let Some(limit) = opts.max_count
                             && stats.total_matches() >= limit
