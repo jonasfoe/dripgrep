@@ -11,13 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Canonical coordinate & nesting specification ([`docs/SPEC.md`](docs/SPEC.md)):** Documented `--json` NDJSON vs. human output guarantees, unified 2-primitive `field_path` rules, `table` naming conventions, column filtering, depth bounds, and the per-format capability matrix.
 - **Path, glob & subtree `-c`/`--column` and `--icolumn`:** `-c`/`--column <GLOB>` (case-sensitive) and `--icolumn <GLOB>` (case-insensitive) now support nested paths (e.g., `-c address.city`, `-c "*.city"`, `-c "tags[].name"`), container subtree inheritance, glob patterns across all formats, and leaf-level Parquet I/O pruning via `ProjectionMask::leaves`.
 - **Nested field depth guard (`--max-field-depth <N>`):** Added `--max-field-depth` (`0` = top-level columns only) with an implicit safety cap of `64` that emits one non-fatal `SearchEvent::Warning` per truncated file (silent when `--max-field-depth` is set explicitly).
-- **DuckDB nested `STRUCT`/`LIST`/`ARRAY`/`MAP` parity:** DuckDB nested columns now stream via Arrow into the shared `text.rs` engine, producing identical `field_path`, schema matches, `-c`, `--icolumn`, `--where`, and `--all-types` behavior as Parquet, Arrow IPC, and JSONL.
+- **DuckDB nested `STRUCT`/`LIST`/`ARRAY`/`MAP` parity:** DuckDB nested columns now stream via Arrow into the shared nested matching engine, producing identical `field_path`, schema matches, `-c`, `--icolumn`, `--where`, and `--all-types` behavior as Parquet, Arrow IPC, and JSONL.
 
 ### Changed
 - **Unified Arrow `Map` `field_path` notation:** Switched `Map<K, V>` `field_path` segments from `key`/`value` to `[].key`/`[].value` (matching list/collection wildcard semantics so all within-row nesting collapses to `.name` and `[]`).
-- **Stricter bracket join in `join_field_path` / `format_column_path`:** Only `[]` segments attach without a separating `.` (so literal field names starting with `[` like `[weird]` render as `col.[weird]` rather than `col[weird]`).
+- **Stricter bracket join in `field_path` formatting:** Only `[]` segments attach without a separating `.` (so literal field names starting with `[` like `[weird]` render as `col.[weird]` rather than `col[weird]`).
 
-## [0.1.0] - 2026-11-29
+## [0.1.0] - 2026-11-30
 
 ### Added
 - **Multi-format structured search:** Apache Parquet (`.parquet`), Apache Arrow IPC / Feather (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db` behind default-enabled `duckdb` Cargo feature), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy-lock fallback), Excel (`.xlsx` multi-sheet workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, `-t json`), including multi-member / BGZF `.gz` streams.

@@ -24,6 +24,44 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@v6
+
+      - name: Validate tag, Cargo.toml & CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: python
+        run: |
+          import os, re, tomllib
+
+          ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          with open("Cargo.toml", "rb") as f:
+              crate_ver = tomllib.load(f)["package"]["version"]
+          if crate_ver != ver:
+              raise SystemExit(f"Cargo.toml version {crate_ver!r} != tag {ver!r}")
+
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|^---\s*$|\Z)",
+              text,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"CHANGELOG.md is missing non-empty notes for [{ver}]")
+
+          unrel = re.search(
+              r"^## \[Unreleased\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if not unrel:
+              raise SystemExit("CHANGELOG.md is missing an '## [Unreleased]' section")
+          if unrel.group(1).strip():
+              raise SystemExit(
+                  f"CHANGELOG.md still has content under [Unreleased] when tagging v{ver}; "
+                  "roll all unreleased items into the release section before tagging."
+              )
+
       - id: set-matrix
         shell: python
         env:
@@ -163,6 +201,26 @@ jobs:
       contents: write
 
     steps:
+      - uses: actions/checkout@v6
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: python
+        run: |
+          import os, re
+
+          ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|^---\s*$|\Z)",
+              text,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"CHANGELOG.md is missing non-empty notes for [{ver}]")
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(m.group(1).strip() + "\n")
+
       - uses: actions/download-artifact@v8
         with:
           pattern: dripgrep-*
@@ -172,6 +230,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             release-assets/*.tar.gz

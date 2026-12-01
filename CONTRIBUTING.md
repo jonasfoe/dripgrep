@@ -29,3 +29,4 @@ cargo run -- --help
 1. Ensure `cargo test` passes with no new warnings (`cargo clippy` if installed).
 2. Add unit or integration tests for new flags, matchers, or format adapters.
 3. Keep CLI ergonomics and `--json` NDJSON output backwards-compatible.
+4. Add a brief user-facing bullet under `## [Unreleased]` in `CHANGELOG.md` for features or bug fixes (skip for CI/docs/test-only changes); PRs are typically squash-merged.
