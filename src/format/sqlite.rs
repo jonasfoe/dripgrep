@@ -251,6 +251,7 @@ fn search_sqlite_table_pattern(
             stats.metadata_matches += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: Some(table_name.to_owned()),
                 kind: MatchKind::Metadata {
                     key: "table".to_owned(),
@@ -277,6 +278,7 @@ fn search_sqlite_table_pattern(
                 stats.schema_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: Vec::new(),
                     table: Some(table_name.to_owned()),
                     kind: MatchKind::Schema {
                         column: col.name.clone(),
@@ -344,6 +346,7 @@ fn search_sqlite_table_pattern(
                 stats.value_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: Vec::new(),
                     table: Some(table_name.to_owned()),
                     kind: MatchKind::Value {
                         row: row_idx,
@@ -437,6 +440,7 @@ fn search_sqlite_table_where(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: Vec::new(),
                         table: Some(table_name.to_owned()),
                         kind: MatchKind::Value {
                             row: row_idx,
@@ -477,6 +481,7 @@ fn search_sqlite_table_where(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: Vec::new(),
                         table: Some(table_name.to_owned()),
                         kind: MatchKind::Value {
                             row: row_idx,

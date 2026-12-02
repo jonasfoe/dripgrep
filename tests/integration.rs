@@ -19,9 +19,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
 use tempfile::tempdir;
 
+use dripgrep::credentials::PasswordConfig;
 use dripgrep::format::SearchScope;
 use dripgrep::matcher::MatcherOptions;
-use dripgrep::model::{Format, MatchKind, SearchEvent};
+use dripgrep::model::{Format, MatchKind, SearchEvent, WarningCode};
 use dripgrep::output::{OutputFormat, Printer};
 use dripgrep::{SearchConfig, search_paths, search_paths_cancellable};
 
@@ -324,7 +325,13 @@ fn corrupt_file_emits_non_fatal_warning_and_continues() {
     assert!(
         events
             .iter()
-            .any(|ev| matches!(ev, SearchEvent::Warning { .. }))
+            .any(|ev| matches!(
+                ev,
+                SearchEvent::Warning {
+                    code: Some(WarningCode::Corrupt),
+                    ..
+                }
+            ))
     );
 }
 
@@ -1112,7 +1119,7 @@ fn where_predicates_support_typed_globs_mixed_types_and_same_row_and() {
     assert!(hits.iter().any(|(p, r, c, v)| p == &path_b && *r == 0 && c == "user_id_foreign" && v == "1000"));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::End { path, stats } if path == &path_c && stats.rows_scanned == 0
+        SearchEvent::End { path, stats, .. } if path == &path_c && stats.rows_scanned == 0
     )));
 
     // 2. Nested struct glob `*user_id*:1000` matches `payload.user_id` too
@@ -1252,11 +1259,11 @@ fn delimited_csv_tsv_plain_and_gzip_features_and_where() {
     let events = collect_events(&cfg);
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Begin { path, format: Format::Csv } if path == &csv_path
+        SearchEvent::Begin { path, format: Format::Csv, .. } if path == &csv_path
     )));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Begin { path, format: Format::Tsv } if path == &tsv_gz_path
+        SearchEvent::Begin { path, format: Format::Tsv, .. } if path == &tsv_gz_path
     )));
     let value_hits: Vec<(PathBuf, u64, String)> = events
         .iter()
@@ -1329,7 +1336,7 @@ fn delimited_csv_tsv_plain_and_gzip_features_and_where() {
     // csv lacks `status` -> skipped with rows_scanned == 0
     assert!(and_events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::End { path, stats } if path == &csv_path && stats.rows_scanned == 0
+        SearchEvent::End { path, stats, .. } if path == &csv_path && stats.rows_scanned == 0
     )));
     // tsv.gz row 0 matches both predicates
     let and_matches: Vec<(u64, String)> = and_events
@@ -1464,7 +1471,7 @@ fn no_text_flag_and_parallel_flat_files_parity() {
     )
     .unwrap();
 
-    // `--no-text` skips b.csv, c.tsv, d.jsonl across `-j 1` and `-j 4`, keeping parquet & .gz
+    // `--no-text` skips all text-based formats (bare and `.gz`) across `-j 1` and `-j 4`, keeping binary formats only
     for threads in [1, 4] {
         let mut cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
         cfg.threads = threads;
@@ -1483,10 +1490,10 @@ fn no_text_flag_and_parallel_flat_files_parity() {
         assert!(!paths.contains(&"c.tsv".to_owned()), "threads={threads}");
         assert!(!paths.contains(&"d.jsonl".to_owned()), "threads={threads}");
         assert!(paths.contains(&"a.parquet".to_owned()), "threads={threads}");
-        assert!(paths.contains(&"e.csv.gz".to_owned()), "threads={threads}");
-        assert!(paths.contains(&"f.jsonl.gz".to_owned()), "threads={threads}");
+        assert!(!paths.contains(&"e.csv.gz".to_owned()), "threads={threads}");
+        assert!(!paths.contains(&"f.jsonl.gz".to_owned()), "threads={threads}");
         assert!(
-            paths.contains(&"g_corrupt.csv.gz".to_owned()),
+            !paths.contains(&"g_corrupt.csv.gz".to_owned()),
             "threads={threads}"
         );
     }
@@ -1524,7 +1531,7 @@ fn no_text_flag_and_parallel_flat_files_parity() {
     }
     assert!(active.is_none());
 
-    // CLI `--no-text` flag works end-to-end
+    // CLI `--no-text` flag works end-to-end (skips text formats including `.gz`, keeps `.parquet`)
     let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
         .args(["--json", "--no-text", "berlin"])
         .arg(dir.path())
@@ -1533,7 +1540,8 @@ fn no_text_flag_and_parallel_flat_files_parity() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(!stdout.contains("b.csv"));
-    assert!(stdout.contains("e.csv.gz"));
+    assert!(!stdout.contains("e.csv.gz"));
+    assert!(stdout.contains("a.parquet"));
 }
 
 #[test]
@@ -1650,16 +1658,14 @@ fn type_list_and_type_filters_with_default_excluded_json() {
     );
     assert_eq!(json_where_matches[0]["row"], 1);
 
-    // `-t json --no-text` skips `.json` while keeping `.json.gz`
+    // `-t json --no-text` skips both `.json` and `.json.gz` (binary-only)
     let json_no_text = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
         .args(["--json", "-t", "json", "--no-text", "-i", "berlin"])
         .arg(dir.path())
         .output()
         .expect("-t json --no-text");
-    assert!(json_no_text.status.success());
-    let json_no_text_str = String::from_utf8(json_no_text.stdout).unwrap();
-    assert!(!json_no_text_str.contains("items.json"));
-    assert!(json_no_text_str.contains("config.json.gz"));
+    assert_eq!(json_no_text.status.code(), Some(1));
+    assert!(json_no_text.stdout.is_empty());
 
     // `-T csv` excludes CSV while keeping Parquet; `-t parquet` includes only Parquet
     let exclude_csv = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
@@ -1718,11 +1724,11 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
     let events = collect_events(&cfg);
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Begin { path, format: Format::Sqlite } if path == &sqlite_path
+        SearchEvent::Begin { path, format: Format::Sqlite, .. } if path == &sqlite_path
     )));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Begin { path, format: Format::Sqlite } if path == &magic_db
+        SearchEvent::Begin { path, format: Format::Sqlite, .. } if path == &magic_db
     )));
     assert!(events.iter().all(|ev| match ev {
         SearchEvent::Begin { path, .. } => path != &other_db,
@@ -1730,7 +1736,7 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
     }));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Warning { path, .. } if path == &corrupt_sqlite
+        SearchEvent::Warning { path, code: Some(WarningCode::Corrupt), .. } if path == &corrupt_sqlite
     )));
     // Text values match, BLOB (which spells "berlin" in hex!) is NOT matched
     let sqlite_hits: Vec<(Option<String>, u64, String)> = events
@@ -1740,6 +1746,7 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
                 path,
                 table,
                 kind: MatchKind::Value { row, column, .. },
+                ..
             } if path == &sqlite_path => Some((table.clone(), *row, column.clone())),
             _ => None,
         })
@@ -1932,15 +1939,15 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
         let duck_evs = collect_events(&duck_cfg);
         assert!(duck_evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Begin { path, format: Format::DuckDb } if path == &db_path
+            SearchEvent::Begin { path, format: Format::DuckDb, .. } if path == &db_path
         )));
         assert!(duck_evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Begin { path, format: Format::DuckDb } if path == &magic_db
+            SearchEvent::Begin { path, format: Format::DuckDb, .. } if path == &magic_db
         )));
         assert!(duck_evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Warning { path, .. } if path == &corrupt_duck
+            SearchEvent::Warning { path, code: Some(WarningCode::Corrupt), .. } if path == &corrupt_duck
         )));
         assert!(duck_evs.iter().any(|ev| matches!(
             ev,
@@ -1948,6 +1955,7 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
                 path,
                 table: Some(t),
                 kind: MatchKind::Value { row: 0, column, .. },
+                ..
             } if path == &db_path && t == "users" && column == "email"
         )));
 
@@ -2186,6 +2194,7 @@ fn all_types_and_duckdb_variant_search() {
                             field_path,
                             ..
                         },
+                    ..
                 } => Some((
                     path.file_name().unwrap().to_string_lossy().into_owned(),
                     table.clone(),
@@ -2313,7 +2322,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
 
@@ -2375,10 +2384,10 @@ fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
 
-    fs::write(path, out).unwrap();
+    out
 }
 
-fn write_minimal_xlsx(path: &Path) {
+fn build_minimal_xlsx_bytes() -> Vec<u8> {
     let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -2446,17 +2455,18 @@ fn write_minimal_xlsx(path: &Path) {
   </sheetData>
 </worksheet>"#;
 
-    write_stored_zip(
-        path,
-        &[
-            ("[Content_Types].xml", content_types),
-            ("_rels/.rels", rels),
-            ("xl/workbook.xml", workbook),
-            ("xl/_rels/workbook.xml.rels", workbook_rels),
-            ("xl/worksheets/sheet1.xml", sheet1),
-            ("xl/worksheets/sheet2.xml", sheet2),
-        ],
-    );
+    build_stored_zip(&[
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("xl/workbook.xml", workbook),
+        ("xl/_rels/workbook.xml.rels", workbook_rels),
+        ("xl/worksheets/sheet1.xml", sheet1),
+        ("xl/worksheets/sheet2.xml", sheet2),
+    ])
+}
+
+fn write_minimal_xlsx(path: &Path) {
+    fs::write(path, build_minimal_xlsx_bytes()).unwrap();
 }
 
 #[test]
@@ -2473,11 +2483,11 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
     let evs = collect_events(&cfg);
     assert!(evs.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Begin { path, format: Format::Xlsx } if path == &xlsx_path
+        SearchEvent::Begin { path, format: Format::Xlsx, .. } if path == &xlsx_path
     )));
     assert!(evs.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Warning { path, .. } if path == &corrupt_xlsx
+        SearchEvent::Warning { path, code: Some(WarningCode::Corrupt), .. } if path == &corrupt_xlsx
     )));
     assert!(evs.iter().any(|ev| matches!(
         ev,
@@ -2485,6 +2495,7 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
             path,
             table: Some(t),
             kind: MatchKind::Metadata { key, value, .. },
+            ..
         } if path == &xlsx_path && t == "Orders" && key == "sheet" && value == "Orders"
     )));
     assert!(evs.iter().any(|ev| matches!(
@@ -2493,6 +2504,7 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
             path,
             table: Some(t),
             kind: MatchKind::Schema { column, .. },
+            ..
         } if path == &xlsx_path && t == "Users" && column == "email"
     )));
     assert!(evs.iter().any(|ev| matches!(
@@ -2501,6 +2513,7 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
             path,
             table: Some(t),
             kind: MatchKind::Value { row: 0, column, value, .. },
+            ..
         } if path == &xlsx_path && t == "Users" && column == "email" && value == "hannah@berlin.de"
     )));
 
@@ -3044,10 +3057,27 @@ fn max_field_depth_default_warning_and_explicit_overrides() {
             .filter(|e| matches!(e, SearchEvent::Warning { .. }))
             .collect();
         assert_eq!(warnings.len(), 1);
+        assert!(matches!(
+            warnings[0],
+            SearchEvent::Warning {
+                code: Some(WarningCode::DepthTruncated),
+                ..
+            }
+        ));
         // Order: Begin -> Match -> Warning -> End
         assert!(matches!(events.first(), Some(SearchEvent::Begin { .. })));
         assert!(matches!(events.get(2), Some(SearchEvent::Warning { .. })));
         assert!(matches!(events.last(), Some(SearchEvent::End { .. })));
+    }
+    {
+        let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+            .args(["--json", "hit"])
+            .arg(&jsonl_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("\"code\":\"depth_truncated\""), "got: {stdout}");
     }
 
     // 2. Depth-6 Parquet & Arrow IPC under default safety cap: finds both shallow + deep_hit, 0 warnings
@@ -3128,4 +3158,241 @@ fn literal_bracket_field_key_in_json() {
     }
     let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("meta.[weird]: hello"), "got: {rendered}");
+}
+
+#[test]
+fn encrypted_xlsx_agile_standard_and_default_passwords() {
+    let dir = tempdir().unwrap();
+    let plain = build_minimal_xlsx_bytes();
+
+    let plain_path = dir.path().join("plain.xlsx");
+    let agile_path = dir.path().join("agile.xlsx");
+    let standard_path = dir.path().join("standard.xlsx");
+    let velvet_path = dir.path().join("transparent.xlsx");
+
+    fs::write(&plain_path, &plain).unwrap();
+    fs::write(
+        &agile_path,
+        msoffice_crypto::encrypt_ooxml(&plain, "top:secret").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &standard_path,
+        msoffice_crypto::encrypt_ooxml_standard(&plain, "std2007").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &velvet_path,
+        msoffice_crypto::encrypt_ooxml(&plain, "VelvetSweatshop").unwrap(),
+    )
+    .unwrap();
+
+    // 1. Without passwords: plain.xlsx matches; all 3 encrypted files emit WarningCode::Encrypted across -j 1 and -j 4
+    for threads in [1usize, 4] {
+        let mut cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+        cfg.threads = threads;
+        let mut evs = Vec::new();
+        let summary = search_paths(&cfg, &mut |ev| evs.push(ev)).unwrap();
+        assert_eq!(summary.files_searched, 4, "threads={threads}");
+        assert_eq!(summary.total_matches, 1, "threads={threads}");
+        assert_eq!(summary.warnings, 3, "threads={threads}");
+        for p in [&agile_path, &standard_path, &velvet_path] {
+            assert!(
+                evs.iter().any(|ev| matches!(
+                    ev,
+                    SearchEvent::Warning {
+                        path,
+                        code: Some(WarningCode::Encrypted),
+                        ..
+                    } if path == p
+                )),
+                "missing encrypted warning for {p:?} threads={threads}"
+            );
+        }
+    }
+
+    // 2. Wrong password: emits WarningCode::Encrypted and never leaks the password
+    let wrong_secret = "wrong_secret_xyz987";
+    let mut wrong_cfg = SearchConfig::new("berlin", vec![agile_path.clone()]);
+    wrong_cfg.passwords = PasswordConfig {
+        rules: vec![format!("*.xlsx:{wrong_secret}")],
+        ..Default::default()
+    };
+    let wrong_evs = collect_events(&wrong_cfg);
+    assert!(wrong_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            code: Some(WarningCode::Encrypted),
+            message,
+            ..
+        } if !message.contains(wrong_secret)
+    )));
+
+    // 3. --password + --password-file + --try-default-passwords decrypts all 4 workbooks
+    let pw_file_path = dir.path().join("passwords.txt");
+    fs::write(
+        &pw_file_path,
+        "# Test password rules\n\nstandard.xlsx:std2007\n",
+    )
+    .unwrap();
+
+    for threads in [1usize, 4] {
+        let mut cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+        cfg.threads = threads;
+        cfg.passwords = PasswordConfig {
+            rules: vec!["agile.xlsx:top:secret".to_owned()],
+            files: vec![pw_file_path.clone()],
+            try_default_passwords: true,
+            read_env: false,
+        };
+        let mut evs = Vec::new();
+        let summary = search_paths(&cfg, &mut |ev| evs.push(ev)).unwrap();
+        assert_eq!(summary.warnings, 0, "threads={threads}");
+        assert_eq!(summary.total_matches, 4, "threads={threads}");
+    }
+
+    // Also works with --where across encrypted workbooks
+    let mut where_cfg = SearchConfig::new_where(
+        vec!["user_id:36".to_owned(), "status:failed".to_owned()],
+        vec![agile_path.clone()],
+    );
+    where_cfg.passwords = PasswordConfig {
+        rules: vec!["*:top:secret".to_owned()],
+        ..Default::default()
+    };
+    let where_evs = collect_events(&where_cfg);
+    assert_eq!(
+        where_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        2
+    );
+
+    // 4. CLI picks up DRIPGREP_PASSWORD_FILE and DRIPGREP_PASSWORDS cleanly without leaking secrets
+    let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "--try-default-passwords", "berlin"])
+        .arg(dir.path())
+        .env("DRIPGREP_PASSWORD_FILE", &pw_file_path)
+        .env("DRIPGREP_PASSWORDS", "# env comment\nagile.xlsx:top:secret\n")
+        .output()
+        .expect("run dripgrep with password env vars");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stdout.contains("top:secret"));
+    assert!(!stdout.contains("std2007"));
+    assert!(!stderr.contains("top:secret"));
+    assert!(!stderr.contains("std2007"));
+    let match_count = stdout
+        .lines()
+        .filter(|l| l.contains("\"type\":\"match\""))
+        .count();
+    assert_eq!(match_count, 4, "stdout={stdout}");
+}
+
+#[cfg(feature = "duckdb")]
+#[test]
+fn encrypted_duckdb_password_supply() {
+    let dir = tempdir().unwrap();
+    let enc_path = dir.path().join("secret_enc.duckdb");
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let escaped = enc_path.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!(
+            "SET force_mbedtls_unsafe = 'true';
+             ATTACH '{escaped}' AS enc (ENCRYPTION_KEY 'duck:secret');
+             CREATE TABLE enc.users (id INTEGER, email VARCHAR);
+             INSERT INTO enc.users VALUES (36, 'hannah@berlin.de'), (38, 'niklas@paris.fr');
+             DETACH enc;"
+        ))
+        .unwrap();
+    }
+
+    // Check empirically whether encrypted DuckDB preserves the `"DUCK"` header magic at offset 8
+    let magic_db = dir.path().join("secret_magic.db");
+    fs::copy(&enc_path, &magic_db).unwrap();
+    let encrypted_has_duck_magic = dripgrep::model::has_duckdb_magic(&magic_db);
+
+    // 1. Without password -> WarningCode::Encrypted
+    let no_pw_cfg = SearchConfig::new("berlin", vec![enc_path.clone()]);
+    let no_pw_evs = collect_events(&no_pw_cfg);
+    assert!(no_pw_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            path,
+            code: Some(WarningCode::Encrypted),
+            ..
+        } if path == &enc_path
+    )));
+
+    // 2. Wrong password -> WarningCode::Encrypted and secret redacted
+    let wrong_pw = "wrong_duck_pw_777";
+    let mut wrong_cfg = SearchConfig::new("berlin", vec![enc_path.clone()]);
+    wrong_cfg.passwords = PasswordConfig {
+        rules: vec![format!("*.duckdb:{wrong_pw}")],
+        ..Default::default()
+    };
+    let wrong_evs = collect_events(&wrong_cfg);
+    assert!(wrong_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            code: Some(WarningCode::Encrypted),
+            message,
+            ..
+        } if !message.contains(wrong_pw)
+    )));
+
+    // 3. Correct password via --password rule and --password-file across -j 1 and -j 4
+    let pw_file = dir.path().join("duck_pw.txt");
+    fs::write(&pw_file, "*secret*:duck:secret\n").unwrap();
+
+    for threads in [1usize, 4] {
+        let mut cfg = SearchConfig::new("berlin", vec![enc_path.clone()]);
+        cfg.threads = threads;
+        cfg.passwords = PasswordConfig {
+            rules: vec!["*enc*.duckdb:duck:secret".to_owned()],
+            ..Default::default()
+        };
+        let mut evs = Vec::new();
+        let summary = search_paths(&cfg, &mut |ev| evs.push(ev)).unwrap();
+        assert_eq!(summary.warnings, 0, "threads={threads}");
+        assert_eq!(summary.total_matches, 1, "threads={threads}");
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Value { row: 0, column, value, .. },
+                ..
+            } if t == "users" && column == "email" && value == "hannah@berlin.de"
+        )));
+    }
+
+    // Also verify --password-file + --where
+    let mut where_cfg = SearchConfig::new_where(vec!["id:36".to_owned()], vec![enc_path.clone()]);
+    where_cfg.passwords = PasswordConfig {
+        files: vec![pw_file],
+        ..Default::default()
+    };
+    let where_evs = collect_events(&where_cfg);
+    assert!(where_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            table: Some(t),
+            kind: MatchKind::Value { row: 0, column, value, .. },
+            ..
+        } if t == "users" && column == "id" && value == "36"
+    )));
+
+    // If encrypted DuckDB retains `"DUCK"` header magic, `.db` sniffing finds and decrypts it too
+    if encrypted_has_duck_magic {
+        let mut db_cfg = SearchConfig::new("berlin", vec![magic_db.clone()]);
+        db_cfg.passwords = PasswordConfig {
+            rules: vec!["*.db:duck:secret".to_owned()],
+            ..Default::default()
+        };
+        let db_summary = search_paths(&db_cfg, &mut |_| {}).unwrap();
+        assert_eq!(db_summary.warnings, 0);
+        assert_eq!(db_summary.total_matches, 1);
+    }
 }

@@ -64,6 +64,15 @@ Apache Arrow®, Apache Parquet®, and Apache® are registered trademarks or trad
 
 ---
 
+## `msoffice-crypto` (OOXML Encryption / Decryption)
+
+* **License:** MIT OR Apache-2.0
+* **Copyright:** Copyright (c) 2026 Slurp9187
+* **Source:** https://github.com/Slurp9187/msoffice-crypto
+* **Upstream notice:** Incorporates derivations from `herumi/msoffice` (BSD 3-Clause License, Copyright (c) 2007-2015 Cybozu Labs, Inc.) and references `msoffcrypto-tool` / `office-crypto` (MIT License).
+
+---
+
 ## Additional Core Rust Dependencies
 
 * **`clap`** — MIT OR Apache-2.0 (https://github.com/clap-rs/clap)

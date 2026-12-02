@@ -8,6 +8,7 @@ use arrow_schema::{FieldRef, Schema};
 use duckdb::types::ValueRef;
 use duckdb::{AccessMode, Config, Connection};
 
+use crate::credentials::CredentialTarget;
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
@@ -169,9 +170,103 @@ fn matches_duckdb_value(pred: &FieldPredicate, val: ValueRef<'_>) -> Option<Stri
     }
 }
 
+fn escape_sql_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn is_duckdb_encrypted_error(err: &duckdb::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("encrypt")
+        || lower.contains("wrong encryption key")
+        || lower.contains("decryption")
+        || lower.contains("cipher")
+}
+
+fn open_encrypted_duckdb(
+    path: &Path,
+    archive_path: &[String],
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+) -> Result<Option<Connection>, DripError> {
+    let candidates = opts.password_candidates(CredentialTarget::archive_member(path, archive_path));
+    if candidates.is_empty() {
+        return Err(DripError::Encrypted(
+            "encrypted DuckDB database requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
+        ));
+    }
+
+    let escaped_path = escape_sql_literal(&path.to_string_lossy());
+    for pw in &candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let config = Config::default()
+            .threads(1)?
+            .enable_autoload_extension(false)?;
+        let conn = Connection::open_in_memory_with_flags(config)?;
+        let escaped_pw = escape_sql_literal(pw);
+        let attach_sql = format!(
+            "ATTACH '{escaped_path}' AS __dripgrep_enc (READ_ONLY, ENCRYPTION_KEY '{escaped_pw}'); USE __dripgrep_enc;"
+        );
+        match conn.execute_batch(&attach_sql) {
+            Ok(()) => {
+                let _ = conn.execute_batch("SET enable_external_access = false;");
+                return Ok(Some(conn));
+            }
+            Err(err) if is_duckdb_encrypted_error(&err) => continue,
+            Err(err) => return Err(DripError::DuckDb(err)),
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    Err(DripError::Encrypted(
+        "encrypted DuckDB database could not be decrypted with the supplied password(s)".to_owned(),
+    ))
+}
+
+fn open_duckdb_connection(
+    path: &Path,
+    archive_path: &[String],
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+) -> Result<Option<Connection>, DripError> {
+    let config = Config::default()
+        .access_mode(AccessMode::ReadOnly)?
+        .threads(1)?
+        .enable_autoload_extension(false)?;
+    match Connection::open_with_flags(path, config) {
+        Ok(conn) => {
+            let _ = conn.execute_batch("SET enable_external_access = false;");
+            Ok(Some(conn))
+        }
+        Err(open_err) => {
+            if is_duckdb_encrypted_error(&open_err) {
+                open_encrypted_duckdb(path, archive_path, opts, cancel)
+            } else {
+                Err(DripError::DuckDb(open_err))
+            }
+        }
+    }
+}
+
 /// Search all base tables in a DuckDB database read-only, emitting `table: Some(...)` coordinates.
 pub(crate) fn search_duckdb_cancellable(
     path: &Path,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    search_duckdb_path(path, &[], query, opts, cancel, sink)
+}
+
+/// Search a DuckDB database file on disk using `archive_path` for credential resolution.
+pub(crate) fn search_duckdb_path(
+    path: &Path,
+    archive_path: &[String],
     query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
@@ -181,12 +276,9 @@ pub(crate) fn search_duckdb_cancellable(
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let config = Config::default()
-        .access_mode(AccessMode::ReadOnly)?
-        .threads(1)?
-        .enable_autoload_extension(false)?;
-    let conn = Connection::open_with_flags(path, config)?;
-    let _ = conn.execute_batch("SET enable_external_access = false;");
+    let Some(conn) = open_duckdb_connection(path, archive_path, opts, cancel)? else {
+        return Ok(FileStats::default());
+    };
 
     let tables: Vec<(String, String)> = {
         let mut stmt = conn.prepare(
@@ -328,6 +420,7 @@ fn search_duckdb_table_pattern(
             stats.metadata_matches += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: Some(table_label.to_owned()),
                 kind: MatchKind::Metadata {
                     key: "table".to_owned(),
@@ -372,6 +465,7 @@ fn search_duckdb_table_pattern(
                 stats.schema_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: Vec::new(),
                     table: Some(table_label.to_owned()),
                     kind: MatchKind::Schema {
                         column: col.name.clone(),
@@ -492,6 +586,7 @@ fn search_duckdb_table_pattern(
                     stats.value_matches += 1;
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: Vec::new(),
                         table: Some(table_label.to_owned()),
                         kind: MatchKind::Value {
                             row: row_idx,
@@ -826,6 +921,7 @@ fn search_duckdb_sql_where(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: Vec::new(),
                         table: Some(table_label.to_owned()),
                         kind: MatchKind::Value {
                             row: row_idx,
@@ -866,6 +962,7 @@ fn search_duckdb_sql_where(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: Vec::new(),
                         table: Some(table_label.to_owned()),
                         kind: MatchKind::Value {
                             row: row_idx,

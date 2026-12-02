@@ -6,7 +6,7 @@
 //! 2. **Column filters (`-c` / `--column`):** exact top-level column filtering via [`column_allowed`].
 //! 3. **Typed `--where` predicates:** `COLUMN_GLOB:VALUE` with same-row `AND` semantics across multiple clauses and zero-row skipping when headers/schemas lack matching columns.
 //! 4. **Limits & cancellation:** enforce `opts.max_count` across schema + metadata + value matches, poll `cancel` frequently, and maintain strict `-j 1` vs `-j N` parity without event interleaving.
-//! 5. **Non-fatal errors & `--no-text`:** surface per-file corruption via `Err(DripError::...)` so the caller emits `SearchEvent::Warning`, and wire `is_uncompressed_text` in `model.rs` if applicable.
+//! 5. **Non-fatal errors & `--no-text`:** surface per-file corruption via `Err(DripError::...)` so the caller emits `SearchEvent::Warning`, and wire `Format::is_text_format` in `model.rs` if applicable.
 
 pub mod arrow_ipc;
 pub mod container;
@@ -22,14 +22,16 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arrow_schema::Schema;
 use flate2::read::MultiGzDecoder;
 
+use crate::credentials::{CredentialTarget, PasswordStore};
 use crate::error::DripError;
 use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
-use crate::model::{FileStats, Format, SearchEvent, is_gzip_path};
+use crate::model::{FileStats, Format, SearchEvent, WarningCode, is_gzip_path};
 use crate::text::{NestedPlan, column_allowed, contains_printable_type, contains_text_type};
 
 /// Default safety cap for descending into nested struct/list/map/JSON structures.
@@ -93,6 +95,7 @@ pub struct FileSearchOptions {
     pub max_field_depth: Option<usize>,
     pub parallel: bool,
     pub(crate) compiled_column_filter: Option<ColumnFilter>,
+    pub(crate) passwords: Option<Arc<PasswordStore>>,
 }
 
 impl FileSearchOptions {
@@ -101,6 +104,13 @@ impl FileSearchOptions {
             Some(filter) => Ok(Cow::Borrowed(filter)),
             None => Ok(Cow::Owned(ColumnFilter::new(&self.columns, &self.icolumns)?)),
         }
+    }
+
+    pub(crate) fn password_candidates(&self, target: CredentialTarget<'_>) -> Vec<String> {
+        self.passwords
+            .as_ref()
+            .map(|store| store.candidates(target))
+            .unwrap_or_default()
     }
 
     /// Return the active nested-field depth cap (`DEFAULT_MAX_FIELD_DEPTH` when unset).
@@ -116,6 +126,8 @@ impl FileSearchOptions {
     pub(crate) fn depth_truncation_warning(path: &Path) -> SearchEvent {
         SearchEvent::Warning {
             path: path.to_path_buf(),
+            archive_path: Vec::new(),
+            code: Some(WarningCode::DepthTruncated),
             message: format!(
                 "skipped fields nested deeper than default max field depth ({DEFAULT_MAX_FIELD_DEPTH}); use --max-field-depth to adjust"
             ),

@@ -340,6 +340,7 @@ fn search_json_record_pattern(
                         stats.schema_matches += 1;
                         sink(SearchEvent::Match {
                             path: path.to_path_buf(),
+                            archive_path: Vec::new(),
                             table: None,
                             kind: MatchKind::Schema {
                                 column: top_col.clone(),
@@ -480,6 +481,7 @@ fn walk_json_pattern(
                         stats.schema_matches += 1;
                         sink(SearchEvent::Match {
                             path: path.to_path_buf(),
+                            archive_path: Vec::new(),
                             table: None,
                             kind: MatchKind::Schema {
                                 column: top_col.to_owned(),
@@ -573,6 +575,7 @@ fn emit_json_scalar_match(
         stats.value_matches += 1;
         sink(SearchEvent::Match {
             path: path.to_path_buf(),
+            archive_path: Vec::new(),
             table: None,
             kind: MatchKind::Value {
                 row: row_idx,
@@ -662,6 +665,7 @@ fn search_json_record_where(
             let len = hit.value.len();
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: None,
                 kind: MatchKind::Value {
                     row: row_idx,

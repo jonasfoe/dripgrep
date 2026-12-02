@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 use clap::Parser;
 
 use crate::SearchConfig;
+use crate::credentials::PasswordConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
 use crate::matcher::MatcherOptions;
@@ -91,7 +92,7 @@ pub struct Cli {
     #[arg(long)]
     pub respect_gitignore: bool,
 
-    /// Skip uncompressed plain-text formats (.csv, .tsv, .jsonl, .ndjson) while keeping binary and .gz files.
+    /// Skip text-based formats (CSV, TSV, JSONL, JSON), including compressed and archived copies, searching binary formats only.
     #[arg(long)]
     pub no_text: bool,
 
@@ -114,6 +115,18 @@ pub struct Cli {
     /// Number of worker threads (0 = automatic).
     #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0)]
     pub threads: usize,
+
+    /// Password rule (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`; repeatable; prefer `--password-file` for real secrets).
+    #[arg(long = "password", value_name = "RULE")]
+    pub passwords: Vec<String>,
+
+    /// File containing one password rule per line (`#` comments and empty lines ignored; repeatable).
+    #[arg(long = "password-file", value_name = "FILE")]
+    pub password_files: Vec<PathBuf>,
+
+    /// Try common built-in default passwords (including Excel's VelvetSweatshop) after user-supplied rules.
+    #[arg(long)]
+    pub try_default_passwords: bool,
 }
 
 fn parse_format_list(raw: &[String]) -> Result<Vec<Format>, DripError> {
@@ -181,6 +194,12 @@ impl Cli {
             max_count: self.max_count,
             max_field_depth: self.max_field_depth,
             threads: self.threads,
+            passwords: PasswordConfig {
+                rules: self.passwords,
+                files: self.password_files,
+                try_default_passwords: self.try_default_passwords,
+                read_env: true,
+            },
         })
     }
 

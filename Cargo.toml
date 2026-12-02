@@ -36,6 +36,7 @@ duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"], optional = t
 flate2 = "1"
 globset = "0.4"
 ignore = "0.4"
+msoffice-crypto = { version = "0.1", features = ["crypto-ops"] }
 parquet = "60"
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }

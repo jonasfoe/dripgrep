@@ -1,8 +1,11 @@
 //! Error types for `dripgrep`.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use thiserror::Error;
+
+use crate::model::WarningCode;
 
 /// Errors produced by `dripgrep` during pattern compilation, discovery, or file reading.
 #[derive(Debug, Error)]
@@ -64,4 +67,60 @@ pub enum DripError {
     /// Unknown format specifier passed to `-t` / `-T`.
     #[error("unknown format type '{0}' (run --type-list to see supported formats)")]
     UnknownFormat(String),
+
+    /// File or archive is encrypted and requires a password (or no supplied password matched).
+    #[error("{0}")]
+    Encrypted(String),
+}
+
+impl DripError {
+    /// Classify a per-file error into a machine-readable [`WarningCode`] when applicable.
+    pub fn warning_code(&self) -> Option<WarningCode> {
+        match self {
+            Self::Sqlite(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("database is locked")
+                    || lower.contains("database is busy")
+                    || lower.contains("sqlite_busy")
+                    || lower.contains("sqlite_locked")
+                {
+                    Some(WarningCode::Locked)
+                } else {
+                    Some(WarningCode::Corrupt)
+                }
+            }
+            #[cfg(feature = "duckdb")]
+            Self::DuckDb(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("could not set lock on file")
+                    || lower.contains("conflicting lock")
+                    || lower.contains("database is locked")
+                    || lower.contains("database is busy")
+                {
+                    Some(WarningCode::Locked)
+                } else {
+                    Some(WarningCode::Corrupt)
+                }
+            }
+            #[cfg(not(feature = "duckdb"))]
+            Self::DuckDb(_) => None,
+            Self::Parquet(_)
+            | Self::Arrow(_)
+            | Self::Csv(_)
+            | Self::Json(_)
+            | Self::Xlsx(_) => Some(WarningCode::Corrupt),
+            Self::Io(err)
+                if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
+            {
+                Some(WarningCode::Corrupt)
+            }
+            Self::Encrypted(_) => Some(WarningCode::Encrypted),
+            Self::Regex(_)
+            | Self::InvalidWhere(_)
+            | Self::Glob(_)
+            | Self::Io(_)
+            | Self::UnsupportedFormat(_)
+            | Self::UnknownFormat(_) => None,
+        }
+    }
 }

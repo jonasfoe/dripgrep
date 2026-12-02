@@ -7,20 +7,32 @@ Canonical specification for `dripgrep`'s `--json` NDJSON event stream, human out
 ## 1. Machine vs. Human Output Stability Boundary
 
 - **`--json` (NDJSON)** is the machine-parseable contract. One JSON object is emitted per line; optional fields marked `skip_serializing_if` are omitted rather than emitted as `null` (except `table`, which is always present on `match` frames as `string | null`).
-- **Human output** (`--heading` / `--no-heading`) is optimized for terminal readability and ad-hoc Unix piping (`grep`, `awk`, `cut`, `wc -l`), mirroring `ripgrep`. Embedded newlines (`\n`, `\r`) in values/metadata keys are escaped as `\n`/`\r` so every match stays on one line, while colons (`:`) or dots (`.`) inside paths, table names, or field names are **not** escaped into a formal grammar.
+- **Human output** (`--heading` / `--no-heading`) is optimized for terminal readability and ad-hoc Unix piping (`grep`, `awk`, `cut`, `wc -l`), mirroring `ripgrep`. Archive targets render using the `!/` separator (`backups/q4.zip!/analytics/app.sqlite`, or `outer.tar!/inner.zip!/data.parquet` when nested), keeping `:` field splitting clean in `--no-heading` output. Embedded newlines (`\n`, `\r`) in values/metadata keys are escaped as `\n`/`\r` so every match stays on one line, while colons (`:`) or dots (`.`) inside paths, table names, or field names are **not** escaped into a formal grammar.
 
 ---
 
 ## 2. Streaming Event Lifecycle (`--json`)
 
-Every discovered file emits frames in contiguous, non-interleaved per-file order (even under `-j N`):
+Every discovered file or archive member emits frames in contiguous, non-interleaved per-target order (even under `-j N`):
 
-1. `{"type":"begin","path":"...","format":"<format_id>"}`
-2. Zero or more match frames: `{"type":"match","path":"...","table":<string|null>,"kind":"schema"|"value"|"metadata", ...}`
-3. Optional non-fatal warning frame (e.g., default `--max-field-depth` truncation): `{"type":"warning","path":"...","message":"..."}`
-4. `{"type":"end","path":"...","stats":{"schema_matches":N,"value_matches":N,"metadata_matches":N,"rows_scanned":N,"columns_scanned":N}}`
+1. `{"type":"begin","path":"...","archive_path":["..."],"format":"<format_id>"}` (`archive_path` omitted on regular non-archive files; for archive targets, `path` is the outer OS archive path, `archive_path` is the ordered normalized POSIX member chain from outermost to innermost, and `format` is the **inner** data format)
+2. Zero or more match frames: `{"type":"match","path":"...","archive_path":["..."],"table":<string|null>,"kind":"schema"|"value"|"metadata", ...}`
+3. Optional non-fatal warning frame: `{"type":"warning","path":"...","archive_path":["..."],"code":"<warning_code>","message":"..."}` (`archive_path` omitted on non-archive files and archive-level warnings; `code` omitted when uncategorized)
+4. `{"type":"end","path":"...","archive_path":["..."],"stats":{"schema_matches":N,"value_matches":N,"metadata_matches":N,"rows_scanned":N,"columns_scanned":N}}`
 
 If opening or parsing a file fails fatally, `begin` is followed directly by a `warning` frame (with no `end` frame) and the search continues across remaining files.
+
+### Machine-Readable Warning Codes (`warning.code`)
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
+| `"depth_truncated"` | Active | Nested fields exceeded the default `--max-field-depth` (`64`) safety cap |
+| `"locked"` | Active | Database file is locked or busy (e.g., open writer lock on `.duckdb` / `.sqlite`) |
+| `"corrupt"` | Active | File or archive is unreadable, truncated, or corrupt |
+| `"encrypted"` | Active | File or archive is encrypted and requires a password (or supplied passwords failed) |
+| `"compressed_archive_skipped"` | Reserved | Archive contained supported compressed data members skipped in default uncompressed mode |
+| `"member_too_large"` | Reserved | Archive member exceeded the configured member-size safety cap |
+| `"archive_depth_exceeded"` | Reserved | Nested archive exceeded the configured archive recursion depth cap |
 
 ---
 
@@ -70,18 +82,18 @@ Across all nested-capable formats (Parquet, Arrow IPC, DuckDB, JSONL, JSON), `fi
 
 ---
 
-## 5. Container / Table Hierarchy (`table`)
+## 5. Intra-File Table / Group Hierarchy (`table`)
 
-`table` is always a flat `string | null`:
+`table` is strictly for **intra-file** tables, sheets, SQL schemas, or hierarchical dataset groups (`string | null`). Archive member paths live in `archive_path`, never in `table` — so a multi-table file inside an archive cleanly carries both coordinates (e.g., `archive_path: ["analytics/app.sqlite"]`, `table: "users"`):
 
 | Container Class | `table` Convention | Examples |
 | --- | --- | --- |
 | Single-table files (Parquet, Arrow IPC, CSV/TSV, JSONL/JSON) | `null` | `null` |
 | Flat multi-table (SQLite, Excel `.xlsx`, DuckDB `main` schema) | Bare table or sheet name | `"Artist"`, `"Sheet1"` |
 | Namespaced SQL (DuckDB non-`main` schemas) | `schema.table` | `"analytics.events"` |
-| Hierarchical containers (reserved for HDF5, Zarr, ZIP/`mzPeak`) | Normalized POSIX `/` path, **no leading or trailing `/`** (`\` normalized to `/`) | `"obs"`, `"mod/rna/obs"`, `"sub/spectra_metadata.parquet"` |
+| Intra-file hierarchical containers (reserved for HDF5, Zarr) | Normalized POSIX `/` path, **no leading or trailing `/`** (`\` normalized to `/`) | `"obs"`, `"mod/rna/obs"` |
 
-Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}: {val}`, and `  {table}:[metadata] {k}: {v}` under `--heading` (and `{path}:{table}:...` under `--no-heading`).
+Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}: {val}`, and `  {table}:[metadata] {k}: {v}` under `--heading` (and `{display_path}:{table}:...` under `--no-heading`, where `{display_path}` is `path` or `path!/member1!/member2`).
 
 ---
 
@@ -116,19 +128,21 @@ Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}
 | `duckdb` | `"table"` (`main`) / `"schema.table"` | Yes (`STRUCT`, `LIST`, `ARRAY`, `MAP`) | Table names (`key: "table"`) | `VARIANT` scanned via SQL `CAST(... AS VARCHAR)` + `variant_typeof`; nested Arrow columns containing unsupported inner DuckDB types (e.g., `DECIMAL`/`UUID` inside `STRUCT`) fall back gracefully |
 | `sqlite` | `"table"` | No (flat SQL columns) | Table names (`key: "table"`) | Automatic `?mode=ro&immutable=1` fallback on busy locks |
 | `xlsx` | `"sheet"` | No (flat sheet cells) | Sheet names (`key: "sheet"`) | Pure-Rust `calamine` |
-| `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` streams; flexible extra columns named `column_<idx>` |
-| `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` streams; `--schema-only` samples up to first `1000` records |
-| `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items |
-| *Upcoming (`hdf5`, `zarr`, `mzpeak`)* | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`, `"spectra_metadata.parquet"`) | Format-dependent | Attributes / manifests / member names | Reserved conventions per §5 and §9 |
+| `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
+| `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
+| `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
+| *Upcoming (`hdf5`, `zarr`)* | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`) | Format-dependent | Attributes / group metadata | Reserved intra-file hierarchy conventions per §5 and §9 |
+
+Note: `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz` streams and archived copies, searching binary formats only.
 
 ---
 
 ## 9. Container & Slice Architecture
 
-Future archive/container adapters (such as `mzPeak` Parquet-in-ZIP, `QPX` bundles, HDF5 `.h5ad`/`.h5mu`, and Zarr) build on the shared container slice and normalization primitives in `src/format/container.rs` and `src/format/parquet.rs`:
+Archive and intra-file container adapters (such as `.zip`/`.tar`/`mzPeak`, `QPX` bundles, HDF5 `.h5ad`/`.h5mu`, and Zarr) build on the shared container slice and normalization primitives in `src/format/container.rs` and `src/format/parquet.rs`:
 
-- **Member `table` path normalization (`normalize_container_table`):** Converts `\` to `/`, strips leading/trailing `/` and `.` segments, and rejects any path containing `..` traversal segments (returning `None`). Valid normalized paths become `table: Some("<member_path>")` per §5.
-- **Zero-extraction `ChunkReader` slices (`ByteRange` + `FileSlice`):** Uncompressed (`Stored`) archive members (e.g., Parquet tables inside `mzPeak` ZIP archives) are opened as bounded `[offset, offset + len)` `FileSlice` windows implementing `parquet::file::reader::ChunkReader` and routed through `search_parquet_reader`, `prepare_parquet_source`, and `scan_parquet_row_group`. This reuses the full Parquet schema/metadata fast path, `ProjectionMask::leaves` I/O pruning, `--where` evaluation, and multi-row-group parallel fan-out without extracting files to disk.
-- **Compressed (`Deflate`) member policy:** Compressed Parquet-in-ZIP entries cannot be randomly sought in place; container adapters must use bounded streaming extraction or emit a size-capped non-fatal `SearchEvent::Warning` to protect against zip bombs and unbounded memory growth.
-- **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `datapackage.json`, SDRF/JSON sidecars) emit `MatchKind::Metadata` with `table: null` (or the normalized manifest member path when disambiguating multiple manifests), while per-member schema/metadata/value matches set `table: Some("<normalized_member_path>")`.
+- **Path normalization (`normalize_archive_member` / `normalize_container_table`):** Converts `\` to `/`, strips leading/trailing `/` and `.` segments, and rejects any path containing `..` traversal segments (returning `None`). Normalized archive member names populate `SearchEvent.archive_path` per §2, while intra-file hierarchical dataset/group paths populate `Match.table` per §5.
+- **Zero-extraction `ChunkReader` slices (`ByteRange` + `FileSlice`):** Uncompressed (`Stored`) archive members (e.g., Parquet tables inside `.tar` or `mzPeak`/`.zip` archives) are opened as bounded `[offset, offset + len)` `FileSlice` windows implementing `parquet::file::reader::ChunkReader` and routed through `prepare_parquet_source` / `scan_parquet_row_group` / `search_parquet_reader` (emitting `archive_path: ["spectra_metadata.parquet"]`, `format: "parquet"`, `table: null`). This reuses the full Parquet schema/metadata fast path, `ProjectionMask::leaves` I/O pruning, `--where` evaluation, and multi-row-group parallel fan-out without extracting files to disk.
+- **Compressed (`Deflate` / `Zstd`) member policy:** Compressed archive members cannot be randomly sought in place; archive adapters use bounded streaming or size-capped temp extraction with non-fatal `SearchEvent::Warning` codes (`compressed_archive_skipped` / `member_too_large`) to protect against zip bombs and unbounded memory growth.
+- **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `datapackage.json`, SDRF/JSON sidecars) emit `MatchKind::Metadata` (with `archive_path` identifying the manifest member when inside an archive, and `table: null`), while intra-file schema/metadata/value matches set `table` to the inner table/sheet/group when applicable.
 - **Directory-based bundles (`QPX` folders):** Multi-file directory datasets remain file-centric by default (each `.parquet`/`.h5ad` file keeps its own `path`), preserving `--json` `path` compatibility.

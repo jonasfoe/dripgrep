@@ -354,10 +354,13 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                     events: vec![
                         SearchEvent::Begin {
                             path: coord.path.clone(),
+                            archive_path: Vec::new(),
                             format: coord.format,
                         },
                         SearchEvent::Warning {
                             path: coord.path.clone(),
+                            archive_path: Vec::new(),
+                            code: err.warning_code(),
                             message: err.to_string(),
                         },
                     ],
@@ -370,10 +373,13 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                     events: vec![
                         SearchEvent::Begin {
                             path: coord.path.clone(),
+                            archive_path: Vec::new(),
                             format: coord.format,
                         },
                         SearchEvent::Warning {
                             path: coord.path.clone(),
+                            archive_path: Vec::new(),
+                            code: None,
                             message: "incomplete row-group results".to_owned(),
                         },
                     ],
@@ -389,6 +395,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
     let mut events = Vec::with_capacity(header_events.len() + 3);
     events.push(SearchEvent::Begin {
         path: coord.path.clone(),
+        archive_path: Vec::new(),
         format: coord.format,
     });
     events.extend(header_events);
@@ -423,6 +430,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
     let total_matches = stats.total_matches();
     events.push(SearchEvent::End {
         path: coord.path.clone(),
+        archive_path: Vec::new(),
         stats,
     });
 
@@ -458,6 +466,7 @@ fn process_open_file(
                 let mut events = Vec::with_capacity(inner_events.len() + 3);
                 events.push(SearchEvent::Begin {
                     path: file.path.clone(),
+                    archive_path: Vec::new(),
                     format: file.format,
                 });
                 events.extend(inner_events);
@@ -468,6 +477,7 @@ fn process_open_file(
                 }
                 events.push(SearchEvent::End {
                     path: file.path,
+                    archive_path: Vec::new(),
                     stats,
                 });
                 Some(FileOutcome {
@@ -524,10 +534,13 @@ fn process_open_file(
                 events: vec![
                     SearchEvent::Begin {
                         path: file.path.clone(),
+                        archive_path: Vec::new(),
                         format: file.format,
                     },
                     SearchEvent::Warning {
                         path: file.path,
+                        archive_path: Vec::new(),
+                        code: err.warning_code(),
                         message: err.to_string(),
                     },
                 ],
@@ -560,11 +573,13 @@ fn process_open_file(
                     let mut events = Vec::with_capacity(match_events.len() + 2);
                     events.push(SearchEvent::Begin {
                         path: file.path.clone(),
+                        archive_path: Vec::new(),
                         format: file.format,
                     });
                     events.extend(match_events);
                     events.push(SearchEvent::End {
                         path: file.path,
+                        archive_path: Vec::new(),
                         stats,
                     });
                     Some(FileOutcome {
@@ -577,10 +592,13 @@ fn process_open_file(
                     events: vec![
                         SearchEvent::Begin {
                             path: file.path.clone(),
+                            archive_path: Vec::new(),
                             format: file.format,
                         },
                         SearchEvent::Warning {
                             path: file.path,
+                            archive_path: Vec::new(),
+                            code: err.warning_code(),
                             message: err.to_string(),
                         },
                     ],

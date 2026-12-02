@@ -2,6 +2,7 @@
 //! structured columnar data.
 
 pub mod cli;
+pub mod credentials;
 pub mod error;
 pub mod format;
 pub mod matcher;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::credentials::{PasswordConfig, PasswordStore};
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery};
@@ -50,6 +52,8 @@ pub struct SearchConfig {
     pub max_field_depth: Option<usize>,
     /// Number of worker threads (`0` = automatic, `1` = single-threaded).
     pub threads: usize,
+    /// Password rules, password files, env vars, and opt-in defaults for encrypted files/archives.
+    pub passwords: PasswordConfig,
 }
 
 impl SearchConfig {
@@ -68,6 +72,7 @@ impl SearchConfig {
             max_count: None,
             max_field_depth: None,
             threads: 0,
+            passwords: PasswordConfig::default(),
         }
     }
 
@@ -86,6 +91,7 @@ impl SearchConfig {
             max_count: None,
             max_field_depth: None,
             threads: 0,
+            passwords: PasswordConfig::default(),
         }
     }
 }
@@ -100,6 +106,7 @@ fn run_single_file_cancellable(
 ) -> (u64, u64) {
     if sink(SearchEvent::Begin {
         path: path.to_path_buf(),
+        archive_path: Vec::new(),
         format,
     })
     .is_break()
@@ -132,6 +139,7 @@ fn run_single_file_cancellable(
             let matches = stats.total_matches();
             if sink(SearchEvent::End {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 stats,
             })
             .is_break()
@@ -143,6 +151,8 @@ fn run_single_file_cancellable(
         Err(err) => {
             if sink(SearchEvent::Warning {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
+                code: err.warning_code(),
                 message: err.to_string(),
             })
             .is_break()
@@ -189,6 +199,7 @@ pub fn search_paths_cancellable(
         SearchQuery::Where(preds)
     };
     let compiled_column_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
+    let password_store = Arc::new(PasswordStore::from_config(&config.passwords)?);
     let threads = effective_threads(config.threads);
     let file_opts = FileSearchOptions {
         scope: config.scope,
@@ -199,6 +210,7 @@ pub fn search_paths_cancellable(
         max_field_depth: config.max_field_depth,
         parallel: threads > 1,
         compiled_column_filter: Some(compiled_column_filter),
+        passwords: Some(password_store),
     };
 
     if threads <= 1 {

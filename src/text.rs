@@ -158,6 +158,7 @@ pub fn search_metadata_for_table<'a>(
             emitted += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: table.map(str::to_owned),
                 kind: MatchKind::Metadata {
                     key: key.to_owned(),
@@ -232,6 +233,7 @@ pub(crate) fn search_schema_filtered(
                 emitted += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: Vec::new(),
                     table: table.map(str::to_owned),
                     kind: MatchKind::Schema {
                         column: field.name().clone(),
@@ -313,6 +315,7 @@ fn search_nested_schema_type(
                         emitted += 1;
                         sink(SearchEvent::Match {
                             path: path.to_path_buf(),
+                            archive_path: Vec::new(),
                             table: table.map(str::to_owned),
                             kind: MatchKind::Schema {
                                 column: top_column.to_owned(),
@@ -602,6 +605,7 @@ fn search_formatted_array(
             emitted += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: table.map(str::to_owned),
                 kind: MatchKind::Value {
                     row: row_offset + idx as u64,
@@ -947,6 +951,7 @@ fn visit_nested_value(
             }
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: table.map(str::to_owned),
                 kind: MatchKind::Value {
                     row,
@@ -1397,6 +1402,7 @@ where
             emitted += 1;
             sink(SearchEvent::Match {
                 path: path.to_path_buf(),
+                archive_path: Vec::new(),
                 table: table.map(str::to_owned),
                 kind: MatchKind::Value {
                     row: row_offset + idx as u64,
@@ -1471,6 +1477,7 @@ where
         emitted += 1;
         sink(SearchEvent::Match {
             path: path.to_path_buf(),
+            archive_path: Vec::new(),
             table: table.map(str::to_owned),
             kind: MatchKind::Value {
                 row: row_offset + row_idx as u64,
@@ -1934,6 +1941,7 @@ pub(crate) fn search_record_batch_where_filtered(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: Vec::new(),
                         table: table.map(str::to_owned),
                         kind: MatchKind::Value {
                             row: row_offset + row_in_batch as u64,
@@ -2023,6 +2031,7 @@ pub(crate) fn search_record_batch_where_filtered(
         let len = hit.value.len();
         sink(SearchEvent::Match {
             path: path.to_path_buf(),
+            archive_path: Vec::new(),
             table: table.map(str::to_owned),
             kind: MatchKind::Value {
                 row: row_offset + hit.row_in_batch as u64,

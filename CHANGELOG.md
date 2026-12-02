@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Archive-ready password supply for encrypted `.xlsx` and `.duckdb`:** Added `--password <RULE>` (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`), `--password-file <FILE>`, `DRIPGREP_PASSWORD_FILE` / `DRIPGREP_PASSWORDS` environment support, and opt-in `--try-default-passwords` (including Excel's `VelvetSweatshop`) to transparently decrypt password-protected OOXML `.xlsx` workbooks (Agile and Office 2007 Standard) and encrypted `.duckdb` databases while emitting `warning.code = "encrypted"` when credentials are missing or fail.
+- **Archive coordinate & warning-code contract (`--json` / `docs/SPEC.md`):** Added optional `archive_path` (`string[]`) on NDJSON events (omitted for non-archive files, cleanly separated from intra-file `table`), `!/` human output archive path rendering, and machine-readable `code` tags on warning events (actively emitting `encrypted`, `depth_truncated`, `locked`, and `corrupt`, with `compressed_archive_skipped`, `member_too_large`, and `archive_depth_exceeded` reserved for upcoming archive support).
+
+### Changed
+- **`--no-text` binary-only behavior:** `--no-text` now skips all text-based formats (`csv`, `tsv`, `jsonl`, `json`) uniformly — including `.gz` compressed streams and archived copies — acting as a clean fast-path guard to search binary formats only.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

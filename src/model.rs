@@ -147,15 +147,6 @@ pub fn is_gzip_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
 }
 
-/// Return `true` if `(path, format)` is an uncompressed plain-text tabular/line format
-/// skipped by `--no-text`.
-pub fn is_uncompressed_text(path: &Path, format: Format) -> bool {
-    matches!(
-        format,
-        Format::Csv | Format::Tsv | Format::Jsonl | Format::Json
-    ) && !is_gzip_path(path)
-}
-
 impl Format {
     /// Return metadata specs for all formats supported by `dripgrep`.
     pub fn all_specs() -> &'static [FormatSpec] {
@@ -165,6 +156,12 @@ impl Format {
     /// Return `true` when this format is searched by default without `-t <type>`.
     pub fn default_enabled(self) -> bool {
         !matches!(self, Self::Json)
+    }
+
+    /// Return `true` if this format is a plain-text serialized format (`csv`, `tsv`, `jsonl`, `json`)
+    /// skipped by `--no-text` (including compressed streams and archived copies).
+    pub fn is_text_format(self) -> bool {
+        matches!(self, Self::Csv | Self::Tsv | Self::Jsonl | Self::Json)
     }
 
     /// Parse a CLI format type ID or alias (case-insensitive).
@@ -305,28 +302,81 @@ impl FileStats {
     }
 }
 
+/// Machine-readable category code attached to [`SearchEvent::Warning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningCode {
+    /// File or archive is encrypted and requires a password (or supplied passwords failed).
+    Encrypted,
+    /// Archive contained supported compressed data members skipped without `-z`.
+    CompressedArchiveSkipped,
+    /// Archive member exceeded `--max-archive-member-size`.
+    MemberTooLarge,
+    /// Nested archive exceeded `--max-archive-depth`.
+    ArchiveDepthExceeded,
+    /// Nested fields exceeded the default `--max-field-depth` safety cap.
+    DepthTruncated,
+    /// Database file is locked or busy (e.g., open writer lock on `.duckdb`/`.sqlite`).
+    Locked,
+    /// File or archive is unreadable, truncated, or corrupt.
+    Corrupt,
+}
+
+/// Format an event target path, appending normalized `archive_path` segments with `!/` when present.
+pub fn format_event_path(path: &Path, archive_path: &[String]) -> String {
+    if archive_path.is_empty() {
+        path.display().to_string()
+    } else {
+        format!("{}!/{}", path.display(), archive_path.join("!/"))
+    }
+}
+
 /// Streaming NDJSON search event emitted during a search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SearchEvent {
     Begin {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        archive_path: Vec<String>,
         format: Format,
     },
     Match {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        archive_path: Vec<String>,
         table: Option<String>,
         #[serde(flatten)]
         kind: MatchKind,
     },
     Warning {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        archive_path: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<WarningCode>,
         message: String,
     },
     End {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        archive_path: Vec<String>,
         stats: FileStats,
     },
+}
+
+impl SearchEvent {
+    /// Replace `archive_path` on this event regardless of variant.
+    pub fn set_archive_path(&mut self, new_archive_path: Vec<String>) {
+        match self {
+            Self::Begin { archive_path, .. }
+            | Self::Match { archive_path, .. }
+            | Self::Warning { archive_path, .. }
+            | Self::End { archive_path, .. } => {
+                *archive_path = new_archive_path;
+            }
+        }
+    }
 }
 
 /// Aggregate summary across all searched files.

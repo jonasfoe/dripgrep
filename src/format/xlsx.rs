@@ -1,11 +1,15 @@
-//! Multi-sheet Excel `.xlsx` workbook search adapter (pure Rust via `calamine`).
+//! Multi-sheet Excel `.xlsx` workbook search adapter (pure Rust via `calamine` + `msoffice-crypto`).
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use calamine::{Data, Reader, Xlsx, open_workbook};
+use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
+use msoffice_crypto::{Error as OfficeCryptoError, IntegrityPolicy, decrypt_ooxml_to, is_cfb_office_from};
 
+use crate::credentials::CredentialTarget;
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
@@ -76,9 +80,107 @@ pub(crate) fn search_xlsx_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let file = File::open(path)?;
+    search_xlsx_reader(path, &[], file, query, opts, cancel, sink)
+}
+
+/// Search an Excel `.xlsx` workbook from any `Read + Seek` source (file, `FileSlice`, or buffer),
+/// transparently decrypting CFB-wrapped password-protected OOXML workbooks when needed.
+pub(crate) fn search_xlsx_reader<R: Read + Seek>(
+    path: &Path,
+    archive_path: &[String],
+    mut reader: R,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
-    let mut workbook = open_workbook::<Xlsx<std::io::BufReader<std::fs::File>>, _>(path)
-        .map_err(|e| DripError::Xlsx(e.to_string()))?;
+    if !is_cfb_office_from(&mut reader) {
+        reader.seek(SeekFrom::Start(0))?;
+        let mut workbook = open_workbook_from_rs::<Xlsx<_>, _>(BufReader::new(reader))
+            .map_err(|e| DripError::Xlsx(e.to_string()))?;
+        return search_xlsx_workbook(
+            path,
+            archive_path,
+            &mut workbook,
+            query,
+            &col_filter,
+            opts,
+            cancel,
+            sink,
+        );
+    }
+
+    let candidates = opts.password_candidates(CredentialTarget::archive_member(path, archive_path));
+    if candidates.is_empty() {
+        return Err(DripError::Encrypted(
+            "encrypted Excel workbook requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
+        ));
+    }
+
+    let mut decrypted = Vec::new();
+    for pw in &candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(FileStats::default());
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        decrypted.clear();
+        match decrypt_ooxml_to(&mut reader, &mut decrypted, pw, IntegrityPolicy::default()) {
+            Ok(_) => {
+                let mut workbook =
+                    open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(std::mem::take(&mut decrypted)))
+                        .map_err(|e| DripError::Xlsx(e.to_string()))?;
+                return search_xlsx_workbook(
+                    path,
+                    archive_path,
+                    &mut workbook,
+                    query,
+                    &col_filter,
+                    opts,
+                    cancel,
+                    sink,
+                );
+            }
+            Err(OfficeCryptoError::WrongPassword) => continue,
+            Err(OfficeCryptoError::UnsupportedEncryptionVersion(maj, min)) => {
+                return Err(DripError::Encrypted(format!(
+                    "encrypted Excel workbook uses unsupported Office encryption version {maj}.{min}"
+                )));
+            }
+            Err(OfficeCryptoError::UnsupportedAlgorithm { .. }) => {
+                return Err(DripError::Encrypted(
+                    "encrypted Excel workbook uses an unsupported encryption algorithm".to_owned(),
+                ));
+            }
+            Err(err) => {
+                return Err(DripError::Xlsx(format!(
+                    "failed to decrypt Excel workbook: {err}"
+                )));
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(FileStats::default());
+    }
+
+    Err(DripError::Encrypted(
+        "encrypted Excel workbook could not be decrypted with the supplied password(s)".to_owned(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_xlsx_workbook<RS: Read + Seek>(
+    path: &Path,
+    archive_path: &[String],
+    workbook: &mut Xlsx<RS>,
+    query: &SearchQuery,
+    col_filter: &ColumnFilter,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let sheet_names = workbook.sheet_names();
     let mut stats = FileStats::default();
 
@@ -100,6 +202,7 @@ pub(crate) fn search_xlsx_cancellable(
                 stats.metadata_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: archive_path.to_vec(),
                     table: Some(sheet_name.clone()),
                     kind: MatchKind::Metadata {
                         key: "sheet".to_owned(),
@@ -138,11 +241,12 @@ pub(crate) fn search_xlsx_cancellable(
             SearchQuery::Pattern(matcher) => {
                 search_sheet_pattern(
                     path,
+                    archive_path,
                     &sheet_name,
                     &headers,
                     rows_iter,
                     matcher,
-                    &col_filter,
+                    col_filter,
                     opts,
                     &mut stats,
                     cancel,
@@ -152,11 +256,12 @@ pub(crate) fn search_xlsx_cancellable(
             SearchQuery::Where(preds) => {
                 search_sheet_where(
                     path,
+                    archive_path,
                     &sheet_name,
                     &headers,
                     rows_iter,
                     preds,
-                    &col_filter,
+                    col_filter,
                     opts,
                     &mut stats,
                     cancel,
@@ -172,6 +277,7 @@ pub(crate) fn search_xlsx_cancellable(
 #[allow(clippy::too_many_arguments)]
 fn search_sheet_pattern<'a>(
     path: &Path,
+    archive_path: &[String],
     sheet_name: &str,
     headers: &[String],
     rows_iter: impl Iterator<Item = &'a [Data]>,
@@ -197,6 +303,7 @@ fn search_sheet_pattern<'a>(
                 stats.schema_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: archive_path.to_vec(),
                     table: Some(sheet_name.to_owned()),
                     kind: MatchKind::Schema {
                         column: col.clone(),
@@ -274,6 +381,7 @@ fn search_sheet_pattern<'a>(
                 stats.value_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: archive_path.to_vec(),
                     table: Some(sheet_name.to_owned()),
                     kind: MatchKind::Value {
                         row: row_num,
@@ -293,6 +401,7 @@ fn search_sheet_pattern<'a>(
 #[allow(clippy::too_many_arguments)]
 fn search_sheet_where<'a>(
     path: &Path,
+    archive_path: &[String],
     sheet_name: &str,
     headers: &[String],
     rows_iter: impl Iterator<Item = &'a [Data]>,
@@ -349,6 +458,7 @@ fn search_sheet_where<'a>(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: archive_path.to_vec(),
                         table: Some(sheet_name.to_owned()),
                         kind: MatchKind::Value {
                             row: row_num,
@@ -390,6 +500,7 @@ fn search_sheet_where<'a>(
                     let len = val.len();
                     sink(SearchEvent::Match {
                         path: path.to_path_buf(),
+                        archive_path: archive_path.to_vec(),
                         table: Some(sheet_name.to_owned()),
                         kind: MatchKind::Value {
                             row: row_num,

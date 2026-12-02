@@ -1,8 +1,9 @@
 //! Container slice (`ChunkReader`) and member-path normalization helpers.
 //!
 //! Enables zero-extraction random-access reads into uncompressed (`Stored`)
-//! archive members (such as Parquet files inside `mzPeak`/ZIP containers)
-//! while normalizing hierarchical container paths onto `Match.table`.
+//! archive members (such as Parquet files inside `mzPeak`/ZIP containers).
+//! Archive member paths map onto `SearchEvent.archive_path`, while intra-file
+//! hierarchical dataset/group paths (such as HDF5/Zarr) map onto `Match.table`.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Take};
@@ -143,6 +144,14 @@ pub fn normalize_container_table(raw: &str) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+/// Normalize an archive member path for `SearchEvent.archive_path`.
+///
+/// Applies the same POSIX `/` normalization and `..` traversal rejection as
+/// [`normalize_container_table`].
+pub fn normalize_archive_member(raw: &str) -> Option<String> {
+    normalize_container_table(raw)
 }
 
 #[cfg(test)]

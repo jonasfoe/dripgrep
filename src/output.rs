@@ -2,9 +2,9 @@
 
 use std::borrow::Cow;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::model::{MatchKind, SearchEvent};
+use crate::model::{MatchKind, SearchEvent, format_event_path};
 
 /// Output mode selected by the CLI or caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,7 +20,7 @@ pub struct Printer<W: Write, E: Write> {
     out: W,
     err: E,
     heading: bool,
-    current_file: Option<PathBuf>,
+    current_target: Option<(PathBuf, Vec<String>)>,
     printed_header: bool,
     any_file_printed: bool,
 }
@@ -37,7 +37,7 @@ impl<W: Write, E: Write> Printer<W, E> {
             out,
             err,
             heading: true,
-            current_file: None,
+            current_target: None,
             printed_header: false,
             any_file_printed: false,
         }
@@ -67,23 +67,38 @@ impl<W: Write, E: Write> Printer<W, E> {
         self.err.flush()
     }
 
+    fn is_current_target(&self, path: &Path, archive_path: &[String]) -> bool {
+        self.current_target
+            .as_ref()
+            .is_some_and(|(cur_path, cur_arch)| {
+                cur_path == path && cur_arch.as_slice() == archive_path
+            })
+    }
+
     fn write_human(&mut self, event: &SearchEvent) -> io::Result<()> {
         match event {
-            SearchEvent::Begin { path, .. } => {
-                self.current_file = Some(path.clone());
+            SearchEvent::Begin {
+                path, archive_path, ..
+            } => {
+                self.current_target = Some((path.clone(), archive_path.clone()));
                 self.printed_header = false;
                 Ok(())
             }
             SearchEvent::Match {
-                path, table, kind, ..
+                path,
+                archive_path,
+                table,
+                kind,
+                ..
             } => {
+                let display_path = format_event_path(path, archive_path);
                 if self.heading {
-                    if !self.printed_header || self.current_file.as_ref() != Some(path) {
+                    if !self.printed_header || !self.is_current_target(path, archive_path) {
                         if self.any_file_printed {
                             writeln!(self.out)?;
                         }
-                        writeln!(self.out, "{}", path.display())?;
-                        self.current_file = Some(path.clone());
+                        writeln!(self.out, "{display_path}")?;
+                        self.current_target = Some((path.clone(), archive_path.clone()));
                         self.printed_header = true;
                         self.any_file_printed = true;
                     }
@@ -126,7 +141,6 @@ impl<W: Write, E: Write> Printer<W, E> {
                         }
                     }
                 } else {
-                    let path_display = path.display();
                     match kind {
                         MatchKind::Schema {
                             column,
@@ -138,10 +152,10 @@ impl<W: Write, E: Write> Printer<W, E> {
                             match table {
                                 Some(tbl) => writeln!(
                                     self.out,
-                                    "{path_display}:{tbl}:[schema]:{col} ({data_type})"
+                                    "{display_path}:{tbl}:[schema]:{col} ({data_type})"
                                 ),
                                 None => {
-                                    writeln!(self.out, "{path_display}:[schema]:{col} ({data_type})")
+                                    writeln!(self.out, "{display_path}:[schema]:{col} ({data_type})")
                                 }
                             }
                         }
@@ -156,9 +170,9 @@ impl<W: Write, E: Write> Printer<W, E> {
                             let val = single_line(value);
                             match table {
                                 Some(tbl) => {
-                                    writeln!(self.out, "{path_display}:{tbl}:{row}:{col}: {val}")
+                                    writeln!(self.out, "{display_path}:{tbl}:{row}:{col}: {val}")
                                 }
-                                None => writeln!(self.out, "{path_display}:{row}:{col}: {val}"),
+                                None => writeln!(self.out, "{display_path}:{row}:{col}: {val}"),
                             }
                         }
                         MatchKind::Metadata { key, value, .. } => {
@@ -166,18 +180,24 @@ impl<W: Write, E: Write> Printer<W, E> {
                             let val = single_line(value);
                             match table {
                                 Some(tbl) => {
-                                    writeln!(self.out, "{path_display}:{tbl}:[metadata]:{k}: {val}")
+                                    writeln!(self.out, "{display_path}:{tbl}:[metadata]:{k}: {val}")
                                 }
                                 None => {
-                                    writeln!(self.out, "{path_display}:[metadata]:{k}: {val}")
+                                    writeln!(self.out, "{display_path}:[metadata]:{k}: {val}")
                                 }
                             }
                         }
                     }
                 }
             }
-            SearchEvent::Warning { path, message } => {
-                writeln!(self.err, "warning: {}: {message}", path.display())
+            SearchEvent::Warning {
+                path,
+                archive_path,
+                message,
+                ..
+            } => {
+                let display_path = format_event_path(path, archive_path);
+                writeln!(self.err, "warning: {display_path}: {message}")
             }
             SearchEvent::End { .. } => Ok(()),
         }
@@ -205,4 +225,212 @@ fn single_line(s: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FileStats, Format, MatchSpan, WarningCode};
+
+    #[test]
+    fn json_omits_empty_archive_path_and_none_warning_code() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut printer = Printer::new(OutputFormat::Json, &mut out, &mut err);
+            printer
+                .write_event(&SearchEvent::Begin {
+                    path: PathBuf::from("users.parquet"),
+                    archive_path: Vec::new(),
+                    format: Format::Parquet,
+                })
+                .unwrap();
+            printer
+                .write_event(&SearchEvent::Match {
+                    path: PathBuf::from("users.parquet"),
+                    archive_path: Vec::new(),
+                    table: None,
+                    kind: MatchKind::Value {
+                        row: 1,
+                        column: "email".to_owned(),
+                        field_path: None,
+                        value: "alice@example.com".to_owned(),
+                        spans: vec![MatchSpan { start: 0, end: 5 }],
+                    },
+                })
+                .unwrap();
+            printer
+                .write_event(&SearchEvent::Warning {
+                    path: PathBuf::from("users.parquet"),
+                    archive_path: Vec::new(),
+                    code: None,
+                    message: "plain warning".to_owned(),
+                })
+                .unwrap();
+            printer
+                .write_event(&SearchEvent::End {
+                    path: PathBuf::from("users.parquet"),
+                    archive_path: Vec::new(),
+                    stats: FileStats::default(),
+                })
+                .unwrap();
+        }
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("archive_path"), "unexpected archive_path: {s}");
+        assert!(!s.contains("\"code\""), "unexpected code: {s}");
+    }
+
+    #[test]
+    fn json_serializes_archive_path_and_warning_codes() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut printer = Printer::new(OutputFormat::Json, &mut out, &mut err);
+            printer
+                .write_event(&SearchEvent::Begin {
+                    path: PathBuf::from("backups/q4.zip"),
+                    archive_path: vec!["analytics/app.sqlite".to_owned()],
+                    format: Format::Sqlite,
+                })
+                .unwrap();
+            printer
+                .write_event(&SearchEvent::Match {
+                    path: PathBuf::from("backups/q4.zip"),
+                    archive_path: vec!["analytics/app.sqlite".to_owned()],
+                    table: Some("users".to_owned()),
+                    kind: MatchKind::Value {
+                        row: 42,
+                        column: "email".to_owned(),
+                        field_path: None,
+                        value: "alice@example.com".to_owned(),
+                        spans: vec![MatchSpan { start: 0, end: 5 }],
+                    },
+                })
+                .unwrap();
+            printer
+                .write_event(&SearchEvent::Warning {
+                    path: PathBuf::from("backups/q4.zip"),
+                    archive_path: vec!["analytics/app.sqlite".to_owned()],
+                    code: Some(WarningCode::DepthTruncated),
+                    message: "truncated".to_owned(),
+                })
+                .unwrap();
+            printer
+                .write_event(&SearchEvent::Warning {
+                    path: PathBuf::from("secret.xlsx"),
+                    archive_path: Vec::new(),
+                    code: Some(WarningCode::Encrypted),
+                    message: "password required".to_owned(),
+                })
+                .unwrap();
+        }
+        let s = String::from_utf8(out).unwrap();
+        let lines: Vec<serde_json::Value> = s
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["archive_path"], serde_json::json!(["analytics/app.sqlite"]));
+        assert_eq!(lines[1]["archive_path"], serde_json::json!(["analytics/app.sqlite"]));
+        assert_eq!(lines[2]["code"], "depth_truncated");
+        assert_eq!(lines[3]["code"], "encrypted");
+    }
+
+    #[test]
+    fn human_heading_and_no_heading_render_archive_paths_and_warnings() {
+        let events = vec![
+            SearchEvent::Begin {
+                path: PathBuf::from("backups/q4.zip"),
+                archive_path: vec!["analytics/app.sqlite".to_owned()],
+                format: Format::Sqlite,
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("backups/q4.zip"),
+                archive_path: vec!["analytics/app.sqlite".to_owned()],
+                table: Some("users".to_owned()),
+                kind: MatchKind::Value {
+                    row: 42,
+                    column: "email".to_owned(),
+                    field_path: None,
+                    value: "alice@example.com".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 5 }],
+                },
+            },
+            SearchEvent::Begin {
+                path: PathBuf::from("backups/q4.zip"),
+                archive_path: vec!["other.parquet".to_owned()],
+                format: Format::Parquet,
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("backups/q4.zip"),
+                archive_path: vec!["other.parquet".to_owned()],
+                table: None,
+                kind: MatchKind::Schema {
+                    column: "email".to_owned(),
+                    field_path: None,
+                    data_type: "Utf8".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 5 }],
+                },
+            },
+            SearchEvent::Begin {
+                path: PathBuf::from("outer.tar"),
+                archive_path: vec!["inner.zip".to_owned(), "data.parquet".to_owned()],
+                format: Format::Parquet,
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("outer.tar"),
+                archive_path: vec!["inner.zip".to_owned(), "data.parquet".to_owned()],
+                table: None,
+                kind: MatchKind::Value {
+                    row: 0,
+                    column: "city".to_owned(),
+                    field_path: None,
+                    value: "Berlin".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 6 }],
+                },
+            },
+            SearchEvent::Warning {
+                path: PathBuf::from("backups/q4.zip"),
+                archive_path: vec!["analytics/app.sqlite".to_owned()],
+                code: Some(WarningCode::Encrypted),
+                message: "encrypted file".to_owned(),
+            },
+        ];
+
+        // Heading mode emits distinct headers for each archive member
+        let mut out_head = Vec::new();
+        let mut err_head = Vec::new();
+        {
+            let mut printer = Printer::new(OutputFormat::Human, &mut out_head, &mut err_head)
+                .with_heading(true);
+            for ev in &events {
+                printer.write_event(ev).unwrap();
+            }
+        }
+        let head_str = String::from_utf8(out_head).unwrap();
+        assert_eq!(
+            head_str,
+            "backups/q4.zip!/analytics/app.sqlite\n  users:42:email: alice@example.com\n\nbackups/q4.zip!/other.parquet\n  [schema] email (Utf8)\n\nouter.tar!/inner.zip!/data.parquet\n  0:city: Berlin\n"
+        );
+        let err_str = String::from_utf8(err_head).unwrap();
+        assert_eq!(
+            err_str,
+            "warning: backups/q4.zip!/analytics/app.sqlite: encrypted file\n"
+        );
+
+        // No-heading mode prefixes every line cleanly with `!/`
+        let mut out_flat = Vec::new();
+        let mut err_flat = Vec::new();
+        {
+            let mut printer = Printer::new(OutputFormat::Human, &mut out_flat, &mut err_flat)
+                .with_heading(false);
+            for ev in &events {
+                printer.write_event(ev).unwrap();
+            }
+        }
+        let flat_str = String::from_utf8(out_flat).unwrap();
+        assert_eq!(
+            flat_str,
+            "backups/q4.zip!/analytics/app.sqlite:users:42:email: alice@example.com\nbackups/q4.zip!/other.parquet:[schema]:email (Utf8)\nouter.tar!/inner.zip!/data.parquet:0:city: Berlin\n"
+        );
+    }
 }

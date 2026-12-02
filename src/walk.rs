@@ -12,7 +12,7 @@ use std::sync::mpsc;
 
 use ignore::{WalkBuilder, WalkState};
 
-use crate::model::{Format, is_uncompressed_text};
+use crate::model::Format;
 
 /// Options controlling recursive file discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,7 +37,7 @@ fn accepted_format(path: &Path, opts: &WalkOptions) -> Option<Format> {
     if opts.exclude_types.contains(&fmt) {
         return None;
     }
-    if opts.no_text && is_uncompressed_text(path, fmt) {
+    if opts.no_text && fmt.is_text_format() {
         return None;
     }
     Some(fmt)

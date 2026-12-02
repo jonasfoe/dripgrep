@@ -64,6 +64,7 @@ pub(crate) fn search_delimited_cancellable(
                 stats.schema_matches += 1;
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: Vec::new(),
                     table: None,
                     kind: MatchKind::Schema {
                         column: col.clone(),
@@ -157,6 +158,7 @@ pub(crate) fn search_delimited_cancellable(
                         stats.value_matches += 1;
                         sink(SearchEvent::Match {
                             path: path.to_path_buf(),
+                            archive_path: Vec::new(),
                             table: None,
                             kind: MatchKind::Value {
                                 row: row_idx,
@@ -184,6 +186,7 @@ pub(crate) fn search_delimited_cancellable(
                             stats.value_matches += 1;
                             sink(SearchEvent::Match {
                                 path: path.to_path_buf(),
+                                archive_path: Vec::new(),
                                 table: None,
                                 kind: MatchKind::Value {
                                     row: row_idx,
@@ -252,6 +255,7 @@ fn eval_where_row(
                 let len = value.len();
                 sink(SearchEvent::Match {
                     path: path.to_path_buf(),
+                    archive_path: Vec::new(),
                     table: None,
                     kind: MatchKind::Value {
                         row: row_idx,
@@ -296,6 +300,7 @@ fn eval_where_row(
         let len = value.len();
         sink(SearchEvent::Match {
             path: path.to_path_buf(),
+            archive_path: Vec::new(),
             table: None,
             kind: MatchKind::Value {
                 row: row_idx,
