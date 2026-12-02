@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 - **Systematic archive exploration & Zstandard (`.zst`) streams:** Uncompressed containers (`.tar`, `Stored` `.zip`, `.mzpeak` with `mzpeak_index.json` metadata) are explored by default using zero-extraction reads, while `-z`/`--search-zip` (or passing a compressed archive file directly on the CLI) explores `Deflate`/`Zstd` `.zip`, encrypted ZipCrypto/AES `.zip`, `.tar.gz`/`.tgz`, and `.tar.zst`/`.tzst` archives. Single-file `.zst` streams (`.csv.zst`, `.tsv.zst`, `.jsonl.zst`, `.ndjson.zst`, `.json.zst`) are enabled by default.
 - **Archive safety guardrails & breadth-first concurrency:** Added `--no-archives`, `--max-archive-member-size <SIZE>` (default `512M`, `0` = unlimited; zero-copy `Stored` Parquet/Arrow/XLSX exempt), and `--max-archive-depth <N>` (default `1`) plus a `2 GiB` concurrent temporary-spill ceiling and automatic skipping of non-data ZIP disguises (`.jar`, `.whl`, `.vsix`, `.docx`, `.pptx`, `.apk`, `.epub`), symlinks, and `..` traversal paths. Random-access `.zip`/`.mzpeak`/`.tar` members fan out across idle workers using a breadth-first 4-tier priority scheduler so queued filesystem files always run ahead of archive traversal.
