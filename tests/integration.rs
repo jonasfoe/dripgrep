@@ -3564,8 +3564,8 @@ fn archive_uncompressed_tar_zip_and_mzpeak_default_on() {
     let mut evs_par = Vec::new();
     let sum_par = search_paths(&cfg_par, &mut |ev| evs_par.push(ev)).unwrap();
 
-    assert_eq!(sum_seq.warnings, 0);
-    assert_eq!(sum_par.warnings, 0);
+    assert_eq!(sum_seq.warnings, 0, "unexpected seq warnings: {:?}", evs_seq);
+    assert_eq!(sum_par.warnings, 0, "unexpected par warnings: {:?}", evs_par);
     assert_eq!(sum_seq.files_searched, sum_par.files_searched);
     assert_eq!(sum_seq.total_matches, sum_par.total_matches);
     assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));

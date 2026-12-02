@@ -7,7 +7,7 @@
 //! temporary file.
 
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,7 +16,7 @@ use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use serde_json::Value;
 use tar::{Archive as TarArchive, EntryType};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
@@ -224,7 +224,7 @@ fn map_member_error(err: DripError, max_member_size: u64) -> DripError {
 
 enum ExtractedData<'a> {
     Memory(Vec<u8>),
-    TempFile(NamedTempFile, #[allow(dead_code)] TempSpillPermit<'a>),
+    TempFile(TempPath, #[allow(dead_code)] TempSpillPermit<'a>),
 }
 
 fn extract_bounded<'a, R: Read>(
@@ -287,8 +287,7 @@ fn extract_bounded<'a, R: Read>(
     if let Some((mut tf, permit)) = temp_out {
         use std::io::Write;
         tf.flush()?;
-        tf.seek(SeekFrom::Start(0))?;
-        Ok(Some(ExtractedData::TempFile(tf, permit)))
+        Ok(Some(ExtractedData::TempFile(tf.into_temp_path(), permit)))
     } else {
         Ok(Some(ExtractedData::Memory(mem)))
     }
@@ -299,7 +298,7 @@ fn extract_to_temp_file<'a, R: Read>(
     max_size: u64,
     spill_budget: &'a TempSpillBudget,
     cancel: &AtomicBool,
-) -> Result<Option<(NamedTempFile, TempSpillPermit<'a>)>, DripError> {
+) -> Result<Option<(TempPath, TempSpillPermit<'a>)>, DripError> {
     let spill_estimate = if max_size > 0 {
         max_size.min(DEFAULT_MAX_ARCHIVE_MEMBER_SIZE)
     } else {
@@ -338,8 +337,7 @@ fn extract_to_temp_file<'a, R: Read>(
     }
 
     tf.flush()?;
-    tf.seek(SeekFrom::Start(0))?;
-    Ok(Some((tf, permit)))
+    Ok(Some((tf.into_temp_path(), permit)))
 }
 
 fn accept_member_format(fmt: Format, walk: &WalkOptions) -> bool {
@@ -1407,14 +1405,14 @@ impl<'a> ArchiveContext<'a> {
                 self.scan_zip_archive(Cursor::new(bytes), false, child_path, depth)
             }
             (ArchiveKind::Zip | ArchiveKind::MzPeak, ExtractedData::TempFile(tf, _permit)) => {
-                let file = File::open(tf.path())?;
+                let file = File::open(&tf)?;
                 self.scan_zip_archive(file, false, child_path, depth)
             }
             (ArchiveKind::Tar, ExtractedData::Memory(bytes)) => {
                 self.scan_tar_archive(Cursor::new(bytes), false, child_path, depth)
             }
             (ArchiveKind::Tar, ExtractedData::TempFile(tf, _permit)) => {
-                let file = File::open(tf.path())?;
+                let file = File::open(&tf)?;
                 self.scan_tar_archive(file, false, child_path, depth)
             }
             (ArchiveKind::TarGz, ExtractedData::Memory(bytes)) => {
@@ -1423,7 +1421,7 @@ impl<'a> ArchiveContext<'a> {
             }
             (ArchiveKind::TarGz, ExtractedData::TempFile(tf, _permit)) => {
                 let decoder =
-                    MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, File::open(tf.path())?));
+                    MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, File::open(&tf)?));
                 self.scan_tar_archive(decoder, false, child_path, depth)
             }
             (ArchiveKind::TarZst, ExtractedData::Memory(bytes)) => {
@@ -1433,7 +1431,7 @@ impl<'a> ArchiveContext<'a> {
             (ArchiveKind::TarZst, ExtractedData::TempFile(tf, _permit)) => {
                 let decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(
                     64 * 1024,
-                    File::open(tf.path())?,
+                    File::open(&tf)?,
                 ))?;
                 self.scan_tar_archive(decoder, false, child_path, depth)
             }
@@ -1725,7 +1723,7 @@ impl<'a> ArchiveContext<'a> {
             Ok(None) => return Ok(()),
             Ok(Some((tf, _permit))) => match fmt {
                 Format::Sqlite => search_sqlite_file(
-                    tf.path(),
+                    &tf,
                     self.outer_path,
                     self.query,
                     self.file_opts,
@@ -1743,7 +1741,7 @@ impl<'a> ArchiveContext<'a> {
                     #[cfg(feature = "duckdb")]
                     {
                         search_duckdb_file(
-                            tf.path(),
+                            &tf,
                             self.outer_path,
                             &child_path,
                             self.query,
@@ -1892,7 +1890,7 @@ impl<'a> ArchiveContext<'a> {
                     self.cancel,
                     &mut |ev| inner_events.push(ev),
                 ),
-                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(tf.path()) {
+                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
                     Ok(file) => search_parquet_reader(
                         self.outer_path,
                         None,
@@ -1921,7 +1919,7 @@ impl<'a> ArchiveContext<'a> {
                     self.cancel,
                     &mut |ev| inner_events.push(ev),
                 ),
-                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(tf.path()) {
+                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
                     Ok(file) => search_arrow_ipc_reader(
                         self.outer_path,
                         file,
@@ -1950,7 +1948,7 @@ impl<'a> ArchiveContext<'a> {
                     self.cancel,
                     &mut |ev| inner_events.push(ev),
                 ),
-                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(tf.path()) {
+                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
                     Ok(file) => search_xlsx_reader(
                         self.outer_path,
                         &child_path,
@@ -2277,7 +2275,7 @@ impl<'a> ArchiveContext<'a> {
                                 (
                                     ArchiveKind::Zip | ArchiveKind::MzPeak,
                                     ExtractedData::TempFile(tf, _),
-                                ) => File::open(tf.path()).map_err(DripError::Io).and_then(|f| {
+                                ) => File::open(&tf).map_err(DripError::Io).and_then(|f| {
                                     self.scan_zip_archive(
                                         f,
                                         false,
@@ -2293,7 +2291,7 @@ impl<'a> ArchiveContext<'a> {
                                         next_depth,
                                     ),
                                 (ArchiveKind::Tar, ExtractedData::TempFile(tf, _)) => {
-                                    File::open(tf.path()).map_err(DripError::Io).and_then(|f| {
+                                    File::open(&tf).map_err(DripError::Io).and_then(|f| {
                                         self.scan_tar_archive(
                                             f,
                                             false,
@@ -2310,7 +2308,7 @@ impl<'a> ArchiveContext<'a> {
                                         next_depth,
                                     ),
                                 (ArchiveKind::TarGz, ExtractedData::TempFile(tf, _)) => {
-                                    File::open(tf.path()).map_err(DripError::Io).and_then(|f| {
+                                    File::open(&tf).map_err(DripError::Io).and_then(|f| {
                                         let dec = MultiGzDecoder::new(BufReader::with_capacity(
                                             64 * 1024,
                                             f,
@@ -2336,7 +2334,7 @@ impl<'a> ArchiveContext<'a> {
                                         })
                                 }
                                 (ArchiveKind::TarZst, ExtractedData::TempFile(tf, _)) => {
-                                    File::open(tf.path()).map_err(DripError::Io).and_then(|f| {
+                                    File::open(&tf).map_err(DripError::Io).and_then(|f| {
                                         let dec = zstd::stream::read::Decoder::new(
                                             BufReader::with_capacity(64 * 1024, f),
                                         )?;
@@ -2474,7 +2472,7 @@ impl<'a> ArchiveContext<'a> {
                             if let Some(store) = &self.file_opts.passwords {
                                 store.cache_archive_password(self.outer_path, &pw);
                             }
-                            if let Ok(file) = File::open(tf.path()) {
+                            if let Ok(file) = File::open(&tf) {
                                 let _ = self.search_stream_member(child_path, member_name, file);
                             }
                             return;
