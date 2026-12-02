@@ -72,11 +72,11 @@ cargo run --release -- "email" ./testdata
 
 ## Current Scope
 
-- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db`, plus encrypted DuckDB via `ENCRYPTION_KEY`), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy fallback), Excel (`.xlsx` multi-sheet workbooks, including password-protected Agile / Office 2007 workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`, `.tsv.gz`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`), and opt-in JSON (`.json`, `.json.gz`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` streams.
+- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db`, plus encrypted DuckDB via `ENCRYPTION_KEY`), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy fallback), Excel (`.xlsx` multi-sheet workbooks, including password-protected Agile / Office 2007 workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`/`.zst`, `.tsv.gz`/`.zst`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`/`.zst`, `.ndjson.gz`/`.zst`), opt-in JSON (`.json`, `.json.gz`/`.zst`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` and Zstandard `.zst` streams, plus systematic archive exploration: uncompressed archives (`.tar`, `Stored` `.zip`, `.mzpeak` with `mzpeak_index.json` metadata) enabled by default via zero-extraction reads, and opt-in compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`) via `-z`/`--search-zip` (or auto-enabled when passed as an explicit file argument).
 - **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite/DuckDB table names and `.xlsx` sheet names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite/DuckDB `TEXT`/`VARCHAR`, DuckDB `VARIANT` text/object/array values, Excel strings) top-level and inside nested Parquet/Arrow/DuckDB (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures using the unified `.name` / `[]` / `[].key` / `[].value` path model, opt-in non-text scalar pattern scanning (`--all-types` for numbers, booleans, dates, and scalar `VARIANT`), plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, `VARIANT`, and strings without brittle CSV type inference). See [docs/SPEC.md](docs/SPEC.md) for the full coordinate, filtering, and format matrix specification.
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
-- **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a flat LPT (largest-file-first) priority work queue across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order), shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for upcoming heavy engines, and prompt cancellation / `BrokenPipe` propagation
-- **Defaults:** Searches schema, metadata, and text values together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `--no-text` to skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`, including `.gz` streams) and search binary formats only, or `-t`/`-T` (`--type-list`) to filter formats
+- **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a breadth-first 4-tier LPT priority work queue (`ParquetRowGroup` > loose filesystem files > open random-access archive members > unopened archives) across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order) so idle workers fan out inside `.zip`/`.mzpeak`/`.tar` containers without starving filesystem files, shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for heavy engines, and concurrency-bounded temp spill guards (`2 GiB` global ceiling) with prompt cancellation / `BrokenPipe` propagation
+- **Defaults:** Searches schema, metadata, text values, `.gz`/`.zst` streams, and uncompressed archives together; does **not** respect `.gitignore` by default (use `--respect-gitignore` to opt in); use `-z`/`--search-zip` to recurse into compressed archives, `--no-archives` to disable all archive exploration, `--no-text` to skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`, including `.gz`/`.zst` streams and archived copies) and search binary formats only, or `-t`/`-T` (`--type-list`) to filter formats
 
 ## Usage
 
@@ -102,7 +102,7 @@ dripgrep --where "user_id*:1000" ./testdata
 # Repeatable --where predicates (ANDed on the same row)
 dripgrep --where "user_id*:1000" --where "status:failed" ./testdata
 
-# Skip text-based formats (CSV/TSV/JSONL/JSON, including .gz streams) and search binary formats only
+# Skip text-based formats (CSV/TSV/JSONL/JSON, including .gz/.zst streams and archived copies) and search binary formats only
 dripgrep --no-text "email" ./testdata
 
 # Also regex/literal-search non-text scalar columns (numbers, booleans, dates, scalar VARIANT)
@@ -116,8 +116,14 @@ dripgrep -T csv "berlin" ./testdata
 # Streaming NDJSON output capped at 5 matches per file
 dripgrep --json -m 5 "gmail" ./testdata
 
-# Search password-protected .xlsx and .duckdb files via a password file or defaults
-dripgrep --password-file ~/.config/dripgrep-passwords.txt --try-default-passwords "budget" ./finance
+# Also explore compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst)
+dripgrep -z "email" ./backups
+
+# Skip all archives (while keeping single-file .gz/.zst streams active)
+dripgrep --no-archives "email" ./backups
+
+# Search password-protected .zip, .xlsx, and .duckdb files via a password file or defaults
+dripgrep -z --password-file ~/.config/dripgrep-passwords.txt --try-default-passwords "budget" ./finance
 ```
 
 ### Example Output
@@ -171,14 +177,18 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--no-heading` | Prefix every match line with its file path (default when piped) |
 | `--json` | Emit streaming NDJSON events |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
-| `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed and archived copies, searching binary formats only |
+| `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only |
 | `--all-types` | Also pattern-search non-text scalar values (numbers, booleans, dates, scalar `VARIANT`) |
 | `-t`, `--type <TYPE>` | Search only files matching `TYPE` (repeatable; e.g. `-t parquet`, `-t json`) |
 | `-T`, `--type-not <TYPE>` | Exclude files matching `TYPE` (repeatable; e.g. `-T csv`) |
 | `--type-list` | Print all supported format types and extensions (combine with `--json` for machine output) |
+| `-z`, `--search-zip` | Search inside compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`; uncompressed `.tar`/`Stored` `.zip`/`.mzpeak` and single-file `.gz`/`.zst` streams are searched by default) |
+| `--no-archives` | Disable all archive container traversal (including default uncompressed `.tar`/`.zip`/`.mzpeak` and explicit archive paths; single-file `.gz`/`.zst` streams still run) |
+| `--max-archive-member-size <SIZE>` | Maximum decompressed/extracted bytes per archive member (`512M` default, `0` = unlimited; zero-copy `Stored` Parquet/Arrow/XLSX exempt) |
+| `--max-archive-depth <N>` | Maximum nested archive recursion depth (`1` default; inner `.gz`/`.zst` on a data file does not consume archive depth) |
 | `--password <RULE>` | Password rule (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`, repeatable; prefer `--password-file` for real secrets) |
 | `--password-file <FILE>` | File with one password rule per line (`#` comments and blank lines ignored; repeatable; also via `DRIPGREP_PASSWORD_FILE` / `DRIPGREP_PASSWORDS`) |
-| `--try-default-passwords` | Try common built-in default passwords (including Excel's `VelvetSweatshop`) after user-supplied rules |
+| `--try-default-passwords` | Try conservative built-in default passwords (Excel's `VelvetSweatshop`, `""`, `password`, `1234`, `123456`) after user-supplied rules |
 | `-j`, `--threads <NUM>` | Worker thread count (`0` = auto, `1` = sequential) |
 
 **Exit codes** (matching `ripgrep`):

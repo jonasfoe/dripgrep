@@ -1,7 +1,7 @@
 //! Apache Arrow IPC file and stream search adapter.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,35 +19,52 @@ use crate::text::{
     select_where_column_indices_filtered,
 };
 
-enum IpcReader {
-    File(FileReader<File>),
-    Stream(StreamReader<File>),
+#[derive(Clone, Copy)]
+enum IpcKind {
+    File,
+    Stream,
 }
 
-impl IpcReader {
-    fn open(path: &Path, projection: Option<Vec<usize>>) -> Result<Self, DripError> {
-        let mut file = File::open(path)?;
-        match FileReader::try_new(file.try_clone()?, projection.clone()) {
-            Ok(reader) => Ok(Self::File(reader)),
+enum IpcReader<R: Read + Seek> {
+    File(FileReader<R>),
+    Stream(StreamReader<R>),
+}
+
+impl<R: Read + Seek> IpcReader<R> {
+    fn probe(mut reader: &mut R) -> Result<(IpcKind, SchemaRef), DripError> {
+        reader.seek(SeekFrom::Start(0))?;
+        match FileReader::try_new(&mut reader, None) {
+            Ok(fr) => Ok((IpcKind::File, fr.schema())),
             Err(file_err) => {
-                file.seek(SeekFrom::Start(0))?;
-                match StreamReader::try_new(file, projection) {
-                    Ok(reader) => Ok(Self::Stream(reader)),
+                reader.seek(SeekFrom::Start(0))?;
+                match StreamReader::try_new(&mut reader, None) {
+                    Ok(sr) => Ok((IpcKind::Stream, sr.schema())),
                     Err(_) => Err(DripError::Arrow(file_err)),
                 }
             }
         }
     }
 
-    fn schema(&self) -> SchemaRef {
-        match self {
-            Self::File(r) => r.schema(),
-            Self::Stream(r) => r.schema(),
+    fn open_projected(
+        reader: &mut R,
+        kind: IpcKind,
+        projection: Vec<usize>,
+    ) -> Result<IpcReader<&mut R>, DripError> {
+        reader.seek(SeekFrom::Start(0))?;
+        match kind {
+            IpcKind::File => Ok(IpcReader::File(FileReader::try_new(
+                reader,
+                Some(projection),
+            )?)),
+            IpcKind::Stream => Ok(IpcReader::Stream(StreamReader::try_new(
+                reader,
+                Some(projection),
+            )?)),
         }
     }
 }
 
-impl Iterator for IpcReader {
+impl<R: Read + Seek> Iterator for IpcReader<R> {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -77,12 +94,24 @@ pub(crate) fn search_arrow_ipc_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let file = File::open(path)?;
+    search_arrow_ipc_reader(path, file, query, opts, cancel, sink)
+}
+
+/// Search an Arrow IPC file or stream from any `Read + Seek` source using `path` for coordinates.
+pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
+    path: &Path,
+    mut reader: R,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let reader = IpcReader::open(path, None)?;
-    let schema = reader.schema();
+    let (ipc_kind, schema) = IpcReader::probe(&mut reader)?;
 
     let mut stats = FileStats::default();
 
@@ -162,7 +191,7 @@ pub(crate) fn search_arrow_ipc_cancellable(
         return Ok(stats);
     }
 
-    let projected = IpcReader::open(path, Some(col_indices))?;
+    let projected = IpcReader::open_projected(&mut reader, ipc_kind, col_indices)?;
     let mut row_offset = 0u64;
     let mut dummy_truncated = false;
 

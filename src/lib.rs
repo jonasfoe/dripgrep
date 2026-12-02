@@ -19,11 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::credentials::{PasswordConfig, PasswordStore};
 use crate::error::DripError;
+use crate::format::archive::{
+    ArchiveOptions, DEFAULT_MAX_ARCHIVE_DEPTH, DEFAULT_MAX_ARCHIVE_MEMBER_SIZE,
+    DEFAULT_MAX_CONCURRENT_TEMP_BYTES, TempSpillBudget, search_archive_cancellable,
+};
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery};
 use crate::model::{Format, SearchEvent, SearchSummary};
-use crate::scheduler::{effective_threads, run_parallel_search};
-use crate::walk::{WalkOptions, discover_files};
+use crate::scheduler::{EngineBudget, effective_threads, run_parallel_search};
+use crate::walk::{TargetKind, WalkOptions, discover_targets};
 
 /// High-level configuration for running a search across files and directories.
 #[derive(Debug, Clone)]
@@ -50,6 +54,10 @@ pub struct SearchConfig {
     pub max_count: Option<u64>,
     /// Maximum nested field depth to descend (`None` = default safety cap 64 with warning).
     pub max_field_depth: Option<usize>,
+    /// Maximum decompressed/extracted bytes per archive member (`None` = 512 MiB; `Some(0)` = unlimited).
+    pub max_archive_member_size: Option<u64>,
+    /// Maximum nested archive-in-archive recursion depth (`None` = default 1).
+    pub max_archive_depth: Option<usize>,
     /// Number of worker threads (`0` = automatic, `1` = single-threaded).
     pub threads: usize,
     /// Password rules, password files, env vars, and opt-in defaults for encrypted files/archives.
@@ -71,6 +79,8 @@ impl SearchConfig {
             all_types: false,
             max_count: None,
             max_field_depth: None,
+            max_archive_member_size: None,
+            max_archive_depth: None,
             threads: 0,
             passwords: PasswordConfig::default(),
         }
@@ -90,6 +100,8 @@ impl SearchConfig {
             all_types: false,
             max_count: None,
             max_field_depth: None,
+            max_archive_member_size: None,
+            max_archive_depth: None,
             threads: 0,
             passwords: PasswordConfig::default(),
         }
@@ -218,16 +230,73 @@ pub fn search_paths_cancellable(
         if cancel.load(Ordering::Acquire) {
             return Ok(summary);
         }
-        let files = discover_files(&config.paths, &config.walk);
-        for (path, format) in files {
+        let targets = discover_targets(&config.paths, &config.walk);
+        let archive_opts = ArchiveOptions {
+            max_member_size: config
+                .max_archive_member_size
+                .unwrap_or(DEFAULT_MAX_ARCHIVE_MEMBER_SIZE),
+            max_depth: config
+                .max_archive_depth
+                .unwrap_or(DEFAULT_MAX_ARCHIVE_DEPTH),
+        };
+        let engine_budget = EngineBudget::new(1);
+        let spill_budget = TempSpillBudget::new(DEFAULT_MAX_CONCURRENT_TEMP_BYTES);
+
+        for target in targets {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            summary.files_searched += 1;
-            let (matches, warnings) =
-                run_single_file_cancellable(&path, format, &query, &file_opts, &cancel, sink);
-            summary.total_matches += matches;
-            summary.warnings += warnings;
+            match target.kind {
+                TargetKind::Data(format) => {
+                    summary.files_searched += 1;
+                    let (matches, warnings) = run_single_file_cancellable(
+                        &target.path,
+                        format,
+                        &query,
+                        &file_opts,
+                        &cancel,
+                        sink,
+                    );
+                    summary.total_matches += matches;
+                    summary.warnings += warnings;
+                }
+                TargetKind::Archive {
+                    kind,
+                    explicit_file,
+                } => {
+                    search_archive_cancellable(
+                        &target.path,
+                        kind,
+                        explicit_file,
+                        &query,
+                        &config.walk,
+                        &file_opts,
+                        archive_opts,
+                        &engine_budget,
+                        &spill_budget,
+                        &cancel,
+                        &mut |events| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if matches!(events.first(), Some(SearchEvent::Begin { .. })) {
+                                summary.files_searched += 1;
+                            }
+                            for ev in events {
+                                match &ev {
+                                    SearchEvent::Match { .. } => summary.total_matches += 1,
+                                    SearchEvent::Warning { .. } => summary.warnings += 1,
+                                    _ => {}
+                                }
+                                if sink(ev).is_break() {
+                                    cancel.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        },
+                    );
+                }
+            }
             if cancel.load(Ordering::Acquire) {
                 break;
             }

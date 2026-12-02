@@ -101,8 +101,28 @@ pub(crate) fn search_sqlite_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    search_sqlite_file(path, path, query, opts, cancel, sink)
+}
+
+/// Search a SQLite database at `disk_path` while emitting `logical_path` on events.
+pub(crate) fn search_sqlite_file(
+    disk_path: &Path,
+    logical_path: &Path,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let mut buffered = Vec::new();
-    match try_search_sqlite(path, None, query, opts, cancel, &mut buffered) {
+    match try_search_sqlite(
+        disk_path,
+        logical_path,
+        None,
+        query,
+        opts,
+        cancel,
+        &mut buffered,
+    ) {
         Ok(stats) => {
             for ev in buffered {
                 sink(ev);
@@ -111,8 +131,16 @@ pub(crate) fn search_sqlite_cancellable(
         }
         Err(DripError::Sqlite(ref err)) if is_sqlite_lock_error(err) => {
             buffered.clear();
-            let uri = build_immutable_uri(path);
-            let stats = try_search_sqlite(path, Some(&uri), query, opts, cancel, &mut buffered)?;
+            let uri = build_immutable_uri(disk_path);
+            let stats = try_search_sqlite(
+                disk_path,
+                logical_path,
+                Some(&uri),
+                query,
+                opts,
+                cancel,
+                &mut buffered,
+            )?;
             for ev in buffered {
                 sink(ev);
             }
@@ -123,7 +151,8 @@ pub(crate) fn search_sqlite_cancellable(
 }
 
 fn try_search_sqlite(
-    path: &Path,
+    disk_path: &Path,
+    logical_path: &Path,
     immutable_uri: Option<&str>,
     query: &SearchQuery,
     opts: &FileSearchOptions,
@@ -140,7 +169,7 @@ fn try_search_sqlite(
         )?
     } else {
         let c = Connection::open_with_flags(
-            path,
+            disk_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         c.busy_timeout(Duration::from_millis(250))?;
@@ -189,7 +218,7 @@ fn try_search_sqlite(
         match query {
             SearchQuery::Pattern(matcher) => {
                 search_sqlite_table_pattern(
-                    path,
+                    logical_path,
                     &conn,
                     &table_name,
                     &quoted_table,
@@ -207,7 +236,7 @@ fn try_search_sqlite(
                     continue;
                 }
                 search_sqlite_table_where(
-                    path,
+                    logical_path,
                     &conn,
                     &table_name,
                     &quoted_table,

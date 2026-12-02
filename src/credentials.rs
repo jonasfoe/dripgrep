@@ -15,7 +15,7 @@ use globset::{GlobBuilder, GlobMatcher};
 
 use crate::error::DripError;
 
-/// Curated default passwords tried only when `--try-default-passwords` is enabled.
+/// Conservative built-in default passwords tried only when `--try-default-passwords` is enabled.
 pub const DEFAULT_PASSWORDS: &[&str] = &[
     "VelvetSweatshop",
     "",

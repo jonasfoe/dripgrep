@@ -1,4 +1,4 @@
-//! Streaming JSONL / NDJSON (and gzipped `.jsonl.gz` / `.ndjson.gz`) search adapter.
+//! Streaming JSONL / NDJSON and JSON (plain, `.gz`, and `.zst`) search adapter.
 
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
 
 use crate::error::DripError;
-use crate::format::{FileSearchOptions, open_maybe_gzip_bufread};
+use crate::format::{FileSearchOptions, open_maybe_compressed_bufread};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
 use crate::text::{format_full_column_path, join_field_path};
@@ -50,9 +50,22 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Search a JSONL / NDJSON file (plain or `.gz`) sequentially line by line.
+/// Search a JSONL / NDJSON file (plain, `.gz`, or `.zst`) sequentially line by line.
 pub(crate) fn search_jsonl_cancellable(
     path: &Path,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    let reader = open_maybe_compressed_bufread(path)?;
+    search_jsonl_reader(path, reader, query, opts, cancel, sink)
+}
+
+/// Search any buffered JSONL / NDJSON reader using `path` for emitted coordinates.
+pub(crate) fn search_jsonl_reader<R: BufRead>(
+    path: &Path,
+    mut reader: R,
     query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
@@ -78,7 +91,6 @@ pub(crate) fn search_jsonl_cancellable(
         }
     };
 
-    let mut reader = open_maybe_gzip_bufread(path)?;
     let mut line_buf = Vec::with_capacity(4096);
     let mut row_idx = 0u64;
     let mut seen_schema_paths: HashSet<String> = HashSet::new();
@@ -158,9 +170,25 @@ pub(crate) fn search_jsonl_cancellable(
     Ok(stats)
 }
 
-/// Search a standalone `.json` / `.json.gz` file (array of objects -> rows, or single object -> row 0).
+/// Search a standalone `.json` / `.json.gz` / `.json.zst` file (array of objects -> rows, or single object -> row 0).
 pub(crate) fn search_json_cancellable(
     path: &Path,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(FileStats::default());
+    }
+    let reader = open_maybe_compressed_bufread(path)?;
+    search_json_reader(path, reader, query, opts, cancel, sink)
+}
+
+/// Search any buffered JSON reader using `path` for emitted coordinates.
+pub(crate) fn search_json_reader<R: BufRead>(
+    path: &Path,
+    reader: R,
     query: &SearchQuery,
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
@@ -190,7 +218,6 @@ pub(crate) fn search_json_cancellable(
         return Ok(stats);
     }
 
-    let reader = open_maybe_gzip_bufread(path)?;
     let root: Value = serde_json::from_reader(reader)?;
     let mut seen_schema_paths: HashSet<String> = HashSet::new();
     let mut seen_top_cols: HashSet<String> = HashSet::new();

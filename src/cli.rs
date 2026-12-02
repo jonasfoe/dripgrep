@@ -13,6 +13,7 @@ use crate::SearchConfig;
 use crate::credentials::PasswordConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
+use crate::format::archive::parse_byte_size;
 use crate::matcher::MatcherOptions;
 use crate::model::Format;
 use crate::output::{OutputFormat, Printer};
@@ -96,6 +97,22 @@ pub struct Cli {
     #[arg(long)]
     pub no_text: bool,
 
+    /// Search inside compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tzst).
+    #[arg(short = 'z', long = "search-zip")]
+    pub search_zip: bool,
+
+    /// Disable all archive traversal (including uncompressed .tar, Stored .zip, and .mzpeak).
+    #[arg(long = "no-archives")]
+    pub no_archives: bool,
+
+    /// Maximum decompressed/extracted bytes allowed per archive member (e.g. 512M, 1G, or 0 for unlimited).
+    #[arg(long = "max-archive-member-size", value_name = "SIZE")]
+    pub max_archive_member_size: Option<String>,
+
+    /// Maximum nested archive-in-archive recursion depth (default 1).
+    #[arg(long = "max-archive-depth", value_name = "N")]
+    pub max_archive_depth: Option<usize>,
+
     /// Search non-text scalar values (numbers, booleans, dates, VARIANT) in addition to strings.
     #[arg(long)]
     pub all_types: bool,
@@ -124,7 +141,7 @@ pub struct Cli {
     #[arg(long = "password-file", value_name = "FILE")]
     pub password_files: Vec<PathBuf>,
 
-    /// Try common built-in default passwords (including Excel's VelvetSweatshop) after user-supplied rules.
+    /// Try conservative built-in default passwords (Excel's VelvetSweatshop, empty, password, 1234, 123456) after user-supplied rules.
     #[arg(long)]
     pub try_default_passwords: bool,
 }
@@ -142,6 +159,11 @@ impl Cli {
     pub fn try_into_config(self) -> Result<SearchConfig, DripError> {
         let include_types = parse_format_list(&self.include_types)?;
         let exclude_types = parse_format_list(&self.exclude_types)?;
+        let max_archive_member_size = self
+            .max_archive_member_size
+            .as_deref()
+            .map(parse_byte_size)
+            .transpose()?;
         let scope = if self.schema_only {
             SearchScope::schema_only()
         } else if self.values_only {
@@ -183,6 +205,8 @@ impl Cli {
             walk: WalkOptions {
                 respect_gitignore: self.respect_gitignore,
                 no_text: self.no_text,
+                search_zip: self.search_zip,
+                no_archives: self.no_archives,
                 include_types,
                 exclude_types,
                 ..WalkOptions::default()
@@ -193,6 +217,8 @@ impl Cli {
             all_types: self.all_types,
             max_count: self.max_count,
             max_field_depth: self.max_field_depth,
+            max_archive_member_size,
+            max_archive_depth: self.max_archive_depth,
             threads: self.threads,
             passwords: PasswordConfig {
                 rules: self.passwords,

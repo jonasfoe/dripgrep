@@ -1580,7 +1580,7 @@ fn type_list_and_type_filters_with_default_excluded_json() {
     assert!(list_human.status.success());
     let list_text = String::from_utf8(list_human.stdout).unwrap();
     assert!(list_text.contains("parquet: *.parquet"));
-    assert!(list_text.contains("json: *.json, *.json.gz (off by default"));
+    assert!(list_text.contains("json: *.json, *.json.gz, *.json.zst (off by default"));
 
     // 2. Setup mixed directory including .json array, .json.gz object, .csv, and .parquet
     let dir = tempdir().unwrap();
@@ -3395,4 +3395,565 @@ fn encrypted_duckdb_password_supply() {
         assert_eq!(db_summary.warnings, 0);
         assert_eq!(db_summary.total_matches, 1);
     }
+}
+
+fn build_two_rg_parquet_bytes() -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new("email", DataType::Utf8, false)]));
+    let b1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec!["alice@example.org"]))],
+    )
+    .unwrap();
+    let b2 = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec!["bob+email@berlin.de"]))],
+    )
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+    writer.write(&b1).unwrap();
+    writer.flush().unwrap();
+    writer.write(&b2).unwrap();
+    writer.close().unwrap();
+    buf
+}
+
+fn build_sqlite_bytes() -> Vec<u8> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE users (id INTEGER, email TEXT);
+         INSERT INTO users VALUES (1, 'sqlite@berlin.de');",
+    )
+    .unwrap();
+    drop(conn);
+    fs::read(&path).unwrap()
+}
+
+#[cfg(feature = "duckdb")]
+fn build_duckdb_bytes() -> Vec<u8> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.duckdb");
+    let conn = duckdb::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE users (id INTEGER, email VARCHAR);
+         INSERT INTO users VALUES (2, 'duck@berlin.de');",
+    )
+    .unwrap();
+    drop(conn);
+    fs::read(&path).unwrap()
+}
+
+fn add_tar_bytes(builder: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, name, data).unwrap();
+}
+
+fn build_zip_with_options(
+    entries: &[(&str, &[u8], zip::write::SimpleFileOptions)],
+) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        for (name, data, opts) in entries {
+            writer.start_file(*name, *opts).unwrap();
+            std::io::Write::write_all(&mut writer, data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+fn sorted_match_signatures(events: &[SearchEvent]) -> Vec<(PathBuf, Vec<String>, Option<String>, &'static str)> {
+    let mut out: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                path,
+                archive_path,
+                table,
+                kind,
+                ..
+            } => {
+                let k = match kind {
+                    MatchKind::Schema { .. } => "schema",
+                    MatchKind::Value { .. } => "value",
+                    MatchKind::Metadata { .. } => "metadata",
+                };
+                Some((path.clone(), archive_path.clone(), table.clone(), k))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn archive_uncompressed_tar_zip_and_mzpeak_default_on() {
+    let dir = tempdir().unwrap();
+    let two_rg_pq = build_two_rg_parquet_bytes();
+    let xlsx_bytes = build_minimal_xlsx_bytes();
+    let sqlite_bytes = build_sqlite_bytes();
+    #[cfg(feature = "duckdb")]
+    let duckdb_bytes = build_duckdb_bytes();
+
+    // 1. Loose filesystem file + .tar with multi-RG Parquet, CSV, JSONL, XLSX, and a symlink
+    let loose_csv = dir.path().join("loose.csv");
+    fs::write(&loose_csv, "email\nloose@berlin.de\n").unwrap();
+
+    let tar_path = dir.path().join("bundle.tar");
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(&mut builder, "nested/two_rg.parquet", &two_rg_pq);
+        add_tar_bytes(&mut builder, "nested/users.csv", b"id,email\n1,csv@berlin.de\n");
+        add_tar_bytes(&mut builder, "sub/events.jsonl", b"{\"city\":\"berlin\"}\n");
+        add_tar_bytes(&mut builder, "work/book.xlsx", &xlsx_bytes);
+        let mut sym = tar::Header::new_gnu();
+        sym.set_entry_type(tar::EntryType::Symlink);
+        sym.set_size(0);
+        sym.set_mode(0o777);
+        builder
+            .append_link(&mut sym, "nested/symlink.csv", "nested/users.csv")
+            .unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        fs::write(&tar_path, tar_bytes).unwrap();
+    }
+
+    // 2. Stored .zip with SQLite, magic .db, optional DuckDB, and traversal ../escape.csv (skipped)
+    let zip_path = dir.path().join("db_pack.zip");
+    #[cfg_attr(not(feature = "duckdb"), allow(unused_mut))]
+    let mut zip_entries: Vec<(&str, &[u8])> = vec![
+        ("db/users.sqlite", &sqlite_bytes),
+        ("db/magic.db", &sqlite_bytes),
+        ("../escape.csv", b"email\nescape@berlin.de\n"),
+    ];
+    #[cfg(feature = "duckdb")]
+    zip_entries.push(("db/analytics.duckdb", &duckdb_bytes));
+    fs::write(&zip_path, build_stored_zip(&zip_entries)).unwrap();
+
+    // 3. .mzpeak container with mzpeak_index.json metadata + Parquet
+    let mzpeak_path = dir.path().join("dataset.mzpeak");
+    let manifest = br#"{"instrument":"timsTOF","facility":"berlin proteomics core"}"#;
+    fs::write(
+        &mzpeak_path,
+        build_stored_zip(&[
+            ("mzpeak_index.json", manifest),
+            ("spectra/peaks.parquet", &two_rg_pq),
+        ]),
+    )
+    .unwrap();
+
+    // 4. Ignored .jar ZIP disguise (must NOT be traversed)
+    let jar_path = dir.path().join("plugin.jar");
+    fs::write(&jar_path, build_stored_zip(&[("data.csv", b"email\nhidden@berlin.de\n")])).unwrap();
+
+    // Verify exact parity between -j 1 and -j 4 (breadth-first + idle-worker fan-out + ParquetRG fan-out)
+    let mut cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_seq.threads = 1;
+    let mut evs_seq = Vec::new();
+    let sum_seq = search_paths(&cfg_seq, &mut |ev| evs_seq.push(ev)).unwrap();
+
+    let mut cfg_par = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_par.threads = 4;
+    let mut evs_par = Vec::new();
+    let sum_par = search_paths(&cfg_par, &mut |ev| evs_par.push(ev)).unwrap();
+
+    assert_eq!(sum_seq.warnings, 0);
+    assert_eq!(sum_par.warnings, 0);
+    assert_eq!(sum_seq.files_searched, sum_par.files_searched);
+    assert_eq!(sum_seq.total_matches, sum_par.total_matches);
+    assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));
+
+    // Must find loose CSV, .tar members (no symlink), .zip DBs (no ../escape.csv), .mzpeak manifest + parquet, NO .jar
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &loose_csv && archive_path.is_empty()
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &tar_path && archive_path == &vec!["nested/two_rg.parquet".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &tar_path && archive_path == &vec!["nested/users.csv".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &tar_path && archive_path == &vec!["work/book.xlsx".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &zip_path && archive_path == &vec!["db/magic.db".to_owned()]
+    )));
+    #[cfg(feature = "duckdb")]
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &zip_path && archive_path == &vec!["db/analytics.duckdb".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, kind: MatchKind::Metadata { key, .. }, .. }
+            if path == &mzpeak_path
+                && archive_path == &vec!["mzpeak_index.json".to_owned()]
+                && key == "facility"
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &mzpeak_path && archive_path == &vec!["spectra/peaks.parquet".to_owned()]
+    )));
+    assert!(!evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, archive_path, .. }
+            if path == &jar_path || archive_path.iter().any(|seg| seg.contains("escape") || seg.contains("symlink"))
+    )));
+
+    // Verify CLI human output uses `!/` in both --heading and --no-heading
+    let no_heading = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--no-heading", "berlin", "--"])
+        .arg(&tar_path)
+        .output()
+        .expect("run --no-heading");
+    assert!(no_heading.status.success());
+    let no_heading_out = String::from_utf8_lossy(&no_heading.stdout);
+    assert!(no_heading_out.contains("bundle.tar!/nested/users.csv:"));
+
+    let heading = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--heading", "berlin", "--"])
+        .arg(&tar_path)
+        .output()
+        .expect("run --heading");
+    assert!(heading.status.success());
+    let heading_out = String::from_utf8_lossy(&heading.stdout);
+    assert!(heading_out.contains("bundle.tar!/nested/users.csv"));
+}
+
+#[test]
+fn archive_compressed_zip_tar_gz_tar_zst_and_single_file_zst() {
+    let dir = tempdir().unwrap();
+
+    // 1. Single-file .zst streams (enabled by default!)
+    let csv_zst_path = dir.path().join("events.csv.zst");
+    let jsonl_zst_path = dir.path().join("logs.jsonl.zst");
+    {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        std::io::Write::write_all(&mut enc, b"city\nberlin-zst\n").unwrap();
+        fs::write(&csv_zst_path, enc.finish().unwrap()).unwrap();
+
+        let mut enc2 = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        std::io::Write::write_all(&mut enc2, b"{\"msg\":\"berlin-jsonl-zst\"}\n").unwrap();
+        fs::write(&jsonl_zst_path, enc2.finish().unwrap()).unwrap();
+    }
+
+    // 2. Compressed ZIP with Deflate + Zstd entries
+    let compressed_zip = dir.path().join("compressed.zip");
+    let deflate_opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let zstd_opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Zstd);
+    fs::write(
+        &compressed_zip,
+        build_zip_with_options(&[
+            ("a/deflated.csv", b"city\nberlin-deflate\n", deflate_opt),
+            ("b/zstd.csv", b"city\nberlin-zipzstd\n", zstd_opt),
+            ("c/two_rg.parquet", &build_two_rg_parquet_bytes(), zstd_opt),
+        ]),
+    )
+    .unwrap();
+
+    // 3. .tar.gz / .tgz / .tar.zst (with inner .csv.gz)
+    let mut inner_gz = Vec::new();
+    {
+        let mut gz = flate2::write::GzEncoder::new(&mut inner_gz, flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, b"city\nberlin-inner-gz\n").unwrap();
+        gz.finish().unwrap();
+    }
+
+    let tar_gz_path = dir.path().join("logs.tgz");
+    let tar_zst_path = dir.path().join("dump.tar.zst");
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(&mut builder, "inner/compressed.csv.gz", &inner_gz);
+        add_tar_bytes(&mut builder, "inner/raw.csv", b"city\nberlin-targz\n");
+        let raw_tar = builder.into_inner().unwrap();
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &raw_tar).unwrap();
+        fs::write(&tar_gz_path, gz.finish().unwrap()).unwrap();
+
+        let mut zst = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        std::io::Write::write_all(&mut zst, &raw_tar).unwrap();
+        fs::write(&tar_zst_path, zst.finish().unwrap()).unwrap();
+    }
+
+    // Default directory scan: scans .csv.zst + .jsonl.zst, skips compressed archives, warns CompressedArchiveSkipped on compressed.zip
+    let default_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let default_evs = collect_events(&default_cfg);
+    assert!(default_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Csv, .. } if path == &csv_zst_path
+    )));
+    assert!(default_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, format: Format::Jsonl, .. } if path == &jsonl_zst_path
+    )));
+    assert!(default_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            path,
+            code: Some(WarningCode::CompressedArchiveSkipped),
+            ..
+        } if path == &compressed_zip
+    )));
+    assert!(!default_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Begin { path, .. } if path == &tar_gz_path || path == &tar_zst_path || path == &compressed_zip
+    )));
+
+    // `-z` (`search_zip: true`): scans everything, with exact -j 1 vs -j 4 parity
+    let mut z_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    z_seq.walk.search_zip = true;
+    z_seq.threads = 1;
+    let evs_z_seq = collect_events(&z_seq);
+
+    let mut z_par = z_seq.clone();
+    z_par.threads = 4;
+    let mut evs_z_par = Vec::new();
+    let sum_z_par = search_paths(&z_par, &mut |ev| evs_z_par.push(ev)).unwrap();
+
+    assert_eq!(sum_z_par.warnings, 0);
+    assert_eq!(sorted_match_signatures(&evs_z_seq), sorted_match_signatures(&evs_z_par));
+    assert_eq!(sum_z_par.total_matches, 9); // 2 single .zst + 3 zip + 2 tgz + 2 tar.zst
+
+    // Explicit compressed archive path auto-enables -z even without search_zip=true
+    let explicit_cfg = SearchConfig::new("berlin", vec![tar_gz_path.clone()]);
+    let explicit_evs = collect_events(&explicit_cfg);
+    assert_eq!(
+        explicit_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        2
+    );
+
+    // `--no-archives` skips even uncompressed archives and compressed explicit archives, leaving single-file .zst active
+    let mut no_arch_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    no_arch_cfg.walk.search_zip = true;
+    no_arch_cfg.walk.no_archives = true;
+    let no_arch_evs = collect_events(&no_arch_cfg);
+    assert_eq!(
+        no_arch_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn archive_encrypted_zip_and_nested_encrypted_xlsx() {
+    let dir = tempdir().unwrap();
+    let zip_path = dir.path().join("vault.zip");
+
+    let enc_xlsx = msoffice_crypto::encrypt_ooxml(&build_minimal_xlsx_bytes(), "xlsx_pw").unwrap();
+    let aes_opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .with_aes_encryption(zip::AesMode::Aes256, "zip_pw");
+    fs::write(
+        &zip_path,
+        build_zip_with_options(&[
+            ("one.csv", b"email\nfirst@berlin.de\n", aes_opts),
+            ("two.csv", b"email\nsecond@berlin.de\n", aes_opts),
+            ("three.xlsx", &enc_xlsx, aes_opts),
+        ]),
+    )
+    .unwrap();
+
+    // 1. Without passwords (with -z or explicit file path): emits WarningCode::Encrypted for all 3 entries
+    let mut no_pw_cfg = SearchConfig::new("berlin", vec![zip_path.clone()]);
+    no_pw_cfg.threads = 4;
+    let mut no_pw_evs = Vec::new();
+    let no_pw_sum = search_paths(&no_pw_cfg, &mut |ev| no_pw_evs.push(ev)).unwrap();
+    assert_eq!(no_pw_sum.total_matches, 0);
+    assert_eq!(no_pw_sum.warnings, 3);
+    assert!(no_pw_evs.iter().all(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            code: Some(WarningCode::Encrypted),
+            ..
+        } | SearchEvent::Begin { .. }
+    )));
+
+    // 2. Supplying separate rules for ZIP and inner XLSX decrypts all 3 across -j 1 and -j 4
+    for threads in [1usize, 4] {
+        let mut cfg = SearchConfig::new("berlin", vec![zip_path.clone()]);
+        cfg.threads = threads;
+        cfg.passwords = PasswordConfig {
+            rules: vec![
+                "*vault.zip:zip_pw".to_owned(),
+                "*three.xlsx:xlsx_pw".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let mut evs = Vec::new();
+        let sum = search_paths(&cfg, &mut |ev| evs.push(ev)).unwrap();
+        assert_eq!(sum.warnings, 0, "threads={threads}");
+        assert_eq!(sum.total_matches, 3, "threads={threads}");
+        assert_eq!(sum.files_searched, 3, "threads={threads}");
+    }
+}
+
+#[test]
+fn archive_guardrails_size_depth_filters_and_no_text() {
+    let dir = tempdir().unwrap();
+
+    // 1. Member size limit: compressed big.csv (> 200 bytes) fails MemberTooLarge when max_archive_member_size=100,
+    //    while zero-copy Stored Parquet (> 200 bytes) remains exempt.
+    let size_zip = dir.path().join("size_guard.zip");
+    let big_csv = format!("email\n{}\n", "berlin-padding-".repeat(25));
+    let two_rg_pq = build_two_rg_parquet_bytes();
+    assert!(two_rg_pq.len() > 200);
+    let stored_opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    let deflate_opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    fs::write(
+        &size_zip,
+        build_zip_with_options(&[
+            ("big.csv", big_csv.as_bytes(), deflate_opt),
+            ("zero_copy.parquet", &two_rg_pq, stored_opt),
+        ]),
+    )
+    .unwrap();
+
+    let mut size_cfg = SearchConfig::new("berlin", vec![size_zip.clone()]);
+    size_cfg.walk.search_zip = true;
+    size_cfg.max_archive_member_size = Some(100);
+    let size_evs = collect_events(&size_cfg);
+    assert!(size_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            archive_path,
+            code: Some(WarningCode::MemberTooLarge),
+            ..
+        } if archive_path == &vec!["big.csv".to_owned()]
+    )));
+    assert!(size_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match {
+            archive_path,
+            ..
+        } if archive_path == &vec!["zero_copy.parquet".to_owned()]
+    )));
+
+    // 2. Depth cap: outer.tar -> inner.zip -> deep.csv + outer.tar -> inner.csv.gz
+    let outer_tar = dir.path().join("outer.tar");
+    let inner_zip = build_stored_zip(&[("deep.csv", b"city\nberlin-deep\n")]);
+    let mut inner_gz = Vec::new();
+    {
+        let mut gz = flate2::write::GzEncoder::new(&mut inner_gz, flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, b"city\nberlin-gz\n").unwrap();
+        gz.finish().unwrap();
+    }
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(&mut builder, "inner.zip", &inner_zip);
+        add_tar_bytes(&mut builder, "inner.csv.gz", &inner_gz);
+        add_tar_bytes(&mut builder, "top.parquet", &two_rg_pq);
+        fs::write(&outer_tar, builder.into_inner().unwrap()).unwrap();
+    }
+
+    // Default depth (1): scans inner.zip!/deep.csv, inner.csv.gz, and top.parquet
+    let depth_default_cfg = SearchConfig::new("berlin", vec![outer_tar.clone()]);
+    let depth_default_evs = collect_events(&depth_default_cfg);
+    assert_eq!(
+        depth_default_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        3
+    );
+
+    // Depth 0: emits WarningCode::ArchiveDepthExceeded for inner.zip, but inner.csv.gz still scans!
+    let mut depth0_cfg = SearchConfig::new("berlin", vec![outer_tar.clone()]);
+    depth0_cfg.max_archive_depth = Some(0);
+    let depth0_evs = collect_events(&depth0_cfg);
+    assert!(depth0_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            archive_path,
+            code: Some(WarningCode::ArchiveDepthExceeded),
+            ..
+        } if archive_path == &vec!["inner.zip".to_owned()]
+    )));
+    assert!(depth0_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. } if archive_path == &vec!["inner.csv.gz".to_owned()]
+    )));
+
+    // 3. `--no-text` skips archived CSV/CSV.GZ while keeping archived Parquet
+    let mut no_text_cfg = SearchConfig::new("berlin", vec![outer_tar.clone()]);
+    no_text_cfg.walk.no_text = true;
+    let no_text_evs = collect_events(&no_text_cfg);
+    assert_eq!(
+        no_text_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        1
+    );
+    assert!(no_text_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. } if archive_path == &vec!["top.parquet".to_owned()]
+    )));
+
+    // 4. `-t parquet` filters inside archives; `-m 1` applies per member
+    let multi_hit_tar = dir.path().join("max_count.tar");
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(
+            &mut builder,
+            "a.csv",
+            b"email\nhit1@berlin.de\nhit2@berlin.de\n",
+        );
+        add_tar_bytes(
+            &mut builder,
+            "b.csv",
+            b"email\nhit3@berlin.de\nhit4@berlin.de\n",
+        );
+        fs::write(&multi_hit_tar, builder.into_inner().unwrap()).unwrap();
+    }
+    let mut m1_cfg = SearchConfig::new("berlin", vec![multi_hit_tar]);
+    m1_cfg.max_count = Some(1);
+    let m1_evs = collect_events(&m1_cfg);
+    assert_eq!(
+        m1_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        2
+    );
+
+    let mut tp_cfg = SearchConfig::new("berlin", vec![outer_tar]);
+    tp_cfg.walk.include_types = vec![Format::Parquet];
+    let tp_evs = collect_events(&tp_cfg);
+    assert_eq!(
+        tp_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { .. }))
+            .count(),
+        1
+    );
 }

@@ -79,4 +79,7 @@ Apache Arrow®, Apache Parquet®, and Apache® are registered trademarks or trad
 * **`flate2`** — MIT OR Apache-2.0 (https://github.com/rust-lang/flate2-rs)
 * **`regex`** — MIT OR Apache-2.0 (https://github.com/rust-lang/regex)
 * **`serde` / `serde_json`** — MIT OR Apache-2.0 (https://github.com/serde-rs/serde)
+* **`tar`** — MIT OR Apache-2.0 (https://github.com/alexcrichton/tar-rs)
 * **`thiserror`** — MIT OR Apache-2.0 (https://github.com/dtolnay/thiserror)
+* **`zip`** — MIT (https://github.com/zip-rs/zip2)
+* **`zstd`** — MIT (https://github.com/gyscos/zstd-rs)

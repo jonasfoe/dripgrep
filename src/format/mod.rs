@@ -8,6 +8,7 @@
 //! 4. **Limits & cancellation:** enforce `opts.max_count` across schema + metadata + value matches, poll `cancel` frequently, and maintain strict `-j 1` vs `-j N` parity without event interleaving.
 //! 5. **Non-fatal errors & `--no-text`:** surface per-file corruption via `Err(DripError::...)` so the caller emits `SearchEvent::Warning`, and wire `Format::is_text_format` in `model.rs` if applicable.
 
+pub mod archive;
 pub mod arrow_ipc;
 pub mod container;
 pub mod delimited;
@@ -20,7 +21,7 @@ pub mod xlsx;
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +32,7 @@ use flate2::read::MultiGzDecoder;
 use crate::credentials::{CredentialTarget, PasswordStore};
 use crate::error::DripError;
 use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
-use crate::model::{FileStats, Format, SearchEvent, WarningCode, is_gzip_path};
+use crate::model::{FileStats, Format, SearchEvent, WarningCode, is_gzip_path, is_zstd_path};
 use crate::text::{NestedPlan, column_allowed, contains_printable_type, contains_text_type};
 
 /// Default safety cap for descending into nested struct/list/map/JSON structures.
@@ -148,8 +149,9 @@ pub fn search_file(
     search_file_cancellable(path, format, &query, opts, &never_cancel, sink)
 }
 
-/// Open `path` as a buffered reader, wrapping in [`MultiGzDecoder`] when the extension is `.gz`.
-pub(crate) fn open_maybe_gzip_bufread(path: &Path) -> Result<Box<dyn BufRead>, DripError> {
+/// Open `path` as a buffered reader, wrapping in [`MultiGzDecoder`] or `zstd` decoder
+/// when the extension is `.gz` or `.zst`.
+pub(crate) fn open_maybe_compressed_bufread(path: &Path) -> Result<Box<dyn BufRead>, DripError> {
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     if is_gzip_path(path) {
@@ -157,8 +159,30 @@ pub(crate) fn open_maybe_gzip_bufread(path: &Path) -> Result<Box<dyn BufRead>, D
             64 * 1024,
             MultiGzDecoder::new(reader),
         )))
+    } else if is_zstd_path(path) {
+        let decoder = zstd::stream::read::Decoder::new(reader)?;
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, decoder)))
     } else {
         Ok(Box::new(reader))
+    }
+}
+
+/// Wrap an archive member stream in a gzip or zstd decoder when `member_name` ends with `.gz` or `.zst`.
+pub(crate) fn wrap_member_stream_bufread<'a, R: Read + 'a>(
+    member_name: &str,
+    reader: R,
+) -> Result<Box<dyn BufRead + 'a>, DripError> {
+    let lower = member_name.to_ascii_lowercase();
+    if lower.ends_with(".gz") {
+        Ok(Box::new(BufReader::with_capacity(
+            64 * 1024,
+            MultiGzDecoder::new(reader),
+        )))
+    } else if lower.ends_with(".zst") {
+        let decoder = zstd::stream::read::Decoder::new(reader)?;
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, decoder)))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, reader)))
     }
 }
 

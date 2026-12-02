@@ -70,6 +70,93 @@ impl FileSlice {
     }
 }
 
+/// Bounded `Read + Seek` view into `[offset, offset + len)` of a backing file.
+pub struct FileSliceCursor {
+    file: File,
+    offset: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl FileSliceCursor {
+    /// Open `path` and wrap `[range.offset, range.offset + range.len)` as a `Read + Seek` cursor.
+    pub fn open(path: &Path, range: ByteRange) -> Result<Self, DripError> {
+        let file = File::open(path)?;
+        Self::from_file(file, range)
+    }
+
+    /// Wrap an already-opened [`File`] at `[range.offset, range.offset + range.len)`.
+    pub fn from_file(file: File, range: ByteRange) -> Result<Self, DripError> {
+        let end = range.offset.checked_add(range.len).ok_or_else(|| {
+            DripError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container slice range overflows u64",
+            ))
+        })?;
+        let file_len = file.metadata()?.len();
+        if end > file_len {
+            return Err(DripError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "container slice [{}..{}) exceeds file length {}",
+                    range.offset, end, file_len
+                ),
+            )));
+        }
+        Ok(Self {
+            file,
+            offset: range.offset,
+            len: range.len,
+            pos: 0,
+        })
+    }
+
+    /// Try to clone the underlying file handle for independent reading at position `0`.
+    pub fn try_clone_reset(&self) -> Result<Self, DripError> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            offset: self.offset,
+            len: self.len,
+            pos: 0,
+        })
+    }
+}
+
+impl Read for FileSliceCursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        self.file.seek(SeekFrom::Start(self.offset + self.pos))?;
+        let to_read = buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let n = (&self.file).take(remaining).read(&mut buf[..to_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for FileSliceCursor {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match pos {
+            SeekFrom::Start(off) => i128::from(off),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        let next = u64::try_from(target).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek position overflows u64")
+        })?;
+        self.pos = next;
+        Ok(self.pos)
+    }
+}
+
 impl Length for FileSlice {
     fn len(&self) -> u64 {
         self.len
@@ -219,5 +306,34 @@ mod tests {
         assert!(slice.get_bytes(0, 6).is_err());
         assert!(slice.get_bytes(4, 2).is_err());
         assert!(slice.get_read(6).is_err());
+    }
+
+    #[test]
+    fn file_slice_cursor_seeks_and_clamps_strictly() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(b"HEAD__0123456789__TAIL").unwrap();
+        tmp.flush().unwrap();
+
+        let mut cursor =
+            FileSliceCursor::open(tmp.path(), ByteRange { offset: 6, len: 10 }).unwrap();
+        let mut buf = [0u8; 4];
+        cursor.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"0123");
+
+        assert_eq!(cursor.seek(SeekFrom::End(-3)).unwrap(), 7);
+        let mut tail = String::new();
+        cursor.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "789");
+
+        assert_eq!(cursor.seek(SeekFrom::Start(2)).unwrap(), 2);
+        assert_eq!(cursor.seek(SeekFrom::Current(3)).unwrap(), 5);
+        let mut mid = [0u8; 2];
+        cursor.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid, b"56");
+
+        assert!(cursor.seek(SeekFrom::Start(0)).is_ok());
+        assert!(cursor.seek(SeekFrom::Current(-1)).is_err());
+        assert_eq!(cursor.seek(SeekFrom::Start(100)).unwrap(), 100);
+        assert_eq!(cursor.read(&mut buf).unwrap(), 0);
     }
 }

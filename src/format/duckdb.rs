@@ -183,19 +183,21 @@ fn is_duckdb_encrypted_error(err: &duckdb::Error) -> bool {
 }
 
 fn open_encrypted_duckdb(
-    path: &Path,
+    disk_path: &Path,
+    logical_path: &Path,
     archive_path: &[String],
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
 ) -> Result<Option<Connection>, DripError> {
-    let candidates = opts.password_candidates(CredentialTarget::archive_member(path, archive_path));
+    let candidates =
+        opts.password_candidates(CredentialTarget::archive_member(logical_path, archive_path));
     if candidates.is_empty() {
         return Err(DripError::Encrypted(
             "encrypted DuckDB database requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
         ));
     }
 
-    let escaped_path = escape_sql_literal(&path.to_string_lossy());
+    let escaped_path = escape_sql_literal(&disk_path.to_string_lossy());
     for pw in &candidates {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
@@ -228,7 +230,8 @@ fn open_encrypted_duckdb(
 }
 
 fn open_duckdb_connection(
-    path: &Path,
+    disk_path: &Path,
+    logical_path: &Path,
     archive_path: &[String],
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
@@ -237,14 +240,14 @@ fn open_duckdb_connection(
         .access_mode(AccessMode::ReadOnly)?
         .threads(1)?
         .enable_autoload_extension(false)?;
-    match Connection::open_with_flags(path, config) {
+    match Connection::open_with_flags(disk_path, config) {
         Ok(conn) => {
             let _ = conn.execute_batch("SET enable_external_access = false;");
             Ok(Some(conn))
         }
         Err(open_err) => {
             if is_duckdb_encrypted_error(&open_err) {
-                open_encrypted_duckdb(path, archive_path, opts, cancel)
+                open_encrypted_duckdb(disk_path, logical_path, archive_path, opts, cancel)
             } else {
                 Err(DripError::DuckDb(open_err))
             }
@@ -260,12 +263,14 @@ pub(crate) fn search_duckdb_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
-    search_duckdb_path(path, &[], query, opts, cancel, sink)
+    search_duckdb_file(path, path, &[], query, opts, cancel, sink)
 }
 
-/// Search a DuckDB database file on disk using `archive_path` for credential resolution.
-pub(crate) fn search_duckdb_path(
-    path: &Path,
+/// Search a DuckDB database at `disk_path` while using `logical_path` + `archive_path`
+/// for credential lookup and emitted event paths.
+pub(crate) fn search_duckdb_file(
+    disk_path: &Path,
+    logical_path: &Path,
     archive_path: &[String],
     query: &SearchQuery,
     opts: &FileSearchOptions,
@@ -276,7 +281,9 @@ pub(crate) fn search_duckdb_path(
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let Some(conn) = open_duckdb_connection(path, archive_path, opts, cancel)? else {
+    let Some(conn) =
+        open_duckdb_connection(disk_path, logical_path, archive_path, opts, cancel)?
+    else {
         return Ok(FileStats::default());
     };
 
@@ -345,7 +352,7 @@ pub(crate) fn search_duckdb_path(
         match query {
             SearchQuery::Pattern(matcher) => {
                 search_duckdb_table_pattern(
-                    path,
+                    logical_path,
                     &conn,
                     &table_label,
                     &qualified_table,
@@ -366,7 +373,7 @@ pub(crate) fn search_duckdb_path(
                     continue;
                 }
                 search_duckdb_table_where(
-                    path,
+                    logical_path,
                     &conn,
                     &table_label,
                     &qualified_table,
@@ -386,7 +393,7 @@ pub(crate) fn search_duckdb_path(
     }
 
     if depth_truncated && opts.warn_on_depth_truncation() {
-        sink(FileSearchOptions::depth_truncation_warning(path));
+        sink(FileSearchOptions::depth_truncation_warning(logical_path));
     }
 
     Ok(stats)

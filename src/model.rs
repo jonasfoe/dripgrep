@@ -65,7 +65,7 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         id: "csv",
         label: "CSV",
         aliases: &[],
-        extensions: &[".csv", ".csv.gz"],
+        extensions: &[".csv", ".csv.gz", ".csv.zst"],
         has_plain_text: true,
         default_enabled: true,
     },
@@ -73,7 +73,7 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         id: "tsv",
         label: "TSV",
         aliases: &[],
-        extensions: &[".tsv", ".tsv.gz"],
+        extensions: &[".tsv", ".tsv.gz", ".tsv.zst"],
         has_plain_text: true,
         default_enabled: true,
     },
@@ -81,7 +81,14 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         id: "jsonl",
         label: "JSONL",
         aliases: &["ndjson"],
-        extensions: &[".jsonl", ".ndjson", ".jsonl.gz", ".ndjson.gz"],
+        extensions: &[
+            ".jsonl",
+            ".ndjson",
+            ".jsonl.gz",
+            ".ndjson.gz",
+            ".jsonl.zst",
+            ".ndjson.zst",
+        ],
         has_plain_text: true,
         default_enabled: true,
     },
@@ -89,7 +96,7 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         id: "json",
         label: "JSON",
         aliases: &[],
-        extensions: &[".json", ".json.gz"],
+        extensions: &[".json", ".json.gz", ".json.zst"],
         has_plain_text: true,
         default_enabled: false,
     },
@@ -147,6 +154,73 @@ pub fn is_gzip_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
 }
 
+/// Return `true` if `path` ends with a `.zst` extension (case-insensitive).
+pub fn is_zstd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
+}
+
+/// Supported archive and container file types for systematic archive traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArchiveKind {
+    Tar,
+    Zip,
+    MzPeak,
+    TarGz,
+    TarZst,
+}
+
+impl ArchiveKind {
+    /// Infer an archive container kind from a filename or member path (case-insensitive).
+    ///
+    /// Non-data ZIP disguises (`.jar`, `.whl`, `.vsix`, `.docx`, `.pptx`, `.apk`, `.epub`, `.xlsx`)
+    /// are excluded and return `None`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let lower = Path::new(name)
+            .file_name()?
+            .to_str()?
+            .to_ascii_lowercase();
+        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            Some(Self::TarGz)
+        } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+            Some(Self::TarZst)
+        } else if lower.ends_with(".tar") {
+            Some(Self::Tar)
+        } else if lower.ends_with(".zip") {
+            Some(Self::Zip)
+        } else if lower.ends_with(".mzpeak") {
+            Some(Self::MzPeak)
+        } else {
+            None
+        }
+    }
+
+    /// Infer an archive container kind from a filesystem path.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
+        Self::from_name(name)
+    }
+
+    /// Return `true` when the entire archive stream itself is compressed (requiring `-z` in walks).
+    pub fn is_compressed_container(self) -> bool {
+        matches!(self, Self::TarGz | Self::TarZst)
+    }
+}
+
+/// Sniff a `.db` header buffer for SQLite or DuckDB magic bytes.
+pub fn format_from_db_magic(header: &[u8]) -> Option<Format> {
+    if header.len() >= SQLITE_MAGIC.len() && &header[..SQLITE_MAGIC.len()] == SQLITE_MAGIC {
+        Some(Format::Sqlite)
+    } else {
+        #[cfg(feature = "duckdb")]
+        if header.len() >= 12 && &header[8..12] == b"DUCK" {
+            return Some(Format::DuckDb);
+        }
+        None
+    }
+}
+
 impl Format {
     /// Return metadata specs for all formats supported by `dripgrep`.
     pub fn all_specs() -> &'static [FormatSpec] {
@@ -181,12 +255,15 @@ impl Format {
         }
     }
 
-    /// Infer a supported format from a file path's extension (case-insensitive),
-    /// including gzipped `.csv.gz`, `.tsv.gz`, `.jsonl.gz`, `.ndjson.gz`, `.json.gz`,
-    /// `.xlsx` workbooks, and magic-byte sniffed `.db` SQLite/DuckDB databases.
-    pub fn from_path(path: &Path) -> Option<Self> {
-        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-        if let Some(stem) = name.strip_suffix(".gz") {
+    /// Infer a supported format from a member or file name (case-insensitive),
+    /// excluding ambiguous `.db` files (which require header sniffing via
+    /// [`Format::from_member_name_with_magic`] or [`Format::from_path`]).
+    pub fn from_member_name(name: &str) -> Option<Self> {
+        let base = Path::new(name).file_name()?.to_str()?.to_ascii_lowercase();
+        if let Some(stem) = base
+            .strip_suffix(".gz")
+            .or_else(|| base.strip_suffix(".zst"))
+        {
             let ext = stem.rsplit('.').next()?;
             if stem == ext {
                 return None;
@@ -200,8 +277,8 @@ impl Format {
             };
         }
 
-        let ext = name.rsplit('.').next()?;
-        if name == ext {
+        let ext = base.rsplit('.').next()?;
+        if base == ext {
             return None;
         }
         match ext {
@@ -215,19 +292,35 @@ impl Format {
             "xlsx" => Some(Self::Xlsx),
             #[cfg(feature = "duckdb")]
             "duckdb" | "ddb" => Some(Self::DuckDb),
-            "db" => {
-                if has_sqlite_magic(path) {
-                    Some(Self::Sqlite)
-                } else {
-                    #[cfg(feature = "duckdb")]
-                    if has_duckdb_magic(path) {
-                        return Some(Self::DuckDb);
-                    }
-                    None
-                }
-            }
             _ => None,
         }
+    }
+
+    /// Infer a supported format from an archive member name, using `header` magic bytes for `.db`.
+    pub fn from_member_name_with_magic(name: &str, header: &[u8]) -> Option<Self> {
+        let base = Path::new(name).file_name()?.to_str()?.to_ascii_lowercase();
+        if base.ends_with(".db") {
+            return format_from_db_magic(header);
+        }
+        Self::from_member_name(name)
+    }
+
+    /// Infer a supported format from a file path's extension (case-insensitive),
+    /// including `.gz` / `.zst` compressed text streams (`.csv.gz`, `.csv.zst`, …),
+    /// `.xlsx` workbooks, and magic-byte sniffed `.db` SQLite/DuckDB databases.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        if name.ends_with(".db") {
+            if has_sqlite_magic(path) {
+                return Some(Self::Sqlite);
+            }
+            #[cfg(feature = "duckdb")]
+            if has_duckdb_magic(path) {
+                return Some(Self::DuckDb);
+            }
+            return None;
+        }
+        Self::from_member_name(&name)
     }
 
     /// Return the scheduler resource class for this format.

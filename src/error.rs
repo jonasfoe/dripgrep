@@ -71,6 +71,22 @@ pub enum DripError {
     /// File or archive is encrypted and requires a password (or no supplied password matched).
     #[error("{0}")]
     Encrypted(String),
+
+    /// Invalid CLI flag or configuration value.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// Archive member exceeded `--max-archive-member-size`.
+    #[error("{0}")]
+    MemberTooLarge(String),
+
+    /// Nested archive exceeded `--max-archive-depth`.
+    #[error("{0}")]
+    ArchiveDepthExceeded(String),
+
+    /// Error reading or decoding an archive container.
+    #[error("Archive error: {0}")]
+    Archive(String),
 }
 
 impl DripError {
@@ -108,15 +124,19 @@ impl DripError {
             | Self::Arrow(_)
             | Self::Csv(_)
             | Self::Json(_)
-            | Self::Xlsx(_) => Some(WarningCode::Corrupt),
+            | Self::Xlsx(_)
+            | Self::Archive(_) => Some(WarningCode::Corrupt),
             Self::Io(err)
                 if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
             {
                 Some(WarningCode::Corrupt)
             }
             Self::Encrypted(_) => Some(WarningCode::Encrypted),
+            Self::MemberTooLarge(_) => Some(WarningCode::MemberTooLarge),
+            Self::ArchiveDepthExceeded(_) => Some(WarningCode::ArchiveDepthExceeded),
             Self::Regex(_)
             | Self::InvalidWhere(_)
+            | Self::InvalidArgument(_)
             | Self::Glob(_)
             | Self::Io(_)
             | Self::UnsupportedFormat(_)

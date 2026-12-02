@@ -1,15 +1,16 @@
-//! Streaming CSV/TSV (and gzipped `.csv.gz` / `.tsv.gz`) search adapter.
+//! Streaming CSV/TSV (plain, `.gz`, and `.zst`) search adapter.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::DripError;
-use crate::format::{FileSearchOptions, open_maybe_gzip_bufread};
+use crate::format::{FileSearchOptions, open_maybe_compressed_bufread};
 use crate::matcher::{FieldPredicate, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
 
-/// Search a CSV or TSV file (plain or `.gz`) sequentially using buffered streaming.
+/// Search a CSV or TSV file (plain, `.gz`, or `.zst`) sequentially using buffered streaming.
 pub(crate) fn search_delimited_cancellable(
     path: &Path,
     delimiter: u8,
@@ -18,8 +19,21 @@ pub(crate) fn search_delimited_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let reader = open_maybe_compressed_bufread(path)?;
+    search_delimited_reader(path, reader, delimiter, query, opts, cancel, sink)
+}
+
+/// Search any delimited `Read` stream using `path` for emitted coordinates.
+pub(crate) fn search_delimited_reader<R: Read>(
+    path: &Path,
+    reader: R,
+    delimiter: u8,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
-    let reader = open_maybe_gzip_bufread(path)?;
     let mut csv_reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(true)

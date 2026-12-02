@@ -30,9 +30,9 @@ If opening or parsing a file fails fatally, `begin` is followed directly by a `w
 | `"locked"` | Active | Database file is locked or busy (e.g., open writer lock on `.duckdb` / `.sqlite`) |
 | `"corrupt"` | Active | File or archive is unreadable, truncated, or corrupt |
 | `"encrypted"` | Active | File or archive is encrypted and requires a password (or supplied passwords failed) |
-| `"compressed_archive_skipped"` | Reserved | Archive contained supported compressed data members skipped in default uncompressed mode |
-| `"member_too_large"` | Reserved | Archive member exceeded the configured member-size safety cap |
-| `"archive_depth_exceeded"` | Reserved | Nested archive exceeded the configured archive recursion depth cap |
+| `"compressed_archive_skipped"` | Active | Archive contained supported compressed data members skipped in default uncompressed mode |
+| `"member_too_large"` | Active | Archive member exceeded the configured member-size safety cap (`--max-archive-member-size`) |
+| `"archive_depth_exceeded"` | Active | Nested archive exceeded the configured archive recursion depth cap (`--max-archive-depth`) |
 
 ---
 
@@ -128,12 +128,12 @@ Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}
 | `duckdb` | `"table"` (`main`) / `"schema.table"` | Yes (`STRUCT`, `LIST`, `ARRAY`, `MAP`) | Table names (`key: "table"`) | `VARIANT` scanned via SQL `CAST(... AS VARCHAR)` + `variant_typeof`; nested Arrow columns containing unsupported inner DuckDB types (e.g., `DECIMAL`/`UUID` inside `STRUCT`) fall back gracefully |
 | `sqlite` | `"table"` | No (flat SQL columns) | Table names (`key: "table"`) | Automatic `?mode=ro&immutable=1` fallback on busy locks |
 | `xlsx` | `"sheet"` | No (flat sheet cells) | Sheet names (`key: "sheet"`) | Pure-Rust `calamine` |
-| `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
-| `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
-| `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
+| `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` and `.zst` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
+| `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` and `.zst` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
+| `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); supports `.gz` and `.zst` streams; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
 | *Upcoming (`hdf5`, `zarr`)* | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`) | Format-dependent | Attributes / group metadata | Reserved intra-file hierarchy conventions per §5 and §9 |
 
-Note: `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz` streams and archived copies, searching binary formats only.
+Note: `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only.
 
 ---
 
