@@ -29,7 +29,7 @@ arrow-cast = "60"
 arrow-ipc = "60"
 arrow-schema = "60"
 bytes = "1"
-calamine = "0.38"
+calamine = "0.39"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"], optional = true }
