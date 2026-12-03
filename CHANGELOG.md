@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
+### Fixed
+- **Bundled SQLite security update (`CVE-2026-119375` / `RUSTSEC-2026-0459`):** Upgraded `rusqlite` to `0.43.0` (`libsqlite3-sys` `0.40.0`) to patch the medium-severity vulnerability in bundled C SQLite.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
