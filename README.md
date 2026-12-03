@@ -213,6 +213,10 @@ Use `dripgrep` directly inside VS Code, VSCodium, or Cursor with the companion e
 - Opt-in `--binary-as-utf8` flag for raw `Binary` columns
 - Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
 
+## Code Signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for scope, build provenance, team roles, and privacy details.
+
 ## AI-Native Development
 
 This project is built using an **AI-native workflow**: AI coding agents write a large share of the implementation, while architecture, design decisions, review, and automated verification are human-directed. Every change is still expected to meet normal engineering standards — clean architecture, strict typing, tests, and real verification against actual data files.

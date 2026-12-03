@@ -9,7 +9,7 @@ repository = "https://github.com/jonasfoe/dripgrep"
 readme = "README.md"
 keywords = ["search", "parquet", "arrow", "duckdb", "cli"]
 categories = ["command-line-utilities", "database"]
-exclude = [".github/*", "assets/*", "pyproject.toml"]
+exclude = [".github/*", "assets/*", "pyproject.toml", "scripts/*"]
 
 [lib]
 name = "dripgrep"
@@ -49,6 +49,15 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2", "
 zstd = "0.14"
 
 [dev-dependencies]
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[package.metadata.winresource]
+OriginalFilename = "dripgrep.exe"
+ProductName = "dripgrep"
+FileDescription = "ripgrep-class search for structured columnar data"
+LegalCopyright = "Copyright (c) 2026 Jonas / dripgrep contributors"
 
 [package.metadata.docs.rs]
 no-default-features = true
