@@ -30,6 +30,10 @@ pub enum DripError {
     #[error("Parquet error: {0}")]
     Parquet(#[from] parquet::errors::ParquetError),
 
+    /// Error reading or decoding a Vortex file.
+    #[error("Vortex error: {0}")]
+    Vortex(String),
+
     /// Error reading or decoding an Apache Arrow stream or batch.
     #[error("Arrow error: {0}")]
     Arrow(#[from] arrow_schema::ArrowError),
@@ -121,6 +125,7 @@ impl DripError {
             #[cfg(not(feature = "duckdb"))]
             Self::DuckDb(_) => None,
             Self::Parquet(_)
+            | Self::Vortex(_)
             | Self::Arrow(_)
             | Self::Csv(_)
             | Self::Json(_)

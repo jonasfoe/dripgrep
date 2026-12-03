@@ -68,6 +68,16 @@ impl FileSlice {
             len: self.len,
         }
     }
+
+    pub(crate) fn into_parts(self) -> (File, ByteRange) {
+        (
+            self.file,
+            ByteRange {
+                offset: self.offset,
+                len: self.len,
+            },
+        )
+    }
 }
 
 /// Bounded `Read + Seek` view into `[offset, offset + len)` of a backing file.

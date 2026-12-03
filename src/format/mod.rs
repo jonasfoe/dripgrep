@@ -17,6 +17,7 @@ pub mod duckdb;
 pub mod jsonl;
 pub mod parquet;
 pub mod sqlite;
+pub mod vortex;
 pub mod xlsx;
 
 use std::borrow::Cow;
@@ -196,6 +197,7 @@ pub(crate) fn search_file_cancellable(
 ) -> Result<FileStats, DripError> {
     match format {
         Format::Parquet => parquet::search_parquet_cancellable(path, query, opts, cancel, sink),
+        Format::Vortex => vortex::search_vortex_cancellable(path, query, opts, cancel, sink),
         Format::ArrowIpc => {
             arrow_ipc::search_arrow_ipc_cancellable(path, query, opts, cancel, sink)
         }

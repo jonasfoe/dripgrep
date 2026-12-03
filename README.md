@@ -2,10 +2,11 @@
   <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/logo.svg" alt="dripgrep logo" width="80" />
   <h1>dripgrep</h1>
   <p>
-    <code>ripgrep</code>-class search for structured data — dripping with speed. Wring schema and value matches out of Parquet, Arrow, DuckDB, SQLite, Excel, and text streams in milliseconds.
+    <code>ripgrep</code>-class search for structured data — dripping with speed. Wring schema and value matches out of Parquet, Vortex, Arrow, DuckDB, SQLite, Excel, and text streams in milliseconds.
   </p>
   <p>
     <a href="#current-scope"><img src="https://img.shields.io/badge/Parquet-50ABF1?style=flat-square" alt="Apache Parquet" /></a>
+    <a href="#current-scope"><img src="https://img.shields.io/badge/Vortex-0EA5E9?style=flat-square" alt="Vortex" /></a>
     <a href="#current-scope"><img src="https://img.shields.io/badge/Arrow_%2F_Feather-1E293B?style=flat-square" alt="Apache Arrow / Feather" /></a>
     <a href="#current-scope"><img src="https://img.shields.io/badge/DuckDB-FFF000?style=flat-square" alt="DuckDB" /></a>
     <a href="#current-scope"><img src="https://img.shields.io/badge/SQLite-003B57?style=flat-square" alt="SQLite" /></a>
@@ -51,7 +52,7 @@ cargo install dripgrep --no-default-features
 
 ### From GitHub / Local Source
 
-Requires a Rust toolchain (`rustup` / `cargo`, MSRV 1.89, edition 2024).
+Requires a Rust toolchain (`rustup` / `cargo`, MSRV 1.95, edition 2024).
 
 ```bash
 # Install directly from GitHub
@@ -72,7 +73,7 @@ cargo run --release -- "email" ./testdata
 
 ## Current Scope
 
-- **Formats:** Apache Parquet (`.parquet`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db`, plus encrypted DuckDB via `ENCRYPTION_KEY`), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy fallback), Excel (`.xlsx` multi-sheet workbooks, including password-protected Agile / Office 2007 workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`/`.zst`, `.tsv.gz`/`.zst`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`/`.zst`, `.ndjson.gz`/`.zst`), opt-in JSON (`.json`, `.json.gz`/`.zst`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` and Zstandard `.zst` streams, plus systematic archive exploration: uncompressed archives (`.tar`, `Stored` `.zip`, `.mzpeak` with `mzpeak_index.json` metadata) enabled by default via zero-extraction reads, and opt-in compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`) via `-z`/`--search-zip` (or auto-enabled when passed as an explicit file argument).
+- **Formats:** Apache Parquet (`.parquet`), Vortex (`.vortex`), Apache Arrow IPC (`.arrow`, `.arrows`, `.ipc`, `.feather`), DuckDB (`.duckdb`, `.ddb`, magic-sniffed `.db`, plus encrypted DuckDB via `ENCRYPTION_KEY`), SQLite (`.sqlite`, `.sqlite3`, magic-sniffed `.db` with `?mode=ro&immutable=1` busy fallback), Excel (`.xlsx` multi-sheet workbooks, including password-protected Agile / Office 2007 workbooks), streaming CSV/TSV (`.csv`, `.tsv`, `.csv.gz`/`.zst`, `.tsv.gz`/`.zst`), streaming JSONL/NDJSON (`.jsonl`, `.ndjson`, `.jsonl.gz`/`.zst`, `.ndjson.gz`/`.zst`), opt-in JSON (`.json`, `.json.gz`/`.zst`, off by default — enable with `-t json`) including multi-member / BGZF `.gz` and Zstandard `.zst` streams, plus systematic archive exploration: uncompressed archives (`.tar`, `Stored` `.zip`, `.mzpeak` with `mzpeak_index.json` metadata) enabled by default via zero-extraction reads, and opt-in compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`) via `-z`/`--search-zip` (or auto-enabled when passed as an explicit file argument).
 - **Search targets:** Schema column and nested `Struct`/JSON object field names (`field_path`), file/container metadata (`key`/`value`, plus SQLite/DuckDB table names and `.xlsx` sheet names), UTF-8 text values (`Utf8`, `LargeUtf8`, `Utf8View`, `Dictionary`, SQLite/DuckDB `TEXT`/`VARCHAR`, DuckDB `VARIANT` text/object/array values, Excel strings) top-level and inside nested Parquet/Arrow/DuckDB (`Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `Map`) or nested JSONL structures using the unified `.name` / `[]` / `[].key` / `[].value` path model, opt-in non-text scalar pattern scanning (`--all-types` for numbers, booleans, dates, and scalar `VARIANT`), plus typed `COLUMN_GLOB:VALUE` predicates (`--where`, supporting integers, floats, booleans, SQLite `0/1` bools, `VARIANT`, and strings without brittle CSV type inference). See [docs/SPEC.md](docs/SPEC.md) for the full coordinate, filtering, and format matrix specification.
 - **Regex engine:** Full Rust `regex` syntax, plus `--ignore-case`, `--smart-case`, and `--fixed-strings`
 - **Concurrency & scheduling:** Streaming parallel directory traversal (`ignore::WalkBuilder::build_parallel`), a breadth-first 4-tier LPT priority work queue (`ParquetRowGroup` > loose filesystem files > open random-access archive members > unopened archives) across fixed worker threads (`-j` / `--threads`, default auto; `-j 1` for deterministic sequential order) so idle workers fan out inside `.zip`/`.mzpeak`/`.tar` containers without starving filesystem files, shared `ArrowReaderMetadata` Parquet row-group fan-out, `EngineBudget` concurrency permits for heavy engines, and concurrency-bounded temp spill guards (`2 GiB` global ceiling) with prompt cancellation / `BrokenPipe` propagation

@@ -2,9 +2,9 @@
 name = "dripgrep"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "MIT"
-description = "ripgrep-class search for structured columnar data (Parquet, Arrow, DuckDB, SQLite, Excel, CSV/TSV, JSONL)"
+description = "ripgrep-class search for structured columnar data (Parquet, Vortex, Arrow, DuckDB, SQLite, Excel, CSV/TSV, JSONL)"
 repository = "https://github.com/jonasfoe/dripgrep"
 readme = "README.md"
 keywords = ["search", "parquet", "arrow", "duckdb", "cli"]
@@ -45,6 +45,7 @@ serde_json = "1"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
+vortex = { version = "0.96", default-features = false, features = ["files", "parquet-variant", "zstd"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "zstd", "aes-crypto"] }
 zstd = "0.14"
 

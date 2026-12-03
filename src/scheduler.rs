@@ -602,7 +602,8 @@ fn process_open_data_file(
                 has_begin: true,
             }),
         },
-        Format::ArrowIpc
+        Format::Vortex
+        | Format::ArrowIpc
         | Format::Csv
         | Format::Tsv
         | Format::Jsonl

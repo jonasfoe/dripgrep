@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Vortex (`.vortex`) columnar file support:** Added a pure-Rust Vortex reader supporting footer schema (`--schema-only`) and UTF-8 metadata segment (`--metadata-only`) fast paths, column projection, nested `Struct`/`List`/`Map` matching, `--where`, `--all-types`, `-t vortex`/`vtx`, and `.vortex` archive members (including zero-copy reads in uncompressed `.zip`/`.tar` containers).
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

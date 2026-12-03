@@ -124,6 +124,7 @@ Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}
 | Format (`id`) | `table` Scope | Nested `field_path` | Metadata (`--metadata-only`) | Notes / Caveats |
 | --- | --- | --- | --- | --- |
 | `parquet` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow + Parquet KV metadata | Leaf-level I/O pruning via `ProjectionMask::leaves` |
+| `vortex` | `null` | Yes (`Struct`, `List*`, `Map`) | UTF-8 footer metadata segments + Arrow schema metadata | Pure-Rust `vortex` reader with footer schema/metadata fast paths, column projection, and zero-copy `Stored` archive slice reads |
 | `arrow_ipc` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow schema metadata | Supports IPC file and stream formats |
 | `duckdb` | `"table"` (`main`) / `"schema.table"` | Yes (`STRUCT`, `LIST`, `ARRAY`, `MAP`) | Table names (`key: "table"`) | `VARIANT` scanned via SQL `CAST(... AS VARCHAR)` + `variant_typeof`; nested Arrow columns containing unsupported inner DuckDB types (e.g., `DECIMAL`/`UUID` inside `STRUCT`) fall back gracefully |
 | `sqlite` | `"table"` | No (flat SQL columns) | Table names (`key: "table"`) | Automatic `?mode=ro&immutable=1` fallback on busy locks |

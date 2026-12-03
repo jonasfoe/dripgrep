@@ -38,6 +38,14 @@ Apache Arrow®, Apache Parquet®, and Apache® are registered trademarks or trad
 
 ---
 
+## Vortex (`vortex`)
+
+* **License:** Apache License, Version 2.0
+* **Copyright:** Copyright the Vortex contributors
+* **Source:** https://github.com/vortex-data/vortex
+
+---
+
 ## `ripgrep` Ecosystem Crates (`ignore`, `globset`, `csv`)
 
 `dripgrep` directly uses `ignore`, `globset`, and `csv` from Andrew Gallant (`BurntSushi`) and follows `ripgrep`'s CLI design, exit codes, and streaming `--json` event model.

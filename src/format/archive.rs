@@ -30,6 +30,7 @@ use crate::format::duckdb::search_duckdb_file;
 use crate::format::jsonl::{search_json_reader, search_jsonl_reader};
 use crate::format::parquet::{ParquetPlan, prepare_parquet_source, search_parquet_reader};
 use crate::format::sqlite::search_sqlite_file;
+use crate::format::vortex::{search_vortex_buffer, search_vortex_path_as, search_vortex_slice};
 use crate::format::xlsx::search_xlsx_reader;
 use crate::format::{FileSearchOptions, wrap_member_stream_bufread};
 use crate::matcher::SearchQuery;
@@ -1609,6 +1610,17 @@ impl<'a> ArchiveContext<'a> {
                 ),
                 Err(err) => Err(err),
             },
+            Format::Vortex => match FileSlice::open(self.outer_path, range) {
+                Ok(slice) => search_vortex_slice(
+                    self.outer_path,
+                    slice,
+                    self.query,
+                    self.file_opts,
+                    self.cancel,
+                    &mut |ev| inner_events.push(ev),
+                ),
+                Err(err) => Err(err),
+            },
             Format::Xlsx => match FileSliceCursor::open(self.outer_path, range) {
                 Ok(cursor) => search_xlsx_reader(
                     self.outer_path,
@@ -1930,6 +1942,31 @@ impl<'a> ArchiveContext<'a> {
                     ),
                     Err(err) => Err(DripError::Io(err)),
                 },
+                Err(err) => Err(err),
+            },
+            Format::Vortex => match extract_bounded(
+                bounded,
+                self.archive_opts.max_member_size,
+                self.spill_budget,
+                self.cancel,
+            ) {
+                Ok(None) => return Ok(()),
+                Ok(Some(ExtractedData::Memory(vec))) => search_vortex_buffer(
+                    self.outer_path,
+                    vec,
+                    self.query,
+                    self.file_opts,
+                    self.cancel,
+                    &mut |ev| inner_events.push(ev),
+                ),
+                Ok(Some(ExtractedData::TempFile(tf, _permit))) => search_vortex_path_as(
+                    self.outer_path,
+                    &tf,
+                    self.query,
+                    self.file_opts,
+                    self.cancel,
+                    &mut |ev| inner_events.push(ev),
+                ),
                 Err(err) => Err(err),
             },
             Format::Xlsx => match extract_bounded(

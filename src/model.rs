@@ -20,6 +20,7 @@ pub enum EngineClass {
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     Parquet,
+    Vortex,
     ArrowIpc,
     Csv,
     Tsv,
@@ -50,6 +51,14 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         label: "Parquet",
         aliases: &["pq"],
         extensions: &[".parquet"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
+    FormatSpec {
+        id: "vortex",
+        label: "Vortex",
+        aliases: &["vtx"],
+        extensions: &[".vortex"],
         has_plain_text: false,
         default_enabled: true,
     },
@@ -243,6 +252,7 @@ impl Format {
         let lower = name.trim().to_ascii_lowercase();
         match lower.as_str() {
             "parquet" | "pq" => Some(Self::Parquet),
+            "vortex" | "vtx" => Some(Self::Vortex),
             "arrow_ipc" | "arrow" | "feather" | "ipc" => Some(Self::ArrowIpc),
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
@@ -283,6 +293,7 @@ impl Format {
         }
         match ext {
             "parquet" => Some(Self::Parquet),
+            "vortex" => Some(Self::Vortex),
             "arrow" | "arrows" | "ipc" | "feather" => Some(Self::ArrowIpc),
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
@@ -327,6 +338,7 @@ impl Format {
     pub fn engine_class(self) -> EngineClass {
         match self {
             Self::Parquet
+            | Self::Vortex
             | Self::ArrowIpc
             | Self::Csv
             | Self::Tsv
