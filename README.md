@@ -21,7 +21,11 @@
   </p>
 </div>
 
-<!-- MEDIA PLACEHOLDER: Add CLI hero screenshot/GIF at https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/screenshot-cli.png (recommended 1280x720 or 960x540) before public launch -->
+<p align="center">
+  <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/demo-cli.gif" alt="dripgrep CLI demo — cross-format search, instant schema discovery, and typed --where tracing inside archives" width="860" />
+  <br />
+  <sub><em>Searching Parquet, Arrow/Feather, DuckDB, SQLite, Excel, CSV, <code>.zst</code> streams, and <code>.tar</code>/<code>.zip</code> archives in one pass — cross-format grep, <code>--schema-only</code> schema mapping, and typed <code>--where</code> tracing.</em></sub>
+</p>
 
 ## Installation
 
@@ -175,6 +179,7 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `--max-field-depth <N>` | Maximum nested field depth to descend (`0` = top-level only; default safety cap `64` emits a warning when exceeded) |
 | `--heading` | Group matches under file paths (default on a TTY) |
 | `--no-heading` | Prefix every match line with its file path (default when piped) |
+| `--color <WHEN>` | Controls ANSI color output (`auto`, `always`/`ansi`, `never`; defaults to `auto` on TTY, honors `NO_COLOR` and `TERM=dumb`, ignored with `--json`) |
 | `--json` | Emit streaming NDJSON events |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
 | `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only |
@@ -198,11 +203,31 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 
 ## VS Code / VSCodium Extensions (Drip Ecosystem)
 
-Use `dripgrep` directly inside VS Code, VSCodium, or Cursor with the companion extensions (`code --install-extension dripgrep.<id>`):
+Use `dripgrep` directly inside VS Code, VSCodium, or Cursor with the companion extensions (`code --install-extension dripgrep.drip-suite` for the all-in-one pack, or install individually):
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/jonasfoe/drip-suite/main/images/screenshot-suite.png" alt="Drip Suite — DripGrep Data Search, DripView + @dripview AI, and DripDB in VS Code" width="860" />
+  <br />
+  <sub><em>DripGrep searching formats and live databases (left), DripView inspecting tables and SQL with <code>@dripview</code> AI (center/right), and DripDB connecting live MySQL &amp; PostgreSQL.</em></sub>
+</p>
+
+<details>
+<summary><strong>▶ Watch the 2-minute VS Code ecosystem walkthrough (DripGrep + DripView + DripDB)</strong></summary>
+
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/18856807-bc88-4644-b72c-54ca81bec99d">
+    <img src="https://raw.githubusercontent.com/jonasfoe/drip-suite/main/images/walkthrough-poster.png" alt="2-minute ecosystem walkthrough video (DripGrep + DripView + DripDB)" width="780" />
+  </a>
+  <br />
+  <sub><em>2-minute walkthrough (1080p MP4) — Cross-format search in DripGrep, jump-to-row trace into DripView, <code>@dripview</code> AI Postgres join &amp; chart, and live DripDB browsing. Click the preview to watch.</em></sub>
+</p>
+
+</details>
 
 | Project | Role | Links |
 | --- | --- | --- |
 | **`dripgrep` CLI** *(this package)* | Fast Rust CLI & Python (`uvx dripgrep`) search engine | [GitHub](https://github.com/jonasfoe/dripgrep) |
+| **Drip Suite** | All-in-one VS Code Extension Pack (`dripgrep.drip-suite`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.drip-suite) · [Open VSX](https://open-vsx.org/extension/dripgrep/drip-suite) · [GitHub](https://github.com/jonasfoe/drip-suite) |
 | **DripGrep** | `Ctrl+Shift+F`-style Data Search sidebar powered by `dripgrep` (`dripgrep.dripgrep`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripgrep) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode) |
 | **DripView** | DuckDB, Parquet, Arrow, SQLite, Excel & CSV/TSV viewer + `@dripview` AI (`dripgrep.dripview`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripview) · [GitHub](https://github.com/jonasfoe/dripview) |
 | **DripDB** | Optional MySQL & PostgreSQL connection provider for DripGrep & DripView (`dripgrep.dripdb`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripdb) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode-db) |
