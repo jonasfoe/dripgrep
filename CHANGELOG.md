@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Terminal ANSI color output & `--color <WHEN>`:** Human-readable output now automatically highlights file paths, tables/sheets, row numbers, columns, `[schema]`/`[metadata]` tags, dim data types, warnings, and matched text spans when writing to a terminal (`--color auto`, honoring `NO_COLOR` and `TERM=dumb`). Pass `--color always` (or `ansi`) to force colors when piping, or `--color never` to disable; `--json` NDJSON output is always uncolored.
+
 ## [0.3.1] - 2026-12-04
 
 ### Fixed

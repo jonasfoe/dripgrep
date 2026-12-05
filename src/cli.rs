@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 use crate::SearchConfig;
 use crate::credentials::PasswordConfig;
@@ -19,6 +19,33 @@ use crate::model::Format;
 use crate::output::{OutputFormat, Printer};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
+
+/// Controls when ANSI colors are emitted in human-readable output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorChoice {
+    /// Enable colors when writing to a terminal (honors `NO_COLOR` and `TERM=dumb`).
+    #[default]
+    Auto,
+    /// Always emit ANSI color escapes in human-readable output (ignored with `--json`).
+    #[value(alias = "ansi")]
+    Always,
+    /// Never emit ANSI color escapes.
+    Never,
+}
+
+fn env_disables_color() -> bool {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let dumb_term = std::env::var("TERM").is_ok_and(|t| t == "dumb");
+    no_color || dumb_term
+}
+
+fn resolve_color(choice: ColorChoice, is_terminal: bool) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => is_terminal && !env_disables_color(),
+    }
+}
 
 /// ripgrep-class search for structured columnar data — dripping with speed.
 #[derive(Debug, Parser)]
@@ -88,6 +115,15 @@ pub struct Cli {
     /// Print file path prefix on every match line (default when stdout is piped).
     #[arg(long = "no-heading", overrides_with = "heading")]
     pub no_heading: bool,
+
+    /// Controls when to use ANSI colors in human-readable output (auto, always, ansi, never).
+    #[arg(
+        long = "color",
+        value_enum,
+        default_value_t = ColorChoice::Auto,
+        value_name = "WHEN"
+    )]
+    pub color: ColorChoice,
 
     /// Respect .gitignore / .ignore rules (disabled by default).
     #[arg(long)]
@@ -287,6 +323,7 @@ pub fn run() -> ExitCode {
         OutputFormat::Human
     };
     let stdout = io::stdout();
+    let stderr = io::stderr();
     let heading = if cli.heading {
         true
     } else if cli.no_heading {
@@ -294,6 +331,8 @@ pub fn run() -> ExitCode {
     } else {
         stdout.is_terminal()
     };
+    let color_out = !cli.json && resolve_color(cli.color, stdout.is_terminal());
+    let color_err = !cli.json && resolve_color(cli.color, stderr.is_terminal());
     let config = match cli.try_into_config() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -302,9 +341,9 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let stderr = io::stderr();
     let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())
-        .with_heading(heading);
+        .with_heading(heading)
+        .with_color_streams(color_out, color_err);
 
     let cancel = Arc::new(AtomicBool::new(false));
     let mut io_err: Option<io::Error> = None;

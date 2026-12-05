@@ -3957,3 +3957,52 @@ fn archive_guardrails_size_depth_filters_and_no_text() {
         1
     );
 }
+
+#[test]
+fn cli_color_flag_auto_always_ansi_never_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("artists.csv");
+    fs::write(&csv_path, "ArtistId,Name\n51,Queen\n").unwrap();
+
+    // Piped stdout under default --color auto emits no ANSI escapes
+    let piped = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["Queen", csv_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    let piped_str = String::from_utf8(piped.stdout).unwrap();
+    assert!(!piped_str.contains('\x1b'), "unexpected ANSI in piped auto: {piped_str}");
+
+    // --color always and --color ansi emit ANSI escapes even when piped
+    for mode in ["always", "ansi"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+            .args(["--color", mode, "--heading", "Queen", csv_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert!(s.contains("\x1b[35m"), "expected path color for --color {mode}: {s:?}");
+        assert!(s.contains("\x1b[1;31mQueen\x1b[0m"), "expected highlighted span for --color {mode}: {s:?}");
+    }
+
+    // --color never suppresses ANSI escapes
+    let never = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--color", "never", "Queen", csv_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(never.status.success());
+    let never_str = String::from_utf8(never.stdout).unwrap();
+    assert!(!never_str.contains('\x1b'), "unexpected ANSI for --color never: {never_str}");
+
+    // --color always combined with --json must never emit ANSI into NDJSON
+    let json_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--color", "always", "--json", "Queen", csv_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let json_str = String::from_utf8(json_out.stdout).unwrap();
+    assert!(!json_str.contains('\x1b'), "ANSI leaked into --json: {json_str}");
+    for line in json_str.lines() {
+        let _: serde_json::Value = serde_json::from_str(line).unwrap();
+    }
+}

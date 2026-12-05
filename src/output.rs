@@ -4,7 +4,17 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::model::{MatchKind, SearchEvent, format_event_path};
+use crate::model::{MatchKind, MatchSpan, SearchEvent, format_event_path};
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_PATH: &str = "\x1b[35m";
+const ANSI_TABLE: &str = "\x1b[33m";
+const ANSI_ROW: &str = "\x1b[32m";
+const ANSI_COL: &str = "\x1b[36m";
+const ANSI_TAG: &str = "\x1b[36m";
+const ANSI_TYPE: &str = "\x1b[2m";
+const ANSI_MATCH: &str = "\x1b[1;31m";
+const ANSI_WARN: &str = "\x1b[1;33m";
 
 /// Output mode selected by the CLI or caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,6 +30,8 @@ pub struct Printer<W: Write, E: Write> {
     out: W,
     err: E,
     heading: bool,
+    color_out: bool,
+    color_err: bool,
     current_target: Option<(PathBuf, Vec<String>)>,
     printed_header: bool,
     any_file_printed: bool,
@@ -28,15 +40,17 @@ pub struct Printer<W: Write, E: Write> {
 impl<W: Write, E: Write> Printer<W, E> {
     /// Create a new printer writing matches to `out` and warnings (in human mode) to `err`.
     ///
-    /// Human output defaults to grouped file headings (`heading = true`); use
-    /// [`Printer::with_heading`] to switch between grouped terminal headings and
-    /// self-contained per-line file prefixes.
+    /// Human output defaults to grouped file headings (`heading = true`) without ANSI colors;
+    /// use [`Printer::with_heading`] and [`Printer::with_color`] / [`Printer::with_color_streams`]
+    /// to configure layout and terminal styling.
     pub fn new(format: OutputFormat, out: W, err: E) -> Self {
         Self {
             format,
             out,
             err,
             heading: true,
+            color_out: false,
+            color_err: false,
             current_target: None,
             printed_header: false,
             any_file_printed: false,
@@ -47,6 +61,25 @@ impl<W: Write, E: Write> Printer<W, E> {
     /// or prefixes every match line with its file path (`false`).
     pub fn with_heading(mut self, heading: bool) -> Self {
         self.heading = heading;
+        self
+    }
+
+    /// Enable or disable ANSI color escapes on both stdout and stderr in human mode.
+    ///
+    /// Ignored in [`OutputFormat::Json`] mode so NDJSON output is always valid JSON.
+    pub fn with_color(mut self, color: bool) -> Self {
+        self.color_out = color;
+        self.color_err = color;
+        self
+    }
+
+    /// Independently enable or disable ANSI color escapes for stdout (`color_out`)
+    /// and stderr (`color_err`) in human mode.
+    ///
+    /// Ignored in [`OutputFormat::Json`] mode.
+    pub fn with_color_streams(mut self, color_out: bool, color_err: bool) -> Self {
+        self.color_out = color_out;
+        self.color_err = color_err;
         self
     }
 
@@ -92,100 +125,116 @@ impl<W: Write, E: Write> Printer<W, E> {
                 ..
             } => {
                 let display_path = format_event_path(path, archive_path);
+                let color = self.color_out;
                 if self.heading {
                     if !self.printed_header || !self.is_current_target(path, archive_path) {
                         if self.any_file_printed {
                             writeln!(self.out)?;
                         }
-                        writeln!(self.out, "{display_path}")?;
+                        write_styled(&mut self.out, &display_path, ANSI_PATH, color)?;
+                        writeln!(self.out)?;
                         self.current_target = Some((path.clone(), archive_path.clone()));
                         self.printed_header = true;
                         self.any_file_printed = true;
                     }
+                    self.out.write_all(b"  ")?;
+                    if let Some(tbl) = table {
+                        write_styled(&mut self.out, tbl, ANSI_TABLE, color)?;
+                        self.out.write_all(b":")?;
+                    }
                     match kind {
                         MatchKind::Schema {
                             column,
                             field_path,
                             data_type,
-                            ..
+                            spans,
                         } => {
                             let col = format_column_path(column, field_path.as_deref());
-                            match table {
-                                Some(tbl) => {
-                                    writeln!(self.out, "  {tbl}:[schema] {col} ({data_type})")
-                                }
-                                None => writeln!(self.out, "  [schema] {col} ({data_type})"),
-                            }
+                            write_styled(&mut self.out, "[schema]", ANSI_TAG, color)?;
+                            self.out.write_all(b" ")?;
+                            write_highlighted(&mut self.out, &col, spans, color)?;
+                            self.out.write_all(b" ")?;
+                            write_type_parens(&mut self.out, data_type, color)?;
+                            writeln!(self.out)
                         }
                         MatchKind::Value {
                             row,
                             column,
                             field_path,
                             value,
-                            ..
+                            spans,
                         } => {
                             let col = format_column_path(column, field_path.as_deref());
-                            let val = single_line(value);
-                            match table {
-                                Some(tbl) => writeln!(self.out, "  {tbl}:{row}:{col}: {val}"),
-                                None => writeln!(self.out, "  {row}:{col}: {val}"),
-                            }
+                            write_styled_u64(&mut self.out, *row, ANSI_ROW, color)?;
+                            self.out.write_all(b":")?;
+                            write_styled(&mut self.out, &col, ANSI_COL, color)?;
+                            self.out.write_all(b": ")?;
+                            write_highlighted(&mut self.out, value, spans, color)?;
+                            writeln!(self.out)
                         }
-                        MatchKind::Metadata { key, value, .. } => {
-                            let k = single_line(key);
-                            let val = single_line(value);
-                            match table {
-                                Some(tbl) => writeln!(self.out, "  {tbl}:[metadata] {k}: {val}"),
-                                None => writeln!(self.out, "  [metadata] {k}: {val}"),
-                            }
+                        MatchKind::Metadata {
+                            key,
+                            value,
+                            key_spans,
+                            spans,
+                        } => {
+                            write_styled(&mut self.out, "[metadata]", ANSI_TAG, color)?;
+                            self.out.write_all(b" ")?;
+                            write_highlighted(&mut self.out, key, key_spans, color)?;
+                            self.out.write_all(b": ")?;
+                            write_highlighted(&mut self.out, value, spans, color)?;
+                            writeln!(self.out)
                         }
                     }
                 } else {
+                    write_styled(&mut self.out, &display_path, ANSI_PATH, color)?;
+                    self.out.write_all(b":")?;
+                    if let Some(tbl) = table {
+                        write_styled(&mut self.out, tbl, ANSI_TABLE, color)?;
+                        self.out.write_all(b":")?;
+                    }
                     match kind {
                         MatchKind::Schema {
                             column,
                             field_path,
                             data_type,
-                            ..
+                            spans,
                         } => {
                             let col = format_column_path(column, field_path.as_deref());
-                            match table {
-                                Some(tbl) => writeln!(
-                                    self.out,
-                                    "{display_path}:{tbl}:[schema]:{col} ({data_type})"
-                                ),
-                                None => {
-                                    writeln!(self.out, "{display_path}:[schema]:{col} ({data_type})")
-                                }
-                            }
+                            write_styled(&mut self.out, "[schema]", ANSI_TAG, color)?;
+                            self.out.write_all(b":")?;
+                            write_highlighted(&mut self.out, &col, spans, color)?;
+                            self.out.write_all(b" ")?;
+                            write_type_parens(&mut self.out, data_type, color)?;
+                            writeln!(self.out)
                         }
                         MatchKind::Value {
                             row,
                             column,
                             field_path,
                             value,
-                            ..
+                            spans,
                         } => {
                             let col = format_column_path(column, field_path.as_deref());
-                            let val = single_line(value);
-                            match table {
-                                Some(tbl) => {
-                                    writeln!(self.out, "{display_path}:{tbl}:{row}:{col}: {val}")
-                                }
-                                None => writeln!(self.out, "{display_path}:{row}:{col}: {val}"),
-                            }
+                            write_styled_u64(&mut self.out, *row, ANSI_ROW, color)?;
+                            self.out.write_all(b":")?;
+                            write_styled(&mut self.out, &col, ANSI_COL, color)?;
+                            self.out.write_all(b": ")?;
+                            write_highlighted(&mut self.out, value, spans, color)?;
+                            writeln!(self.out)
                         }
-                        MatchKind::Metadata { key, value, .. } => {
-                            let k = single_line(key);
-                            let val = single_line(value);
-                            match table {
-                                Some(tbl) => {
-                                    writeln!(self.out, "{display_path}:{tbl}:[metadata]:{k}: {val}")
-                                }
-                                None => {
-                                    writeln!(self.out, "{display_path}:[metadata]:{k}: {val}")
-                                }
-                            }
+                        MatchKind::Metadata {
+                            key,
+                            value,
+                            key_spans,
+                            spans,
+                        } => {
+                            write_styled(&mut self.out, "[metadata]", ANSI_TAG, color)?;
+                            self.out.write_all(b":")?;
+                            write_highlighted(&mut self.out, key, key_spans, color)?;
+                            self.out.write_all(b": ")?;
+                            write_highlighted(&mut self.out, value, spans, color)?;
+                            writeln!(self.out)
                         }
                     }
                 }
@@ -197,7 +246,8 @@ impl<W: Write, E: Write> Printer<W, E> {
                 ..
             } => {
                 let display_path = format_event_path(path, archive_path);
-                writeln!(self.err, "warning: {display_path}: {message}")
+                write_styled(&mut self.err, "warning:", ANSI_WARN, self.color_err)?;
+                writeln!(self.err, " {display_path}: {message}")
             }
             SearchEvent::End { .. } => Ok(()),
         }
@@ -225,6 +275,90 @@ fn single_line(s: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+fn write_styled<W: Write>(out: &mut W, text: &str, style: &str, color: bool) -> io::Result<()> {
+    if color {
+        out.write_all(style.as_bytes())?;
+        out.write_all(text.as_bytes())?;
+        out.write_all(ANSI_RESET.as_bytes())
+    } else {
+        out.write_all(text.as_bytes())
+    }
+}
+
+fn write_styled_u64<W: Write>(out: &mut W, num: u64, style: &str, color: bool) -> io::Result<()> {
+    if color {
+        write!(out, "{style}{num}{ANSI_RESET}")
+    } else {
+        write!(out, "{num}")
+    }
+}
+
+fn write_type_parens<W: Write>(out: &mut W, data_type: &str, color: bool) -> io::Result<()> {
+    if color {
+        write!(out, "{ANSI_TYPE}({data_type}){ANSI_RESET}")
+    } else {
+        write!(out, "({data_type})")
+    }
+}
+
+fn write_single_line_slice<W: Write>(out: &mut W, s: &str) -> io::Result<()> {
+    out.write_all(single_line(s).as_bytes())
+}
+
+/// Write `raw` with `\n`/`\r` escaped to single-line form, highlighting valid non-empty
+/// byte-offset `spans` when `color` is enabled.
+fn write_highlighted<W: Write>(
+    out: &mut W,
+    raw: &str,
+    spans: &[MatchSpan],
+    color: bool,
+) -> io::Result<()> {
+    if !color || spans.is_empty() {
+        return write_single_line_slice(out, raw);
+    }
+
+    let mut valid: Vec<(usize, usize)> = spans
+        .iter()
+        .filter_map(|s| {
+            let start = s.start.min(raw.len());
+            let end = s.end.min(raw.len());
+            if start < end && raw.is_char_boundary(start) && raw.is_char_boundary(end) {
+                Some((start, end))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return write_single_line_slice(out, raw);
+    }
+
+    valid.sort_unstable_by_key(|&(start, end)| (start, end));
+
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < valid.len() {
+        let (start, mut end) = valid[i];
+        i += 1;
+        while i < valid.len() && valid[i].0 <= end {
+            end = end.max(valid[i].1);
+            i += 1;
+        }
+        if start > cursor {
+            write_single_line_slice(out, &raw[cursor..start])?;
+        }
+        out.write_all(ANSI_MATCH.as_bytes())?;
+        write_single_line_slice(out, &raw[start..end])?;
+        out.write_all(ANSI_RESET.as_bytes())?;
+        cursor = end;
+    }
+    if cursor < raw.len() {
+        write_single_line_slice(out, &raw[cursor..])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -432,5 +566,99 @@ mod tests {
             flat_str,
             "backups/q4.zip!/analytics/app.sqlite:users:42:email: alice@example.com\nbackups/q4.zip!/other.parquet:[schema]:email (Utf8)\nouter.tar!/inner.zip!/data.parquet:0:city: Berlin\n"
         );
+    }
+
+    #[test]
+    fn human_color_highlights_paths_coords_spans_and_multiline() {
+        let events = vec![
+            SearchEvent::Begin {
+                path: PathBuf::from("catalog.duckdb"),
+                archive_path: Vec::new(),
+                format: Format::Sqlite,
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("catalog.duckdb"),
+                archive_path: Vec::new(),
+                table: Some("Artist".to_owned()),
+                kind: MatchKind::Schema {
+                    column: "Name".to_owned(),
+                    field_path: None,
+                    data_type: "VARCHAR".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 4 }],
+                },
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("catalog.duckdb"),
+                archive_path: Vec::new(),
+                table: Some("Artist".to_owned()),
+                kind: MatchKind::Value {
+                    row: 50,
+                    column: "Notes".to_owned(),
+                    field_path: None,
+                    value: "line1\nQueen\r\nQueen!".to_owned(),
+                    spans: vec![
+                        MatchSpan { start: 6, end: 11 },
+                        MatchSpan { start: 13, end: 18 },
+                        // Overlapping + empty spans should normalize cleanly
+                        MatchSpan { start: 15, end: 19 },
+                        MatchSpan { start: 0, end: 0 },
+                    ],
+                },
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("catalog.duckdb"),
+                archive_path: Vec::new(),
+                table: None,
+                kind: MatchKind::Metadata {
+                    key: "author".to_owned(),
+                    value: "Queen Studios".to_owned(),
+                    key_spans: vec![MatchSpan { start: 0, end: 6 }],
+                    spans: vec![MatchSpan { start: 0, end: 5 }],
+                },
+            },
+            SearchEvent::Warning {
+                path: PathBuf::from("backup.zip"),
+                archive_path: Vec::new(),
+                code: Some(WarningCode::CompressedArchiveSkipped),
+                message: "skipped".to_owned(),
+            },
+        ];
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut printer = Printer::new(OutputFormat::Human, &mut out, &mut err)
+                .with_heading(true)
+                .with_color(true);
+            for ev in &events {
+                printer.write_event(ev).unwrap();
+            }
+        }
+        let s = String::from_utf8(out).unwrap();
+        let expected = format!(
+            "{ANSI_PATH}catalog.duckdb{ANSI_RESET}\n  {ANSI_TABLE}Artist{ANSI_RESET}:{ANSI_TAG}[schema]{ANSI_RESET} {ANSI_MATCH}Name{ANSI_RESET} {ANSI_TYPE}(VARCHAR){ANSI_RESET}\n  {ANSI_TABLE}Artist{ANSI_RESET}:{ANSI_ROW}50{ANSI_RESET}:{ANSI_COL}Notes{ANSI_RESET}: line1\\n{ANSI_MATCH}Queen{ANSI_RESET}\\r\\n{ANSI_MATCH}Queen!{ANSI_RESET}\n  {ANSI_TAG}[metadata]{ANSI_RESET} {ANSI_MATCH}author{ANSI_RESET}: {ANSI_MATCH}Queen{ANSI_RESET} Studios\n"
+        );
+        assert_eq!(s, expected);
+        let e = String::from_utf8(err).unwrap();
+        assert_eq!(
+            e,
+            format!("{ANSI_WARN}warning:{ANSI_RESET} backup.zip: skipped\n")
+        );
+
+        // JSON mode must never emit ANSI escapes even when color is enabled
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        {
+            let mut printer = Printer::new(OutputFormat::Json, &mut json_out, &mut json_err)
+                .with_color(true);
+            for ev in &events {
+                printer.write_event(ev).unwrap();
+            }
+        }
+        let json_s = String::from_utf8(json_out).unwrap();
+        assert!(!json_s.contains('\x1b'), "ANSI leaked into JSON: {json_s}");
+        for line in json_s.lines() {
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
     }
 }
