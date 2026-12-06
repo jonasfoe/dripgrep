@@ -101,25 +101,21 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-wheel-${{ matrix.target }}
+      - if: runner.os != 'Linux'
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Build Python binary wheel (and release binary)
         uses: PyO3/maturin-action@v1
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          SCCACHE_BASEDIRS: ${{ github.workspace }}
+          CARGO_INCREMENTAL: "0"
         with:
           target: ${{ matrix.maturin_target }}
           args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
-          sccache: "false"
-
-      - name: Fix target ownership for cache (Linux)
-        if: runner.os == 'Linux'
-        run: sudo chown -R "$(id -u):$(id -g)" target || true
+          sccache: "true"
+          docker-options: ${{ runner.os == 'Linux' && '-e SCCACHE_BASEDIRS=/io -e CARGO_INCREMENTAL=0' || '' }}
 
       - name: Package CLI binary archive from wheel
         shell: python
