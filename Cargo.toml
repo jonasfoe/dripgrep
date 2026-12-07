@@ -41,7 +41,7 @@ parquet = "60"
 regex = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
