@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Added
 - **Composable `--scope <SCOPE>` flag:** Select one or more target scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated such as `--scope schema,metadata` or `--scope tables`), with `--schema-only`, `--values-only`, and `--metadata-only` kept as convenience shorthands.
 
