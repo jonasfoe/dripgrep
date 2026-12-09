@@ -2,7 +2,7 @@
 //!
 //! ## Format Adapter Invariants
 //! Every adapter wired into [`search_file_cancellable`] and [`crate::scheduler`] must honor:
-//! 1. **Scopes:** `opts.scope.{schema, values, metadata}` (and `--schema-only` fast-pathing without full data scans where possible).
+//! 1. **Scopes:** `opts.scope.{schema, tables, values, metadata}` (and `--schema-only` / `--scope schema` fast-pathing without full data scans where possible).
 //! 2. **Column filters (`-c` / `--column`):** exact top-level column filtering via [`column_allowed`].
 //! 3. **Typed `--where` predicates:** `COLUMN_GLOB:VALUE` with same-row `AND` semantics across multiple clauses and zero-row skipping when headers/schemas lack matching columns.
 //! 4. **Limits & cancellation:** enforce `opts.max_count` across schema + metadata + value matches, poll `cancel` frequently, and maintain strict `-j 1` vs `-j N` parity without event interleaving.
@@ -32,7 +32,9 @@ use flate2::read::MultiGzDecoder;
 use crate::credentials::{CredentialTarget, PasswordStore};
 use crate::error::DripError;
 use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
-use crate::model::{FileStats, Format, SearchEvent, WarningCode, is_gzip_path, is_zstd_path};
+use crate::model::{
+    FileStats, Format, MatchKind, SearchEvent, WarningCode, is_gzip_path, is_zstd_path,
+};
 use crate::text::{NestedPlan, column_allowed, contains_printable_type, contains_text_type};
 
 /// Default safety cap for descending into nested struct/list/map/JSON structures.
@@ -42,15 +44,37 @@ pub const DEFAULT_MAX_FIELD_DEPTH: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchScope {
     pub schema: bool,
+    pub tables: bool,
     pub values: bool,
     pub metadata: bool,
 }
 
 impl SearchScope {
-    /// Search only schema column/field names.
+    /// Empty scope with all targets disabled (useful for building custom combinations).
+    pub fn none() -> Self {
+        Self {
+            schema: false,
+            tables: false,
+            values: false,
+            metadata: false,
+        }
+    }
+
+    /// Search schema targets (table/sheet names and column/nested field names).
     pub fn schema_only() -> Self {
         Self {
             schema: true,
+            tables: true,
+            values: false,
+            metadata: false,
+        }
+    }
+
+    /// Search only table/sheet names.
+    pub fn tables_only() -> Self {
+        Self {
+            schema: false,
+            tables: true,
             values: false,
             metadata: false,
         }
@@ -60,6 +84,7 @@ impl SearchScope {
     pub fn values_only() -> Self {
         Self {
             schema: false,
+            tables: false,
             values: true,
             metadata: false,
         }
@@ -69,6 +94,7 @@ impl SearchScope {
     pub fn metadata_only() -> Self {
         Self {
             schema: false,
+            tables: false,
             values: false,
             metadata: true,
         }
@@ -79,6 +105,7 @@ impl Default for SearchScope {
     fn default() -> Self {
         Self {
             schema: true,
+            tables: true,
             values: true,
             metadata: true,
         }
@@ -132,6 +159,53 @@ impl FileSearchOptions {
             message: format!(
                 "skipped fields nested deeper than default max field depth ({DEFAULT_MAX_FIELD_DEPTH}); use --max-field-depth to adjust"
             ),
+        }
+    }
+}
+
+/// Pass 1 helper for multi-table adapters: emit [`MatchKind::Table`] hits for matching
+/// table/sheet names before scanning per-table columns and values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_table_matches<'a>(
+    path: &Path,
+    archive_path: &[String],
+    table_names: impl IntoIterator<Item = Cow<'a, str>>,
+    object_type: &str,
+    query: &SearchQuery,
+    col_filter: &ColumnFilter,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    use std::sync::atomic::Ordering;
+
+    let SearchQuery::Pattern(matcher) = query else {
+        return;
+    };
+    if !opts.scope.tables || !col_filter.is_empty() {
+        return;
+    }
+    for name in table_names {
+        if cancel.load(Ordering::Relaxed)
+            || opts
+                .max_count
+                .is_some_and(|limit| stats.total_matches() >= limit)
+        {
+            break;
+        }
+        let spans = matcher.find_spans(name.as_ref());
+        if !spans.is_empty() {
+            stats.schema_matches += 1;
+            sink(SearchEvent::Match {
+                path: path.to_path_buf(),
+                archive_path: archive_path.to_vec(),
+                table: Some(name.into_owned()),
+                kind: MatchKind::Table {
+                    object_type: object_type.to_owned(),
+                    spans,
+                },
+            });
         }
     }
 }

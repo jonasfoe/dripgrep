@@ -966,6 +966,7 @@ mod tests {
                         assert_eq!(value, "Berlin");
                     }
                     MatchKind::Metadata { .. } => panic!("unexpected metadata under -c"),
+                    MatchKind::Table { .. } => panic!("unexpected table match in parquet"),
                 }
             }
         }

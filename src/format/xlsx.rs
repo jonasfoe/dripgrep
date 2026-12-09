@@ -184,6 +184,26 @@ fn search_xlsx_workbook<RS: Read + Seek>(
     let sheet_names = workbook.sheet_names();
     let mut stats = FileStats::default();
 
+    crate::format::emit_table_matches(
+        path,
+        archive_path,
+        sheet_names.iter().map(|s| std::borrow::Cow::Borrowed(s.as_str())),
+        "sheet",
+        query,
+        col_filter,
+        opts,
+        &mut stats,
+        cancel,
+        sink,
+    );
+
+    if !opts.scope.schema && !opts.scope.values {
+        return Ok(stats);
+    }
+    if matches!(query, SearchQuery::Where(p) if !opts.scope.values || p.is_empty()) {
+        return Ok(stats);
+    }
+
     for sheet_name in sheet_names {
         if cancel.load(Ordering::Relaxed)
             || opts
@@ -191,34 +211,6 @@ fn search_xlsx_workbook<RS: Read + Seek>(
                 .is_some_and(|limit| stats.total_matches() >= limit)
         {
             break;
-        }
-
-        if let SearchQuery::Pattern(matcher) = query
-            && opts.scope.metadata
-            && col_filter.is_empty()
-        {
-            let spans = matcher.find_spans(&sheet_name);
-            if !spans.is_empty() {
-                stats.metadata_matches += 1;
-                sink(SearchEvent::Match {
-                    path: path.to_path_buf(),
-                    archive_path: archive_path.to_vec(),
-                    table: Some(sheet_name.clone()),
-                    kind: MatchKind::Metadata {
-                        key: "sheet".to_owned(),
-                        value: sheet_name.clone(),
-                        key_spans: Vec::new(),
-                        spans,
-                    },
-                });
-            }
-        }
-
-        if !opts.scope.schema && !opts.scope.values {
-            continue;
-        }
-        if matches!(query, SearchQuery::Where(p) if !opts.scope.values || p.is_empty()) {
-            continue;
         }
 
         let range = workbook

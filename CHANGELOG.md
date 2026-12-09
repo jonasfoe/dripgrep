@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Composable `--scope <SCOPE>` flag:** Select one or more target scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated such as `--scope schema,metadata` or `--scope tables`), with `--schema-only`, `--values-only`, and `--metadata-only` kept as convenience shorthands.
+
+### Changed
+- **First-class table/sheet schema matches emitted before columns (`kind: "table"`):** SQLite table names, DuckDB table names, and Excel worksheet names now match under `schema` / `tables` scope (instead of `metadata`) and are emitted in a first pass ahead of columns so multi-sheet workbooks and large databases always list all tables/sheets within `-m` / `--max-count` limits. `--metadata-only` is now scoped strictly to file/container key-value metadata.
+
 ## [0.3.3] - 2026-12-07
 
 ### Fixed

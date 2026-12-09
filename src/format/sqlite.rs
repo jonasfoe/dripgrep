@@ -189,6 +189,26 @@ fn try_search_sqlite(
 
     let mut stats = FileStats::default();
 
+    crate::format::emit_table_matches(
+        logical_path,
+        &[],
+        tables.iter().map(|t| std::borrow::Cow::Borrowed(t.as_str())),
+        "table",
+        query,
+        &col_filter,
+        opts,
+        &mut stats,
+        cancel,
+        sink,
+    );
+
+    if !opts.scope.schema && !opts.scope.values {
+        return Ok(stats);
+    }
+    if matches!(query, SearchQuery::Where(p) if !opts.scope.values || p.is_empty()) {
+        return Ok(stats);
+    }
+
     for table_name in tables {
         if cancel.load(Ordering::Relaxed)
             || opts
@@ -269,29 +289,6 @@ fn search_sqlite_table_pattern(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
-    if opts.scope.metadata
-        && col_filter.is_empty()
-        && !opts
-            .max_count
-            .is_some_and(|limit| stats.total_matches() >= limit)
-    {
-        let spans = matcher.find_spans(table_name);
-        if !spans.is_empty() {
-            stats.metadata_matches += 1;
-            sink(SearchEvent::Match {
-                path: path.to_path_buf(),
-                archive_path: Vec::new(),
-                table: Some(table_name.to_owned()),
-                kind: MatchKind::Metadata {
-                    key: "table".to_owned(),
-                    value: table_name.to_owned(),
-                    key_spans: Vec::new(),
-                    spans,
-                },
-            });
-        }
-    }
-
     if opts.scope.schema {
         for col in cols {
             if let Some(limit) = opts.max_count

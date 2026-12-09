@@ -350,6 +350,11 @@ pub struct MatchSpan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MatchKind {
+    /// A match against a table, sheet, or dataset container name in the schema.
+    Table {
+        object_type: String,
+        spans: Vec<MatchSpan>,
+    },
     /// A match against a column name (or nested struct field name) in the file's schema.
     Schema {
         column: String,

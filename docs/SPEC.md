@@ -16,7 +16,7 @@ Canonical specification for `dripgrep`'s `--json` NDJSON event stream, human out
 Every discovered file or archive member emits frames in contiguous, non-interleaved per-target order (even under `-j N`):
 
 1. `{"type":"begin","path":"...","archive_path":["..."],"format":"<format_id>"}` (`archive_path` omitted on regular non-archive files; for archive targets, `path` is the outer OS archive path, `archive_path` is the ordered normalized POSIX member chain from outermost to innermost, and `format` is the **inner** data format)
-2. Zero or more match frames: `{"type":"match","path":"...","archive_path":["..."],"table":<string|null>,"kind":"schema"|"value"|"metadata", ...}`
+2. Zero or more match frames: `{"type":"match","path":"...","archive_path":["..."],"table":<string|null>,"kind":"table"|"schema"|"value"|"metadata", ...}`
 3. Optional non-fatal warning frame: `{"type":"warning","path":"...","archive_path":["..."],"code":"<warning_code>","message":"..."}` (`archive_path` omitted on non-archive files and archive-level warnings; `code` omitted when uncategorized)
 4. `{"type":"end","path":"...","archive_path":["..."],"stats":{"schema_matches":N,"value_matches":N,"metadata_matches":N,"rows_scanned":N,"columns_scanned":N}}`
 
@@ -37,6 +37,12 @@ If opening or parsing a file fails fatally, `begin` is followed directly by a `w
 ---
 
 ## 3. Coordinate Model
+
+### `MatchKind::Table` (`kind: "table"`)
+- `table: string` — top-level frame field carrying the table, sheet, or dataset container name.
+- `object_type: string` — container entry kind (e.g., `"table"` for SQLite/DuckDB or `"sheet"` for Excel).
+- `spans: [{start, end}]` — UTF-8 byte offsets into `table`.
+- In multi-table formats (`sqlite`, `duckdb`, `xlsx`), table/sheet matches are emitted in Pass 1 before scanning per-table columns and cell values, ensuring later tables/sheets remain discoverable under `-m` / `--max-count` caps. Excluded when `-c` / `--icolumn` filters are active.
 
 ### `MatchKind::Schema` (`kind: "schema"`)
 - `column: string` — top-level column name (for non-object JSON/JSONL root values, synthesized as `"value"`).
@@ -93,7 +99,7 @@ Across all nested-capable formats (Parquet, Arrow IPC, DuckDB, JSONL, JSON), `fi
 | Namespaced SQL (DuckDB non-`main` schemas) | `schema.table` | `"analytics.events"` |
 | Intra-file hierarchical containers (reserved for HDF5, Zarr) | Normalized POSIX `/` path, **no leading or trailing `/`** (`\` normalized to `/`) | `"obs"`, `"mod/rna/obs"` |
 
-Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}: {val}`, and `  {table}:[metadata] {k}: {v}` under `--heading` (and `{display_path}:{table}:...` under `--no-heading`, where `{display_path}` is `path` or `path!/member1!/member2`).
+Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}: {val}`, and `  {table}:[metadata] {k}: {v}` under `--heading` (and `{display_path}:[{object_type}]:{table}`, `{display_path}:{table}:...` under `--no-heading`, where `{display_path}` is `path` or `path!/member1!/member2`).
 
 ---
 
@@ -121,13 +127,13 @@ Human output renders `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}
 
 ## 8. Format Capability & Behavior Matrix
 
-| Format (`id`) | `table` Scope | Nested `field_path` | Metadata (`--metadata-only`) | Notes / Caveats |
+| Format (`id`) | `table` Scope (`kind: "table"`) | Nested `field_path` | Metadata (`--metadata-only`) | Notes / Caveats |
 | --- | --- | --- | --- | --- |
 | `parquet` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow + Parquet KV metadata | Leaf-level I/O pruning via `ProjectionMask::leaves` |
 | `arrow_ipc` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow schema metadata | Supports IPC file and stream formats |
-| `duckdb` | `"table"` (`main`) / `"schema.table"` | Yes (`STRUCT`, `LIST`, `ARRAY`, `MAP`) | Table names (`key: "table"`) | `VARIANT` scanned via SQL `CAST(... AS VARCHAR)` + `variant_typeof`; nested Arrow columns containing unsupported inner DuckDB types (e.g., `DECIMAL`/`UUID` inside `STRUCT`) fall back gracefully |
-| `sqlite` | `"table"` | No (flat SQL columns) | Table names (`key: "table"`) | Automatic `?mode=ro&immutable=1` fallback on busy locks |
-| `xlsx` | `"sheet"` | No (flat sheet cells) | Sheet names (`key: "sheet"`) | Pure-Rust `calamine` |
+| `duckdb` | `"table"` (`main`) / `"schema.table"` (`object_type: "table"`) | Yes (`STRUCT`, `LIST`, `ARRAY`, `MAP`) | No | `VARIANT` scanned via SQL `CAST(... AS VARCHAR)` + `variant_typeof`; nested Arrow columns containing unsupported inner DuckDB types (e.g., `DECIMAL`/`UUID` inside `STRUCT`) fall back gracefully |
+| `sqlite` | `"table"` (`object_type: "table"`) | No (flat SQL columns) | No | Automatic `?mode=ro&immutable=1` fallback on busy locks |
+| `xlsx` | `"sheet"` (`object_type: "sheet"`) | No (flat sheet cells) | No | Pure-Rust `calamine` |
 | `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` and `.zst` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
 | `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` and `.zst` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
 | `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); supports `.gz` and `.zst` streams; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |

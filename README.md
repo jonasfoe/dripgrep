@@ -169,9 +169,10 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `-i`, `--ignore-case` | Case-insensitive matching |
 | `-S`, `--smart-case` | Case-insensitive unless pattern has uppercase characters |
 | `-F`, `--fixed-strings` | Treat pattern as a literal string |
-| `--schema-only` | Search column/nested field names only (skip cell values and metadata) |
-| `--values-only` | Search text cell values only (skip schema and metadata) |
-| `--metadata-only` | Search file/container metadata entries only (skip schema and values) |
+| `--scope <SCOPE>` | Composable search scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated) |
+| `--schema-only` | Shorthand for `--scope schema`: search table/sheet names and column/nested field names only |
+| `--values-only` | Shorthand for `--scope values`: search text cell values only |
+| `--metadata-only` | Shorthand for `--scope metadata`: search file/container KV metadata entries only |
 | `--where <COL:VALUE>` | Typed `COLUMN_GLOB:VALUE` predicate (repeatable, ANDed per row; skips `PATTERN`) |
 | `-c`, `--column <GLOB>` | Restrict search to columns matching `GLOB` (case-sensitive, supports nested paths like `address.city` and Parquet leaf pruning; repeatable) |
 | `--icolumn <GLOB>` | Restrict search to columns matching `GLOB` (case-insensitive, supports nested paths; repeatable) |

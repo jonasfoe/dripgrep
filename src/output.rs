@@ -138,11 +138,20 @@ impl<W: Write, E: Write> Printer<W, E> {
                         self.any_file_printed = true;
                     }
                     self.out.write_all(b"  ")?;
-                    if let Some(tbl) = table {
+                    if !matches!(kind, MatchKind::Table { .. })
+                        && let Some(tbl) = table
+                    {
                         write_styled(&mut self.out, tbl, ANSI_TABLE, color)?;
                         self.out.write_all(b":")?;
                     }
                     match kind {
+                        MatchKind::Table { object_type, spans } => {
+                            let tbl = table.as_deref().unwrap_or("");
+                            write_styled(&mut self.out, &format!("[{object_type}]"), ANSI_TAG, color)?;
+                            self.out.write_all(b" ")?;
+                            write_highlighted(&mut self.out, tbl, spans, color)?;
+                            writeln!(self.out)
+                        }
                         MatchKind::Schema {
                             column,
                             field_path,
@@ -189,11 +198,20 @@ impl<W: Write, E: Write> Printer<W, E> {
                 } else {
                     write_styled(&mut self.out, &display_path, ANSI_PATH, color)?;
                     self.out.write_all(b":")?;
-                    if let Some(tbl) = table {
+                    if !matches!(kind, MatchKind::Table { .. })
+                        && let Some(tbl) = table
+                    {
                         write_styled(&mut self.out, tbl, ANSI_TABLE, color)?;
                         self.out.write_all(b":")?;
                     }
                     match kind {
+                        MatchKind::Table { object_type, spans } => {
+                            let tbl = table.as_deref().unwrap_or("");
+                            write_styled(&mut self.out, &format!("[{object_type}]"), ANSI_TAG, color)?;
+                            self.out.write_all(b":")?;
+                            write_highlighted(&mut self.out, tbl, spans, color)?;
+                            writeln!(self.out)
+                        }
                         MatchKind::Schema {
                             column,
                             field_path,
@@ -580,6 +598,15 @@ mod tests {
                 path: PathBuf::from("catalog.duckdb"),
                 archive_path: Vec::new(),
                 table: Some("Artist".to_owned()),
+                kind: MatchKind::Table {
+                    object_type: "table".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 6 }],
+                },
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("catalog.duckdb"),
+                archive_path: Vec::new(),
+                table: Some("Artist".to_owned()),
                 kind: MatchKind::Schema {
                     column: "Name".to_owned(),
                     field_path: None,
@@ -636,7 +663,7 @@ mod tests {
         }
         let s = String::from_utf8(out).unwrap();
         let expected = format!(
-            "{ANSI_PATH}catalog.duckdb{ANSI_RESET}\n  {ANSI_TABLE}Artist{ANSI_RESET}:{ANSI_TAG}[schema]{ANSI_RESET} {ANSI_MATCH}Name{ANSI_RESET} {ANSI_TYPE}(VARCHAR){ANSI_RESET}\n  {ANSI_TABLE}Artist{ANSI_RESET}:{ANSI_ROW}50{ANSI_RESET}:{ANSI_COL}Notes{ANSI_RESET}: line1\\n{ANSI_MATCH}Queen{ANSI_RESET}\\r\\n{ANSI_MATCH}Queen!{ANSI_RESET}\n  {ANSI_TAG}[metadata]{ANSI_RESET} {ANSI_MATCH}author{ANSI_RESET}: {ANSI_MATCH}Queen{ANSI_RESET} Studios\n"
+            "{ANSI_PATH}catalog.duckdb{ANSI_RESET}\n  {ANSI_TAG}[table]{ANSI_RESET} {ANSI_MATCH}Artist{ANSI_RESET}\n  {ANSI_TABLE}Artist{ANSI_RESET}:{ANSI_TAG}[schema]{ANSI_RESET} {ANSI_MATCH}Name{ANSI_RESET} {ANSI_TYPE}(VARCHAR){ANSI_RESET}\n  {ANSI_TABLE}Artist{ANSI_RESET}:{ANSI_ROW}50{ANSI_RESET}:{ANSI_COL}Notes{ANSI_RESET}: line1\\n{ANSI_MATCH}Queen{ANSI_RESET}\\r\\n{ANSI_MATCH}Queen!{ANSI_RESET}\n  {ANSI_TAG}[metadata]{ANSI_RESET} {ANSI_MATCH}author{ANSI_RESET}: {ANSI_MATCH}Queen{ANSI_RESET} Studios\n"
         );
         assert_eq!(s, expected);
         let e = String::from_utf8(err).unwrap();

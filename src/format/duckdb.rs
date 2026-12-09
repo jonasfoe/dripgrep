@@ -304,7 +304,40 @@ pub(crate) fn search_duckdb_file(
 
     let mut stats = FileStats::default();
 
-    for (schema_name, table_name) in tables {
+    let table_labels: Vec<String> = tables
+        .iter()
+        .map(|(schema_name, table_name)| {
+            if schema_name == "main" {
+                table_name.clone()
+            } else {
+                format!("{schema_name}.{table_name}")
+            }
+        })
+        .collect();
+
+    crate::format::emit_table_matches(
+        logical_path,
+        archive_path,
+        table_labels
+            .iter()
+            .map(|l| std::borrow::Cow::Borrowed(l.as_str())),
+        "table",
+        query,
+        &col_filter,
+        opts,
+        &mut stats,
+        cancel,
+        sink,
+    );
+
+    if !opts.scope.schema && !opts.scope.values {
+        return Ok(stats);
+    }
+    if matches!(query, SearchQuery::Where(p) if !opts.scope.values || p.is_empty()) {
+        return Ok(stats);
+    }
+
+    for ((schema_name, table_name), table_label) in tables.into_iter().zip(table_labels) {
         if cancel.load(Ordering::Relaxed)
             || opts
                 .max_count
@@ -313,11 +346,6 @@ pub(crate) fn search_duckdb_file(
             break;
         }
 
-        let table_label = if schema_name == "main" {
-            table_name.clone()
-        } else {
-            format!("{schema_name}.{table_name}")
-        };
         let qualified_table = format!(
             "{}.{}",
             quote_duckdb_ident(&schema_name),
@@ -416,29 +444,6 @@ fn search_duckdb_table_pattern(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
-    if opts.scope.metadata
-        && col_filter.is_empty()
-        && !opts
-            .max_count
-            .is_some_and(|limit| stats.total_matches() >= limit)
-    {
-        let spans = matcher.find_spans(table_label);
-        if !spans.is_empty() {
-            stats.metadata_matches += 1;
-            sink(SearchEvent::Match {
-                path: path.to_path_buf(),
-                archive_path: Vec::new(),
-                table: Some(table_label.to_owned()),
-                kind: MatchKind::Metadata {
-                    key: "table".to_owned(),
-                    value: table_label.to_owned(),
-                    key_spans: Vec::new(),
-                    spans,
-                },
-            });
-        }
-    }
-
     if opts.scope.schema {
         for col in cols {
             if let Some(limit) = opts.max_count

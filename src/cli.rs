@@ -20,6 +20,21 @@ use crate::output::{OutputFormat, Printer};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
 
+/// Target scopes selectable via `--scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScopeChoice {
+    /// Search all targets (tables/sheets, schema columns, values, and metadata).
+    All,
+    /// Search structural schema names (tables/sheets and column/nested field names).
+    Schema,
+    /// Search only table or sheet names.
+    Tables,
+    /// Search text cell values.
+    Values,
+    /// Search file/container metadata entries.
+    Metadata,
+}
+
 /// Controls when ANSI colors are emitted in human-readable output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ColorChoice {
@@ -76,16 +91,26 @@ pub struct Cli {
     #[arg(short = 'F', long)]
     pub fixed_strings: bool,
 
-    /// Search only schema (column and nested field names), skipping cell values and metadata.
-    #[arg(long, conflicts_with_all = ["values_only", "metadata_only"])]
+    /// Composable search scopes: all, schema, tables, values, metadata (repeatable or comma-separated).
+    #[arg(
+        long = "scope",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SCOPE",
+        conflicts_with_all = ["schema_only", "values_only", "metadata_only"]
+    )]
+    pub scopes: Vec<ScopeChoice>,
+
+    /// Search only schema (table/sheet names and column/nested field names), skipping cell values and metadata.
+    #[arg(long, conflicts_with_all = ["values_only", "metadata_only", "scopes"])]
     pub schema_only: bool,
 
     /// Search only text cell values, skipping schema and metadata.
-    #[arg(long, conflicts_with_all = ["schema_only", "metadata_only"])]
+    #[arg(long, conflicts_with_all = ["schema_only", "metadata_only", "scopes"])]
     pub values_only: bool,
 
     /// Search only file/container metadata entries, skipping schema and values.
-    #[arg(long, conflicts_with_all = ["schema_only", "values_only"])]
+    #[arg(long, conflicts_with_all = ["schema_only", "values_only", "scopes"])]
     pub metadata_only: bool,
 
     /// Restrict search to columns matching GLOB (case-sensitive, supports nested paths like address.city; repeatable).
@@ -200,7 +225,22 @@ impl Cli {
             .as_deref()
             .map(parse_byte_size)
             .transpose()?;
-        let scope = if self.schema_only {
+        let scope = if !self.scopes.is_empty() {
+            let mut combined = SearchScope::none();
+            for s in &self.scopes {
+                match s {
+                    ScopeChoice::All => combined = SearchScope::default(),
+                    ScopeChoice::Schema => {
+                        combined.schema = true;
+                        combined.tables = true;
+                    }
+                    ScopeChoice::Tables => combined.tables = true,
+                    ScopeChoice::Values => combined.values = true,
+                    ScopeChoice::Metadata => combined.metadata = true,
+                }
+            }
+            combined
+        } else if self.schema_only {
             SearchScope::schema_only()
         } else if self.values_only {
             SearchScope::values_only()

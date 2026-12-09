@@ -1759,18 +1759,24 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
         ]
     );
 
-    // Metadata-only finds table names (`events`, `users`)
+    // Schema-only and tables-only find table names (`events`, `users`), while metadata-only does not
+    for scope in [SearchScope::schema_only(), SearchScope::tables_only()] {
+        let mut t_cfg = SearchConfig::new("^events$", vec![sqlite_path.clone()]);
+        t_cfg.scope = scope;
+        let t_events = collect_events(&t_cfg);
+        assert!(t_events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                table: Some(t),
+                kind: MatchKind::Table { object_type, .. },
+                ..
+            } if t == "events" && object_type == "table"
+        )));
+    }
     let mut meta_cfg = SearchConfig::new("^events$", vec![sqlite_path.clone()]);
     meta_cfg.scope = SearchScope::metadata_only();
     let meta_events = collect_events(&meta_cfg);
-    assert!(meta_events.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Match {
-            table: Some(t),
-            kind: MatchKind::Metadata { key, value, .. },
-            ..
-        } if t == "events" && key == "table" && value == "events"
-    )));
+    assert!(meta_events.iter().all(|ev| !matches!(ev, SearchEvent::Match { .. })));
 
     // `--where` across integer, 0/1 boolean, and multi-clause AND (`user_id*:36` AND `status:failed`)
     let and_cfg = SearchConfig::new_where(
@@ -2478,7 +2484,7 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
     let corrupt_xlsx = dir.path().join("broken.xlsx");
     fs::write(&corrupt_xlsx, b"not a valid zip xlsx").unwrap();
 
-    // 1. Combined pattern search finds metadata sheet names, schema columns, and cell values
+    // 1. Combined pattern search finds schema sheet names, schema columns, and cell values
     let cfg = SearchConfig::new("berlin|Orders|email", vec![dir.path().to_path_buf()]);
     let evs = collect_events(&cfg);
     assert!(evs.iter().any(|ev| matches!(
@@ -2494,9 +2500,9 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
         SearchEvent::Match {
             path,
             table: Some(t),
-            kind: MatchKind::Metadata { key, value, .. },
+            kind: MatchKind::Table { object_type, .. },
             ..
-        } if path == &xlsx_path && t == "Orders" && key == "sheet" && value == "Orders"
+        } if path == &xlsx_path && t == "Orders" && object_type == "sheet"
     )));
     assert!(evs.iter().any(|ev| matches!(
         ev,
@@ -3481,6 +3487,7 @@ fn sorted_match_signatures(events: &[SearchEvent]) -> Vec<(PathBuf, Vec<String>,
                 ..
             } => {
                 let k = match kind {
+                    MatchKind::Table { .. } => "table",
                     MatchKind::Schema { .. } => "schema",
                     MatchKind::Value { .. } => "value",
                     MatchKind::Metadata { .. } => "metadata",
@@ -4005,4 +4012,180 @@ fn cli_color_flag_auto_always_ansi_never_and_json() {
     for line in json_str.lines() {
         let _: serde_json::Value = serde_json::from_str(line).unwrap();
     }
+}
+
+#[test]
+fn two_pass_table_first_schema_ordering_under_max_count_and_scope_flag() {
+    let dir = tempdir().unwrap();
+
+    // 1. XLSX: first sheet has many columns (`col0..col4`), later sheets (`Orders`, `Summary`) would starve without Pass 1
+    let xlsx_path = dir.path().join("multi.xlsx");
+    write_minimal_xlsx(&xlsx_path);
+
+    let mut xlsx_cfg = SearchConfig::new("", vec![xlsx_path.clone()]);
+    xlsx_cfg.scope = SearchScope::schema_only();
+    xlsx_cfg.max_count = Some(3);
+    let xlsx_evs = collect_events(&xlsx_cfg);
+    let xlsx_kinds: Vec<(&'static str, Option<String>)> = xlsx_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { table, kind, .. } => Some((
+                match kind {
+                    MatchKind::Table { object_type, .. } => {
+                        assert_eq!(object_type, "sheet");
+                        "table"
+                    }
+                    MatchKind::Schema { .. } => "schema",
+                    _ => "other",
+                },
+                table.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        xlsx_kinds,
+        vec![
+            ("table", Some("Users".to_owned())),
+            ("table", Some("Orders".to_owned())),
+            ("schema", Some("Users".to_owned())),
+        ]
+    );
+
+    // 2. SQLite: all tables emitted first in schema mode before columns under `-m 3`
+    let sqlite_path = dir.path().join("multi.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (event_id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT);
+             CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);",
+        )
+        .unwrap();
+    }
+    let mut sq_cfg = SearchConfig::new("", vec![sqlite_path.clone()]);
+    sq_cfg.scope = SearchScope::schema_only();
+    sq_cfg.max_count = Some(3);
+    let sq_evs = collect_events(&sq_cfg);
+    let sq_kinds: Vec<(&'static str, Option<String>)> = sq_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { table, kind, .. } => Some((
+                match kind {
+                    MatchKind::Table { object_type, .. } => {
+                        assert_eq!(object_type, "table");
+                        "table"
+                    }
+                    MatchKind::Schema { .. } => "schema",
+                    _ => "other",
+                },
+                table.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sq_kinds,
+        vec![
+            ("table", Some("events".to_owned())),
+            ("table", Some("users".to_owned())),
+            ("schema", Some("events".to_owned())),
+        ]
+    );
+
+    // 3. DuckDB: all tables emitted first before columns under `-m 3`
+    #[cfg(feature = "duckdb")]
+    {
+        let duck_path = dir.path().join("multi.duckdb");
+        {
+            let conn = duckdb::Connection::open(&duck_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE events (event_id INTEGER, status VARCHAR);
+                 CREATE SCHEMA analytics;
+                 CREATE TABLE analytics.users (id INTEGER, email VARCHAR);",
+            )
+            .unwrap();
+        }
+        let mut d_cfg = SearchConfig::new("", vec![duck_path.clone()]);
+        d_cfg.scope = SearchScope::schema_only();
+        d_cfg.max_count = Some(3);
+        let d_evs = collect_events(&d_cfg);
+        let d_kinds: Vec<(&'static str, Option<String>)> = d_evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match { table, kind, .. } => Some((
+                    match kind {
+                        MatchKind::Table { object_type, .. } => {
+                            assert_eq!(object_type, "table");
+                            "table"
+                        }
+                        MatchKind::Schema { .. } => "schema",
+                        _ => "other",
+                    },
+                    table.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            d_kinds,
+            vec![
+                ("table", Some("analytics.users".to_owned())),
+                ("table", Some("events".to_owned())),
+                ("schema", Some("analytics.users".to_owned())),
+            ]
+        );
+    }
+
+    // 4. `--scope` CLI combinations (`tables`, `schema,metadata`, conflict with `--schema-only`)
+    let pq_path = dir.path().join("meta.parquet");
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("Orders".to_owned(), "parquet_note".to_owned());
+    let batch = build_fixture_batch();
+    let schema = std::sync::Arc::new(batch.schema().as_ref().clone().with_metadata(meta));
+    let batch_with_meta = arrow_array::RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
+    write_parquet(&pq_path, &batch_with_meta);
+
+    let tables_cli = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--json", "--scope", "tables", "Orders", xlsx_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(tables_cli.status.success());
+    let tables_lines: Vec<Value> = String::from_utf8(tables_cli.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "match")
+        .collect();
+    assert_eq!(tables_lines.len(), 1);
+    assert_eq!(tables_lines[0]["kind"], "table");
+    assert_eq!(tables_lines[0]["object_type"], "sheet");
+    assert_eq!(tables_lines[0]["table"], "Orders");
+
+    let combo_cli = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args([
+            "--json",
+            "--scope",
+            "tables,metadata",
+            "Orders",
+            xlsx_path.to_str().unwrap(),
+            pq_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(combo_cli.status.success());
+    let combo_kinds: Vec<String> = String::from_utf8(combo_cli.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "match")
+        .map(|v| v["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(combo_kinds.contains(&"table".to_owned()));
+    assert!(combo_kinds.contains(&"metadata".to_owned()));
+
+    let conflict_cli = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args(["--scope", "schema", "--schema-only", "Orders", xlsx_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_cli.status.code(), Some(2));
 }
