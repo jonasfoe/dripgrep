@@ -79,7 +79,7 @@ cargo run --release -- "email" ./testdata
 - **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), streaming CSV / TSV / JSONL, and opt-in JSON (`-t json`), including `.gz` / `.zst` streams.
 - **Search targets:** Table/sheet names, schema column and nested field paths, file/container metadata, and text cell values (plus `--all-types` for non-text scalars).
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
-- **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, and `.mzpeak`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.xlsx`/`.duckdb`.
+- **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.xlsx`/`.duckdb`.
 - **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet metadata/column pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
 
 ## Usage
@@ -188,8 +188,8 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `-t`, `--type <TYPE>` | Search only files matching `TYPE` (repeatable; e.g. `-t parquet`, `-t json`) |
 | `-T`, `--type-not <TYPE>` | Exclude files matching `TYPE` (repeatable; e.g. `-T csv`) |
 | `--type-list` | Print all supported format types and extensions (combine with `--json` for machine output) |
-| `-z`, `--search-zip` | Search inside compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`; uncompressed `.tar`/`Stored` `.zip`/`.mzpeak` and single-file `.gz`/`.zst` streams are searched by default) |
-| `--no-archives` | Disable all archive container traversal (including default uncompressed `.tar`/`.zip`/`.mzpeak` and explicit archive paths; single-file `.gz`/`.zst` streams still run) |
+| `-z`, `--search-zip` | Search inside compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`; uncompressed `.tar`/`Stored` `.zip`/`.mzpeak`/`.tacozip` and single-file `.gz`/`.zst` streams are searched by default) |
+| `--no-archives` | Disable all archive container traversal (including default uncompressed `.tar`/`.zip`/`.mzpeak`/`.tacozip` and explicit archive paths; single-file `.gz`/`.zst` streams still run) |
 | `--max-archive-member-size <SIZE>` | Maximum decompressed/extracted bytes per archive member (`512M` default, `0` = unlimited; zero-copy `Stored` Parquet/Arrow/XLSX exempt) |
 | `--max-archive-depth <N>` | Maximum nested archive recursion depth (`1` default; inner `.gz`/`.zst` on a data file does not consume archive depth) |
 | `--password <RULE>` | Password rule (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`, repeatable; prefer `--password-file` for real secrets) |

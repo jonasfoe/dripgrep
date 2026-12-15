@@ -4189,3 +4189,75 @@ fn two_pass_table_first_schema_ordering_under_max_count_and_scope_flag() {
         .unwrap();
     assert_eq!(conflict_cli.status.code(), Some(2));
 }
+
+#[test]
+fn tacozip_container_searches_parquet_and_collection_metadata() {
+    let dir = tempdir().unwrap();
+    let two_rg_pq = build_two_rg_parquet_bytes();
+    let taco_path = dir.path().join("sentinel.tacozip");
+    let collection_json =
+        br#"{"id":"sentinel-2-berlin","title":"Berlin EO Stack","providers":[{"name":"ESA"}]}"#;
+
+    fs::write(
+        &taco_path,
+        build_stored_zip(&[
+            ("COLLECTION.json", collection_json),
+            ("METADATA/samples.parquet", &two_rg_pq),
+        ]),
+    )
+    .unwrap();
+
+    // Default search (no -z, no -t json) searches Parquet schema/values and COLLECTION.json metadata
+    let default_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let default_evs = collect_events(&default_cfg);
+    assert!(
+        default_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                path,
+                archive_path,
+                kind: MatchKind::Value { column, value, .. },
+                ..
+            } if path == &taco_path
+                && archive_path == &vec!["METADATA/samples.parquet".to_owned()]
+                && column == "email"
+                && value.contains("berlin")
+        )),
+        "expected value match inside METADATA/samples.parquet: {default_evs:?}"
+    );
+    assert!(
+        default_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                path,
+                archive_path,
+                kind: MatchKind::Metadata { key, value, .. },
+                ..
+            } if path == &taco_path
+                && archive_path == &vec!["COLLECTION.json".to_owned()]
+                && key == "id"
+                && value == "sentinel-2-berlin"
+        )),
+        "expected metadata match inside COLLECTION.json: {default_evs:?}"
+    );
+
+    // Metadata-only search still finds flattened COLLECTION.json keys/values
+    let mut meta_cfg = SearchConfig::new("ESA", vec![taco_path.clone()]);
+    meta_cfg.scope = SearchScope::metadata_only();
+    let meta_evs = collect_events(&meta_cfg);
+    assert!(
+        meta_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                path,
+                archive_path,
+                kind: MatchKind::Metadata { key, value, .. },
+                ..
+            } if path == &taco_path
+                && archive_path == &vec!["COLLECTION.json".to_owned()]
+                && key == "providers[].name"
+                && value == "ESA"
+        )),
+        "expected flattened array metadata match inside COLLECTION.json: {meta_evs:?}"
+    );
+}

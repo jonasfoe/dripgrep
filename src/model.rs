@@ -167,6 +167,7 @@ pub enum ArchiveKind {
     Tar,
     Zip,
     MzPeak,
+    TacoZip,
     TarGz,
     TarZst,
 }
@@ -191,6 +192,8 @@ impl ArchiveKind {
             Some(Self::Zip)
         } else if lower.ends_with(".mzpeak") {
             Some(Self::MzPeak)
+        } else if lower.ends_with(".tacozip") {
+            Some(Self::TacoZip)
         } else {
             None
         }

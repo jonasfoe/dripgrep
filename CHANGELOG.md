@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **TACO (`.tacozip`) container support:** Added `.tacozip` to zero-extraction ZIP container traversal alongside `.mzpeak`, searching inner Parquet/tabular entries and `COLLECTION.json` metadata by default.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

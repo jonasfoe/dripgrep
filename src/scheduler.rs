@@ -790,7 +790,10 @@ pub(crate) fn run_parallel_search(
                                 explicit_file,
                             } if matches!(
                                 kind,
-                                ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::Tar
+                                ArchiveKind::Zip
+                                    | ArchiveKind::MzPeak
+                                    | ArchiveKind::TacoZip
+                                    | ArchiveKind::Tar
                             ) =>
                             {
                                 let size_bytes = file.size_bytes;

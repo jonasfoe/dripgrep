@@ -1,6 +1,6 @@
-//! Systematic archive & container traversal (`.tar`, `.zip`, `.mzpeak`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`).
+//! Systematic archive & container traversal (`.tar`, `.zip`, `.mzpeak`, `.tacozip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`).
 //!
-//! Uncompressed `.tar`, `Stored` `.zip`, and `.mzpeak` members use zero-extraction
+//! Uncompressed `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip` members use zero-extraction
 //! [`FileSlice`] / [`FileSliceCursor`] reads where supported (Parquet, Arrow IPC,
 //! Excel `.xlsx`, and streaming text), while compressed members (`-z` or explicit
 //! single-file archive arguments) stream in bounded memory or spill to a concurrency-capped
@@ -367,12 +367,17 @@ fn might_accept_db_member(walk: &WalkOptions) -> bool {
     }
 }
 
-fn is_mzpeak_manifest(outer_kind: ArchiveKind, normalized_member: &str) -> bool {
-    outer_kind == ArchiveKind::MzPeak
-        && (normalized_member.eq_ignore_ascii_case("mzpeak_index.json")
-            || normalized_member
-                .to_ascii_lowercase()
-                .ends_with("/mzpeak_index.json"))
+fn is_container_json_manifest(outer_kind: ArchiveKind, normalized_member: &str) -> bool {
+    let lower = normalized_member.to_ascii_lowercase();
+    match outer_kind {
+        ArchiveKind::MzPeak => {
+            lower == "mzpeak_index.json" || lower.ends_with("/mzpeak_index.json")
+        }
+        ArchiveKind::TacoZip => {
+            lower == "collection.json" || lower.ends_with("/collection.json")
+        }
+        _ => false,
+    }
 }
 
 fn flatten_json_manifest(prefix: &str, val: &Value, out: &mut Vec<(String, String)>) {
@@ -481,7 +486,7 @@ fn emit_member_result(
     }
 }
 
-/// Search an archive container (`tar`, `zip`, `mzpeak`, `tar.gz`, `tar.zst`) at `path`.
+/// Search an archive container (`tar`, `zip`, `mzpeak`, `tacozip`, `tar.gz`, `tar.zst`) at `path`.
 ///
 /// Each scanned inner data member is emitted atomically as a complete `Vec<SearchEvent>`
 /// (`Begin -> Match* -> (Warning) -> End` or `Begin -> Warning`), while archive-level
@@ -525,7 +530,7 @@ pub(crate) fn search_archive_cancellable(
     };
 
     let res = match kind {
-        ArchiveKind::Zip | ArchiveKind::MzPeak => match File::open(path) {
+        ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => match File::open(path) {
             Ok(file) => ctx.scan_zip_archive(file, true, Vec::new(), 0),
             Err(err) => Err(DripError::Io(err)),
         },
@@ -697,7 +702,7 @@ pub(crate) fn index_random_access_archive(
     let mut initial_zip_handle = None;
 
     match kind {
-        ArchiveKind::Zip | ArchiveKind::MzPeak => {
+        ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => {
             let file = match File::open(path) {
                 Ok(f) => f,
                 Err(err) => {
@@ -801,8 +806,8 @@ pub(crate) fn index_random_access_archive(
                     continue;
                 }
 
-                // 2. Special mzPeak JSON manifest metadata
-                if is_mzpeak_manifest(kind, &normalized_member) {
+                // 2. Special container JSON manifest metadata (mzpeak_index.json / COLLECTION.json)
+                if is_container_json_manifest(kind, &normalized_member) {
                     if !is_stored && !allow_compressed {
                         skipped_compressed += 1;
                         continue;
@@ -1367,7 +1372,7 @@ impl<'a> ArchiveContext<'a> {
     ) -> Result<(), DripError> {
         if let Some(range) = raw_range {
             match nested_kind {
-                ArchiveKind::Zip | ArchiveKind::MzPeak => {
+                ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => {
                     let cursor = FileSliceCursor::open(self.outer_path, range)?;
                     return self.scan_zip_archive(cursor, false, child_path, depth);
                 }
@@ -1401,10 +1406,16 @@ impl<'a> ArchiveContext<'a> {
         };
 
         match (nested_kind, extracted) {
-            (ArchiveKind::Zip | ArchiveKind::MzPeak, ExtractedData::Memory(bytes)) => {
+            (
+                ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
+                ExtractedData::Memory(bytes),
+            ) => {
                 self.scan_zip_archive(Cursor::new(bytes), false, child_path, depth)
             }
-            (ArchiveKind::Zip | ArchiveKind::MzPeak, ExtractedData::TempFile(tf, _permit)) => {
+            (
+                ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
+                ExtractedData::TempFile(tf, _permit),
+            ) => {
                 let file = File::open(&tf)?;
                 self.scan_zip_archive(file, false, child_path, depth)
             }
@@ -2108,8 +2119,8 @@ impl<'a> ArchiveContext<'a> {
                 continue;
             }
 
-            // 2. Special mzPeak JSON manifest metadata
-            if depth == 0 && is_mzpeak_manifest(self.outer_kind, &normalized_member) {
+            // 2. Special container JSON manifest metadata (mzpeak_index.json / COLLECTION.json)
+            if depth == 0 && is_container_json_manifest(self.outer_kind, &normalized_member) {
                 if !is_stored && !self.allow_compressed {
                     skipped_compressed += 1;
                     continue;
@@ -2264,7 +2275,7 @@ impl<'a> ArchiveContext<'a> {
                             }
                             let res = match (nested_kind, extracted) {
                                 (
-                                    ArchiveKind::Zip | ArchiveKind::MzPeak,
+                                    ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
                                     ExtractedData::Memory(bytes),
                                 ) => self.scan_zip_archive(
                                     Cursor::new(bytes),
@@ -2273,7 +2284,7 @@ impl<'a> ArchiveContext<'a> {
                                     next_depth,
                                 ),
                                 (
-                                    ArchiveKind::Zip | ArchiveKind::MzPeak,
+                                    ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
                                     ExtractedData::TempFile(tf, _),
                                 ) => File::open(&tf).map_err(DripError::Io).and_then(|f| {
                                     self.scan_zip_archive(
