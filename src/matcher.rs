@@ -265,6 +265,24 @@ impl FieldPredicate {
     pub fn value_bool(&self) -> Option<bool> {
         self.value_bool
     }
+
+    /// Return the exact literal value if this predicate is case-sensitive and contains no wildcards.
+    pub fn exact_case_sensitive_str(&self) -> Option<&str> {
+        (!self.case_insensitive && self.string_glob.is_none()).then_some(self.raw_value.as_str())
+    }
+
+    /// Return a non-empty literal prefix before any `*` or `?` wildcard when case-sensitive.
+    pub fn case_sensitive_prefix(&self) -> Option<&str> {
+        if self.case_insensitive {
+            return None;
+        }
+        let cutoff = self
+            .raw_value
+            .find(['*', '?'])
+            .unwrap_or(self.raw_value.len());
+        let prefix = &self.raw_value[..cutoff];
+        (!prefix.is_empty()).then_some(prefix)
+    }
 }
 
 /// Active search query mode: regex/literal pattern or typed `column:value` predicates.

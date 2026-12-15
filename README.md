@@ -80,7 +80,7 @@ cargo run --release -- "email" ./testdata
 - **Search targets:** Table/sheet names, schema column and nested field paths, file/container metadata, and text cell values (`--all-types` for scalars, `--binary-as-utf8` for raw binary/BLOB).
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
 - **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.xlsx`/`.duckdb`.
-- **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet metadata/column pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
+- **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet row-group/column/Bloom/dictionary pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
 
 ## Usage
 

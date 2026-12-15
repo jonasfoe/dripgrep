@@ -3,25 +3,60 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_schema::{DataType, Schema};
+use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
-use parquet::file::reader::ChunkReader;
+use parquet::basic::{Encoding, PageType, SortOrder, Type as PhysicalType};
+use parquet::bloom_filter::Sbbf;
+use parquet::column::page::{Page, PageReader};
+use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::file::reader::{ChunkReader, Length};
+use parquet::file::serialized_reader::SerializedPageReader;
+use parquet::file::statistics::Statistics;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use crate::error::DripError;
 use crate::format::FileSearchOptions;
 use crate::format::container::{ByteRange, FileSlice};
-use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
-    NestedPlan, WherePlan, search_metadata_for_table, search_record_batch_where_filtered,
-    search_record_batch_with_options_filtered, search_schema_filtered,
+    NestedPlan, WherePlan, is_binary_type, is_text_type, search_metadata_for_table,
+    search_record_batch_where_filtered, search_record_batch_with_options_filtered,
+    search_schema_filtered,
 };
+
+struct SharedChunkReader<R>(Arc<R>);
+
+impl<R> Clone for SharedChunkReader<R> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<R: ChunkReader> Length for SharedChunkReader<R> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+}
+
+impl<R: ChunkReader> ChunkReader for SharedChunkReader<R> {
+    type T = R::T;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        self.0.get_read(start)
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.0.get_bytes(start, length)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct RowGroupResult {
@@ -37,13 +72,30 @@ pub(crate) enum ParquetPlan {
     },
     FanOut {
         metadata: ArrowReaderMetadata,
-        projection: ProjectionMask,
         header_events: Vec<SearchEvent>,
         depth_warning: Option<SearchEvent>,
         schema_matches: u64,
         metadata_matches: u64,
         columns_scanned: usize,
-        row_groups: Vec<(usize, u64)>,
+        row_groups: Vec<(usize, u64, ProjectionMask)>,
+    },
+}
+
+#[derive(Clone)]
+struct ProjectedLeaf {
+    leaf_idx: usize,
+    arrow_type: Option<DataType>,
+}
+
+enum ParquetLeafPlan {
+    Pattern {
+        base_projection: ProjectionMask,
+        leaves: Vec<ProjectedLeaf>,
+        leaf_aligned: bool,
+    },
+    Where {
+        base_projection: ProjectionMask,
+        per_pred_leaves: Vec<Vec<ProjectedLeaf>>,
     },
 }
 
@@ -54,16 +106,32 @@ fn count_pq_leaves(ty: &ParquetType) -> usize {
     }
 }
 
+fn single_leaf_scalar_type(dt: &DataType) -> Option<DataType> {
+    match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => single_leaf_scalar_type(f.data_type()),
+        DataType::Struct(_) | DataType::Map(_, _) | DataType::Union(_, _) | DataType::RunEndEncoded(_, _) => None,
+        DataType::Dictionary(_, val_dt) => Some((**val_dt).clone()),
+        _ => Some(dt.clone()),
+    }
+}
+
 fn collect_leaves_for_pattern(
     arrow_dt: &DataType,
     pq_ty: &ParquetType,
     leaf_offset: usize,
     plan: &NestedPlan,
-    out_leaves: &mut Vec<usize>,
+    out_leaves: &mut Vec<ProjectedLeaf>,
 ) {
     match (arrow_dt, pq_ty, plan) {
         (_, ParquetType::PrimitiveType { .. }, _) => {
-            out_leaves.push(leaf_offset);
+            out_leaves.push(ProjectedLeaf {
+                leaf_idx: leaf_offset,
+                arrow_type: single_leaf_scalar_type(arrow_dt),
+            });
         }
         (
             DataType::Struct(a_fields),
@@ -94,7 +162,15 @@ fn collect_leaves_for_pattern(
         }
         _ => {
             let leaves = count_pq_leaves(pq_ty);
-            out_leaves.extend(leaf_offset..leaf_offset + leaves);
+            let scalar_ty = (leaves == 1)
+                .then(|| single_leaf_scalar_type(arrow_dt))
+                .flatten();
+            for leaf_idx in leaf_offset..leaf_offset + leaves {
+                out_leaves.push(ProjectedLeaf {
+                    leaf_idx,
+                    arrow_type: scalar_ty.clone(),
+                });
+            }
         }
     }
 }
@@ -104,14 +180,17 @@ fn collect_leaves_for_where(
     pq_ty: &ParquetType,
     leaf_offset: usize,
     plans: &[&WherePlan],
-    out_leaves: &mut Vec<usize>,
+    out_leaves: &mut Vec<ProjectedLeaf>,
 ) {
     if plans.is_empty() {
         return;
     }
     match (arrow_dt, pq_ty) {
         (_, ParquetType::PrimitiveType { .. }) => {
-            out_leaves.push(leaf_offset);
+            out_leaves.push(ProjectedLeaf {
+                leaf_idx: leaf_offset,
+                arrow_type: single_leaf_scalar_type(arrow_dt),
+            });
         }
         (
             DataType::Struct(a_fields),
@@ -150,7 +229,15 @@ fn collect_leaves_for_where(
         }
         _ => {
             let leaves = count_pq_leaves(pq_ty);
-            out_leaves.extend(leaf_offset..leaf_offset + leaves);
+            let scalar_ty = (leaves == 1)
+                .then(|| single_leaf_scalar_type(arrow_dt))
+                .flatten();
+            for leaf_idx in leaf_offset..leaf_offset + leaves {
+                out_leaves.push(ProjectedLeaf {
+                    leaf_idx,
+                    arrow_type: scalar_ty.clone(),
+                });
+            }
         }
     }
 }
@@ -165,7 +252,7 @@ fn build_parquet_projection(
     binary_as_utf8: bool,
     max_depth: usize,
     depth_truncated: &mut bool,
-) -> Option<(ProjectionMask, usize)> {
+) -> Option<(ParquetLeafPlan, usize)> {
     let pq_root_fields = parquet_schema.root_schema().get_fields();
     let leaf_aligned = arrow_schema.fields().len() == pq_root_fields.len()
         && arrow_schema
@@ -177,7 +264,7 @@ fn build_parquet_projection(
     match query {
         SearchQuery::Pattern(_) => {
             let mut root_indices = Vec::new();
-            let mut leaf_indices = Vec::new();
+            let mut leaves = Vec::new();
             let mut leaf_offset = 0usize;
 
             for (idx, field) in arrow_schema.fields().iter().enumerate() {
@@ -202,28 +289,41 @@ fn build_parquet_projection(
                             &pq_root_fields[idx],
                             leaf_offset,
                             &plan,
-                            &mut leaf_indices,
+                            &mut leaves,
                         );
                     }
                 }
                 leaf_offset += pq_leaves;
             }
 
-            let mask = if leaf_aligned {
-                ProjectionMask::leaves(parquet_schema, leaf_indices)
+            let base_projection = if leaf_aligned {
+                ProjectionMask::leaves(parquet_schema, leaves.iter().map(|l| l.leaf_idx))
             } else {
                 ProjectionMask::roots(parquet_schema, root_indices.iter().copied())
             };
-            Some((mask, root_indices.len()))
+            Some((
+                ParquetLeafPlan::Pattern {
+                    base_projection,
+                    leaves,
+                    leaf_aligned,
+                },
+                root_indices.len(),
+            ))
         }
         SearchQuery::Where(preds) => {
             if preds.is_empty() {
-                return Some((ProjectionMask::none(parquet_schema.num_columns()), 0));
+                return Some((
+                    ParquetLeafPlan::Where {
+                        base_projection: ProjectionMask::none(parquet_schema.num_columns()),
+                        per_pred_leaves: Vec::new(),
+                    },
+                    0,
+                ));
             }
-            let mut plans_by_col: Vec<Vec<WherePlan>> =
+            let mut plans_by_col: Vec<Vec<(usize, WherePlan)>> =
                 (0..arrow_schema.fields().len()).map(|_| Vec::new()).collect();
 
-            for pred in preds {
+            for (pred_idx, pred) in preds.iter().enumerate() {
                 let mut pred_matched_any = false;
                 for (idx, field) in arrow_schema.fields().iter().enumerate() {
                     if let Some(plan) = WherePlan::build_root(
@@ -235,7 +335,7 @@ fn build_parquet_projection(
                         max_depth,
                         depth_truncated,
                     ) {
-                        plans_by_col[idx].push(plan);
+                        plans_by_col[idx].push((pred_idx, plan));
                         pred_matched_any = true;
                     }
                 }
@@ -245,7 +345,8 @@ fn build_parquet_projection(
             }
 
             let mut root_indices = Vec::new();
-            let mut leaf_indices = Vec::new();
+            let mut all_leaves = Vec::new();
+            let mut per_pred_leaves: Vec<Vec<ProjectedLeaf>> = vec![Vec::new(); preds.len()];
             let mut leaf_offset = 0usize;
 
             for (idx, field) in arrow_schema.fields().iter().enumerate() {
@@ -257,27 +358,515 @@ fn build_parquet_projection(
                 if !plans_by_col[idx].is_empty() {
                     root_indices.push(idx);
                     if leaf_aligned {
-                        let refs: Vec<&WherePlan> = plans_by_col[idx].iter().collect();
+                        let refs: Vec<&WherePlan> =
+                            plans_by_col[idx].iter().map(|(_, p)| p).collect();
                         collect_leaves_for_where(
                             field.data_type(),
                             &pq_root_fields[idx],
                             leaf_offset,
                             &refs,
-                            &mut leaf_indices,
+                            &mut all_leaves,
                         );
+                        for (pred_idx, dst) in per_pred_leaves.iter_mut().enumerate() {
+                            let pred_refs: Vec<&WherePlan> = plans_by_col[idx]
+                                .iter()
+                                .filter(|(pi, _)| *pi == pred_idx)
+                                .map(|(_, p)| p)
+                                .collect();
+                            if !pred_refs.is_empty() {
+                                collect_leaves_for_where(
+                                    field.data_type(),
+                                    &pq_root_fields[idx],
+                                    leaf_offset,
+                                    &pred_refs,
+                                    dst,
+                                );
+                            }
+                        }
                     }
                 }
                 leaf_offset += pq_leaves;
             }
 
-            let mask = if leaf_aligned {
-                ProjectionMask::leaves(parquet_schema, leaf_indices)
+            let base_projection = if leaf_aligned {
+                ProjectionMask::leaves(parquet_schema, all_leaves.iter().map(|l| l.leaf_idx))
             } else {
                 ProjectionMask::roots(parquet_schema, root_indices.iter().copied())
             };
-            Some((mask, root_indices.len()))
+            Some((
+                ParquetLeafPlan::Where {
+                    base_projection,
+                    per_pred_leaves,
+                },
+                root_indices.len(),
+            ))
         }
     }
+}
+
+fn next_lex_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    for idx in (0..out.len()).rev() {
+        if out[idx] < u8::MAX {
+            out[idx] += 1;
+            out.truncate(idx + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn is_column_all_null(col_meta: &ColumnChunkMetaData) -> bool {
+    let n = col_meta.num_values();
+    n > 0
+        && col_meta
+            .statistics()
+            .and_then(Statistics::null_count_opt)
+            .is_some_and(|nulls| nulls == n as u64)
+}
+
+fn stats_prune_where_leaf(
+    col_meta: &ColumnChunkMetaData,
+    dt: &DataType,
+    pred: &FieldPredicate,
+    binary_as_utf8: bool,
+) -> bool {
+    let Some(stats) = col_meta.statistics() else {
+        return false;
+    };
+    let deprecated = stats.is_min_max_deprecated();
+    let unsigned_order = col_meta.column_descr().sort_order() == SortOrder::UNSIGNED;
+
+    match (dt, stats) {
+        (DataType::Int8 | DataType::Int16 | DataType::Int32, Statistics::Int32(vs)) => {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_i64(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            target < i64::from(min) || target > i64::from(max)
+        }
+        (DataType::Int64, Statistics::Int64(vs)) => {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_i64(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            target < min || target > max
+        }
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32, Statistics::Int32(vs))
+            if !deprecated && unsigned_order =>
+        {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_u64(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            let min_u = u64::from(min as u32);
+            let max_u = u64::from(max as u32);
+            min_u <= max_u && (target < min_u || target > max_u)
+        }
+        (DataType::UInt64, Statistics::Int64(vs)) if !deprecated && unsigned_order => {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_u64(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            let min_u = min as u64;
+            let max_u = max as u64;
+            min_u <= max_u && (target < min_u || target > max_u)
+        }
+        (DataType::Float32, Statistics::Float(vs)) if !deprecated => {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_f64(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            let t = target as f32;
+            t.is_finite() && min.is_finite() && max.is_finite() && (t < min || t > max)
+        }
+        (DataType::Float64, Statistics::Double(vs)) if !deprecated => {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_f64(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            target.is_finite()
+                && min.is_finite()
+                && max.is_finite()
+                && (target < min || target > max)
+        }
+        (DataType::Boolean, Statistics::Boolean(vs)) => {
+            let (Some(target), Some(&min), Some(&max)) =
+                (pred.value_bool(), vs.min_opt(), vs.max_opt())
+            else {
+                return false;
+            };
+            (!target && min) || (target && !max)
+        }
+        (_, Statistics::ByteArray(vs))
+            if !deprecated
+                && unsigned_order
+                && (is_text_type(dt) || (binary_as_utf8 && is_binary_type(dt))) =>
+        {
+            let (Some(min), Some(max)) = (vs.min_opt(), vs.max_opt()) else {
+                return false;
+            };
+            if let Some(exact) = pred.exact_case_sensitive_str() {
+                let target = exact.as_bytes();
+                return target < min.data() || target > max.data();
+            }
+            if let Some(prefix) = pred.case_sensitive_prefix() {
+                let p = prefix.as_bytes();
+                if max.data() < p {
+                    return true;
+                }
+                if let Some(hi) = next_lex_prefix(p)
+                    && min.data() >= hi.as_slice()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn bloom_prune_where_leaf<R: ChunkReader + 'static>(
+    reader: &SharedChunkReader<R>,
+    col_meta: &ColumnChunkMetaData,
+    dt: &DataType,
+    pred: &FieldPredicate,
+    binary_as_utf8: bool,
+) -> bool {
+    if col_meta.bloom_filter_offset().is_none() {
+        return false;
+    }
+
+    // Reject impossible fixed-length byte target widths without even fetching the Bloom filter.
+    if matches!(dt, DataType::FixedSizeBinary(_))
+        && binary_as_utf8
+        && let Some(exact) = pred.exact_case_sensitive_str()
+    {
+        let expected_len = col_meta.column_descr().type_length();
+        if expected_len >= 0 && exact.len() != expected_len as usize {
+            return true;
+        }
+    }
+
+    let Ok(Some(sbbf)) = Sbbf::read_from_column_chunk(col_meta, reader) else {
+        return false;
+    };
+
+    match (dt, col_meta.column_descr().physical_type()) {
+        (DataType::Int8 | DataType::Int16 | DataType::Int32, PhysicalType::INT32) => pred
+            .value_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .is_some_and(|v| !sbbf.check(&v)),
+        (DataType::Int64, PhysicalType::INT64) => {
+            pred.value_i64().is_some_and(|v| !sbbf.check(&v))
+        }
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32, PhysicalType::INT32) => pred
+            .value_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some_and(|v| !sbbf.check(&(v as i32))),
+        (DataType::UInt64, PhysicalType::INT64) => {
+            pred.value_u64().is_some_and(|v| !sbbf.check(&(v as i64)))
+        }
+        (DataType::Float32, PhysicalType::FLOAT) => pred
+            .value_f64()
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .is_some_and(|v| {
+                if v == 0.0 {
+                    !sbbf.check(&0.0_f32) && !sbbf.check(&(-0.0_f32))
+                } else {
+                    !sbbf.check(&v)
+                }
+            }),
+        (DataType::Float64, PhysicalType::DOUBLE) => pred
+            .value_f64()
+            .filter(|v| v.is_finite())
+            .is_some_and(|v| {
+                if v == 0.0 {
+                    !sbbf.check(&0.0_f64) && !sbbf.check(&(-0.0_f64))
+                } else {
+                    !sbbf.check(&v)
+                }
+            }),
+        (_, PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY)
+            if is_text_type(dt) || (binary_as_utf8 && is_binary_type(dt)) =>
+        {
+            pred.exact_case_sensitive_str()
+                .is_some_and(|exact| !sbbf.check(exact.as_bytes()))
+        }
+        _ => false,
+    }
+}
+
+fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
+    if col_meta.dictionary_page_offset().is_none() {
+        return false;
+    }
+    if let Some(mask) = col_meta.page_encoding_stats_mask() {
+        return mask.is_only(Encoding::PLAIN_DICTIONARY)
+            || mask.is_only(Encoding::RLE_DICTIONARY);
+    }
+    if let Some(stats) = col_meta.page_encoding_stats() {
+        let mut saw_data_page = false;
+        for s in stats {
+            if matches!(s.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
+                saw_data_page = true;
+                if !matches!(
+                    s.encoding,
+                    Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+                ) {
+                    return false;
+                }
+            }
+        }
+        return saw_data_page;
+    }
+    false
+}
+
+fn dictionary_can_prune_leaf<R: ChunkReader + 'static>(
+    reader: &SharedChunkReader<R>,
+    col_meta: &ColumnChunkMetaData,
+    num_rows: usize,
+    dt: &DataType,
+    binary_as_utf8: bool,
+    matches_str: impl Fn(&str) -> bool,
+) -> bool {
+    let is_binary_leaf = binary_as_utf8 && is_binary_type(dt);
+    if !is_text_type(dt) && !is_binary_leaf {
+        return false;
+    }
+    let phys = col_meta.column_descr().physical_type();
+    if phys != PhysicalType::BYTE_ARRAY
+        && !(is_binary_leaf && phys == PhysicalType::FIXED_LEN_BYTE_ARRAY)
+    {
+        return false;
+    }
+    if !is_all_dictionary_encoded(col_meta) {
+        return false;
+    }
+
+    let Ok(mut page_reader) =
+        SerializedPageReader::new(Arc::clone(&reader.0), col_meta, num_rows, None)
+    else {
+        return false;
+    };
+    let Ok(Some(Page::DictionaryPage {
+        buf,
+        num_values,
+        encoding,
+        ..
+    })) = page_reader.get_next_page()
+    else {
+        return false;
+    };
+    if !matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) {
+        return false;
+    }
+
+    let count = num_values as usize;
+    let raw = buf.as_ref();
+
+    match phys {
+        PhysicalType::BYTE_ARRAY => {
+            let mut pos = 0usize;
+            for _ in 0..count {
+                let Some(len_bytes) = raw.get(pos..pos + 4) else {
+                    return false;
+                };
+                let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+                pos += 4;
+                let Some(item) = raw.get(pos..pos + len) else {
+                    return false;
+                };
+                pos += len;
+                match std::str::from_utf8(item) {
+                    Ok(s) => {
+                        if matches_str(s) {
+                            return false;
+                        }
+                    }
+                    Err(_) if is_binary_leaf => {}
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+            let elem_len = col_meta.column_descr().type_length();
+            if elem_len <= 0 {
+                return false;
+            }
+            let width = elem_len as usize;
+            let Some(total) = count.checked_mul(width) else {
+                return false;
+            };
+            if raw.len() < total {
+                return false;
+            }
+            for item in raw[..total].chunks_exact(width) {
+                match std::str::from_utf8(item) {
+                    Ok(s) => {
+                        if matches_str(s) {
+                            return false;
+                        }
+                    }
+                    Err(_) if is_binary_leaf => {}
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn should_prune_leaf_for_pattern<R: ChunkReader + 'static>(
+    reader: &SharedChunkReader<R>,
+    col_meta: &ColumnChunkMetaData,
+    num_rows: usize,
+    arrow_type: Option<&DataType>,
+    matcher: &Matcher,
+    binary_as_utf8: bool,
+) -> bool {
+    if is_column_all_null(col_meta) {
+        return true;
+    }
+    arrow_type.is_some_and(|dt| {
+        dictionary_can_prune_leaf(reader, col_meta, num_rows, dt, binary_as_utf8, |s| {
+            matcher.is_match(s)
+        })
+    })
+}
+
+fn should_prune_leaf_for_where<R: ChunkReader + 'static>(
+    reader: &SharedChunkReader<R>,
+    col_meta: &ColumnChunkMetaData,
+    num_rows: usize,
+    arrow_type: Option<&DataType>,
+    pred: &FieldPredicate,
+    binary_as_utf8: bool,
+) -> bool {
+    if is_column_all_null(col_meta) {
+        return true;
+    }
+    let Some(dt) = arrow_type else {
+        return false;
+    };
+    if stats_prune_where_leaf(col_meta, dt, pred, binary_as_utf8) {
+        return true;
+    }
+    if bloom_prune_where_leaf(reader, col_meta, dt, pred, binary_as_utf8) {
+        return true;
+    }
+    dictionary_can_prune_leaf(reader, col_meta, num_rows, dt, binary_as_utf8, |s| {
+        pred.matches_str(s)
+    })
+}
+
+fn prune_parquet_row_groups<R: ChunkReader + 'static>(
+    reader: &SharedChunkReader<R>,
+    reader_meta: &ArrowReaderMetadata,
+    leaf_plan: &ParquetLeafPlan,
+    query: &SearchQuery,
+    binary_as_utf8: bool,
+    cancel: &AtomicBool,
+) -> Vec<(usize, u64, ProjectionMask)> {
+    let pq_meta = reader_meta.metadata();
+    let pq_schema = reader_meta.parquet_schema();
+    let mut kept = Vec::with_capacity(pq_meta.num_row_groups());
+    let mut row_offset = 0u64;
+
+    for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
+        let rg_rows = rg.num_rows() as u64;
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        match (query, leaf_plan) {
+            (
+                SearchQuery::Pattern(matcher),
+                ParquetLeafPlan::Pattern {
+                    base_projection,
+                    leaves,
+                    leaf_aligned,
+                },
+            ) => {
+                if !*leaf_aligned || leaves.is_empty() {
+                    kept.push((rg_idx, row_offset, base_projection.clone()));
+                } else {
+                    let mut surviving = Vec::with_capacity(leaves.len());
+                    for leaf in leaves {
+                        let col_meta = rg.column(leaf.leaf_idx);
+                        if !should_prune_leaf_for_pattern(
+                            reader,
+                            col_meta,
+                            rg.num_rows() as usize,
+                            leaf.arrow_type.as_ref(),
+                            matcher,
+                            binary_as_utf8,
+                        ) {
+                            surviving.push(leaf.leaf_idx);
+                        }
+                    }
+                    if !surviving.is_empty() {
+                        let proj = if surviving.len() == leaves.len() {
+                            base_projection.clone()
+                        } else {
+                            ProjectionMask::leaves(pq_schema, surviving)
+                        };
+                        kept.push((rg_idx, row_offset, proj));
+                    }
+                }
+            }
+            (
+                SearchQuery::Where(preds),
+                ParquetLeafPlan::Where {
+                    base_projection,
+                    per_pred_leaves,
+                },
+            ) => {
+                let mut skip_rg = false;
+                if per_pred_leaves.len() == preds.len() {
+                    for (pred, pred_leaves) in preds.iter().zip(per_pred_leaves.iter()) {
+                        if pred_leaves.is_empty() {
+                            continue;
+                        }
+                        let all_pruned = pred_leaves.iter().all(|leaf| {
+                            let col_meta = rg.column(leaf.leaf_idx);
+                            should_prune_leaf_for_where(
+                                reader,
+                                col_meta,
+                                rg.num_rows() as usize,
+                                leaf.arrow_type.as_ref(),
+                                pred,
+                                binary_as_utf8,
+                            )
+                        });
+                        if all_pruned {
+                            skip_rg = true;
+                            break;
+                        }
+                    }
+                }
+                if !skip_rg {
+                    kept.push((rg_idx, row_offset, base_projection.clone()));
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        row_offset += rg_rows;
+    }
+
+    kept
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,7 +963,8 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let reader_meta = ArrowReaderMetadata::load(&reader, ArrowReaderOptions::new())?;
+    let shared = SharedChunkReader(Arc::new(reader));
+    let reader_meta = ArrowReaderMetadata::load(&shared, ArrowReaderOptions::new())?;
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
@@ -405,7 +995,7 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
         return Ok(stats);
     }
 
-    let Some((projection, columns_scanned)) = build_parquet_projection(
+    let Some((leaf_plan, columns_scanned)) = build_parquet_projection(
         arrow_schema,
         reader_meta.parquet_schema(),
         query,
@@ -428,12 +1018,27 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
         return Ok(stats);
     }
 
+    let kept_row_groups = prune_parquet_row_groups(
+        &shared,
+        &reader_meta,
+        &leaf_plan,
+        query,
+        opts.binary_as_utf8,
+        cancel,
+    );
+    if kept_row_groups.is_empty() {
+        if depth_truncated && opts.warn_on_depth_truncation() {
+            sink(FileSearchOptions::depth_truncation_warning(path));
+        }
+        return Ok(stats);
+    }
+
     let stats = scan_parquet_sequential(
         path,
         table,
-        reader,
+        shared,
         reader_meta,
-        projection,
+        kept_row_groups,
         query,
         &col_filter,
         max_depth,
@@ -493,7 +1098,8 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let reader_meta = ArrowReaderMetadata::load(&reader, ArrowReaderOptions::new())?;
+    let shared = SharedChunkReader(Arc::new(reader));
+    let reader_meta = ArrowReaderMetadata::load(&shared, ArrowReaderOptions::new())?;
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
@@ -528,7 +1134,7 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
         });
     }
 
-    let Some((projection, columns_scanned)) = build_parquet_projection(
+    let Some((leaf_plan, columns_scanned)) = build_parquet_projection(
         arrow_schema,
         reader_meta.parquet_schema(),
         query,
@@ -560,15 +1166,30 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
     let depth_warning = (depth_truncated && opts.warn_on_depth_truncation())
         .then(|| FileSearchOptions::depth_truncation_warning(path));
 
-    let num_row_groups = reader_meta.metadata().num_row_groups();
-    if !opts.parallel || num_row_groups <= 1 {
+    let kept_row_groups = prune_parquet_row_groups(
+        &shared,
+        &reader_meta,
+        &leaf_plan,
+        query,
+        opts.binary_as_utf8,
+        cancel,
+    );
+    if kept_row_groups.is_empty() {
+        return Ok(ParquetPlan::Completed {
+            events: header_events,
+            depth_warning,
+            stats,
+        });
+    }
+
+    if !opts.parallel || kept_row_groups.len() <= 1 {
         let mut events = header_events;
         let stats = scan_parquet_sequential(
             path,
             table,
-            reader,
+            shared,
             reader_meta,
-            projection,
+            kept_row_groups,
             query,
             &col_filter,
             max_depth,
@@ -584,28 +1205,14 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
         });
     }
 
-    let mut row_offset = 0u64;
-    let row_groups = reader_meta
-        .metadata()
-        .row_groups()
-        .iter()
-        .enumerate()
-        .map(|(idx, rg)| {
-            let start = row_offset;
-            row_offset += rg.num_rows() as u64;
-            (idx, start)
-        })
-        .collect();
-
     Ok(ParquetPlan::FanOut {
         metadata: reader_meta,
-        projection,
         header_events,
         depth_warning,
         schema_matches: stats.schema_matches,
         metadata_matches: stats.metadata_matches,
         columns_scanned: stats.columns_scanned,
-        row_groups,
+        row_groups: kept_row_groups,
     })
 }
 
@@ -752,9 +1359,9 @@ fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
 fn scan_parquet_sequential<R: ChunkReader + 'static>(
     path: &Path,
     table: Option<&str>,
-    reader: R,
+    reader: SharedChunkReader<R>,
     reader_meta: ArrowReaderMetadata,
-    projection: ProjectionMask,
+    row_groups: Vec<(usize, u64, ProjectionMask)>,
     query: &SearchQuery,
     col_filter: &ColumnFilter,
     max_depth: usize,
@@ -763,58 +1370,73 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
-    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, reader_meta);
-    let reader = builder.with_projection(projection).build()?;
     let mut dummy_truncated = false;
 
-    let mut row_offset = 0u64;
-    for batch_res in reader {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let batch = batch_res?;
-        let batch_rows = batch.num_rows() as u64;
-        let remaining = opts
-            .max_count
-            .map(|limit| limit.saturating_sub(stats.total_matches()));
-
-        stats.value_matches += match query {
-            SearchQuery::Pattern(matcher) => search_record_batch_with_options_filtered(
-                path,
-                table,
-                &batch,
-                row_offset,
-                matcher,
-                col_filter,
-                opts.all_types,
-                opts.binary_as_utf8,
-                max_depth,
-                &mut dummy_truncated,
-                remaining,
-                sink,
-            ),
-            SearchQuery::Where(preds) => search_record_batch_where_filtered(
-                path,
-                table,
-                &batch,
-                row_offset,
-                preds,
-                col_filter,
-                opts.binary_as_utf8,
-                max_depth,
-                &mut dummy_truncated,
-                remaining,
-                sink,
-            ),
-        };
-
-        row_offset += batch_rows;
-        stats.rows_scanned = row_offset;
-
-        if let Some(limit) = opts.max_count
-            && stats.total_matches() >= limit
+    for (rg_idx, rg_row_offset, projection) in row_groups {
+        if cancel.load(Ordering::Relaxed)
+            || opts
+                .max_count
+                .is_some_and(|limit| stats.total_matches() >= limit)
         {
             break;
+        }
+
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(reader.clone(), reader_meta.clone());
+        let rg_reader = builder
+            .with_projection(projection)
+            .with_row_groups(vec![rg_idx])
+            .build()?;
+
+        let mut row_offset = rg_row_offset;
+        for batch_res in rg_reader {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let batch = batch_res?;
+            let batch_rows = batch.num_rows() as u64;
+            let remaining = opts
+                .max_count
+                .map(|limit| limit.saturating_sub(stats.total_matches()));
+
+            stats.value_matches += match query {
+                SearchQuery::Pattern(matcher) => search_record_batch_with_options_filtered(
+                    path,
+                    table,
+                    &batch,
+                    row_offset,
+                    matcher,
+                    col_filter,
+                    opts.all_types,
+                    opts.binary_as_utf8,
+                    max_depth,
+                    &mut dummy_truncated,
+                    remaining,
+                    sink,
+                ),
+                SearchQuery::Where(preds) => search_record_batch_where_filtered(
+                    path,
+                    table,
+                    &batch,
+                    row_offset,
+                    preds,
+                    col_filter,
+                    opts.binary_as_utf8,
+                    max_depth,
+                    &mut dummy_truncated,
+                    remaining,
+                    sink,
+                ),
+            };
+
+            row_offset += batch_rows;
+            stats.rows_scanned += batch_rows;
+
+            if let Some(limit) = opts.max_count
+                && stats.total_matches() >= limit
+            {
+                break;
+            }
         }
     }
 
@@ -947,7 +1569,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(stats.rows_scanned, 4);
+        // RG 0's address.city dictionary is only ["Paris"] -> pruned without scanning its 2 rows.
+        assert_eq!(stats.rows_scanned, 2);
         assert_eq!(stats.schema_matches, 1);
         assert_eq!(stats.value_matches, 1);
         // Metadata skipped when -c filter is active.
@@ -1055,21 +1678,24 @@ mod tests {
         match plan {
             ParquetPlan::FanOut {
                 metadata,
-                projection,
                 row_groups,
                 ..
             } => {
-                assert_eq!(row_groups, vec![(0, 0), (1, 2)]);
+                assert_eq!(row_groups.len(), 2);
+                assert_eq!(row_groups[0].0, 0);
+                assert_eq!(row_groups[0].1, 0);
+                assert_eq!(row_groups[1].0, 1);
+                assert_eq!(row_groups[1].1, 2);
                 let matched = AtomicU64::new(0);
                 let cancel = AtomicBool::new(false);
                 let mut all_hits = Vec::new();
-                for (rg_idx, row_offset) in row_groups {
+                for (rg_idx, row_offset, rg_proj) in row_groups {
                     let rg_res = scan_parquet_row_group(
                         tmp.path(),
                         Some("spectra.parquet"),
                         Some(range),
                         &metadata,
-                        &projection,
+                        &rg_proj,
                         rg_idx,
                         row_offset,
                         &query,

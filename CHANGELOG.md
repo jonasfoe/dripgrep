@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pure-Rust HDF5 support (`.h5`, `.hdf5`, `.h5ad`, `.h5mu`, `.loom`, `.nc`):** Added zero-C-dependency HDF5 searching via `hdf5-pure`, covering groups, AnnData/MuData DataFrames (categorical `{categories, codes}` and legacy `__categories`), Compound datasets, attributes (`--metadata-only`), and Deflate/LZF chunks (dense numeric matrices skipped by default unless `--all-types`).
 - **TACO (`.tacozip`) container support:** Added `.tacozip` to zero-extraction ZIP container traversal alongside `.mzpeak`, searching inner Parquet/tabular entries and `COLLECTION.json` metadata by default.
 
+### Changed
+- **Parquet row-group pruning:** Added row-group skipping via all-null chunk detection, min/max column statistics and Bloom filters (`--where`), and dictionary-page scanning (for all-dictionary chunks), avoiding unnecessary data-page decoding across multi-row-group Parquet files.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

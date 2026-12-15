@@ -129,7 +129,7 @@ Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({ty
 
 | Format (`id`) | `table` Scope (`kind: "table"`) | Nested `field_path` | Metadata (`--metadata-only`) | Notes / Caveats |
 | --- | --- | --- | --- | --- |
-| `parquet` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow + Parquet KV metadata | Leaf-level I/O pruning via `ProjectionMask::leaves` |
+| `parquet` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow + Parquet KV metadata | Leaf-level I/O pruning (`ProjectionMask::leaves`) plus row-group min/max stats, Bloom filter, all-null, and dictionary-page pruning |
 | `arrow_ipc` | `null` | Yes (`Struct`, `List*`, `Map`) | Arrow schema metadata | Supports IPC file and stream formats |
 | `duckdb` | `"table"` (`main`) / `"schema.table"` (`object_type: "table"`) | Yes (`STRUCT`, `LIST`, `ARRAY`, `MAP`) | No | `VARIANT` scanned via SQL `CAST(... AS VARCHAR)` + `variant_typeof`; nested Arrow columns containing unsupported inner DuckDB types (e.g., `DECIMAL`/`UUID` inside `STRUCT`) fall back gracefully |
 | `sqlite` | `"table"` (`object_type: "table"`) | No (flat SQL columns) | No | Automatic `?mode=ro&immutable=1` fallback on busy locks |

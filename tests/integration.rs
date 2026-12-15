@@ -4972,4 +4972,232 @@ fn binary_as_utf8_searches_valid_utf8_and_skips_invalid_across_engines() {
     }
 }
 
+#[test]
+fn parquet_row_group_minmax_bloom_dictionary_pruning_and_fallback() {
+    use arrow_array::{BooleanArray, Float64Array, UInt32Array};
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    let dir = tempdir().unwrap();
+
+    // 1. Min/max stats + all-null + dictionary + prefix glob across 3 row groups (10 rows each)
+    let stats_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("uid", DataType::UInt32, false),
+        Field::new("score", DataType::Float64, false),
+        Field::new("active", DataType::Boolean, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("notes", DataType::Utf8, true),
+    ]));
+    let stats_path = dir.path().join("stats_pruning.parquet");
+    {
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let f = fs::File::create(&stats_path).unwrap();
+        let mut w = ArrowWriter::try_new(f, stats_schema.clone(), Some(props)).unwrap();
+        for rg in 0..3usize {
+            let mut ids = Vec::new();
+            let mut uids = Vec::new();
+            let mut scores = Vec::new();
+            let mut actives = Vec::new();
+            let mut cities = Vec::new();
+            let mut notes: Vec<Option<&str>> = Vec::new();
+            for i in 0..10usize {
+                ids.push((rg * 100 + i) as i64);
+                uids.push((rg * 100 + i) as u32);
+                scores.push(if rg == 1 && i == 4 { 42.5 } else { rg as f64 });
+                actives.push(rg > 0);
+                cities.push(match rg {
+                    0 => "alpha_town",
+                    1 => "berlin_mid",
+                    _ => "zurich_end",
+                });
+                notes.push(if rg == 1 && i == 7 {
+                    Some("sparse_note_hit")
+                } else {
+                    None
+                });
+            }
+            let batch = RecordBatch::try_new(
+                stats_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)) as ArrayRef,
+                    Arc::new(UInt32Array::from(uids)) as ArrayRef,
+                    Arc::new(Float64Array::from(scores)) as ArrayRef,
+                    Arc::new(BooleanArray::from(actives)) as ArrayRef,
+                    Arc::new(StringArray::from(cities)) as ArrayRef,
+                    Arc::new(StringArray::from(notes)) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            w.write(&batch).unwrap();
+            w.flush().unwrap();
+        }
+        w.close().unwrap();
+    }
+
+    let check_rows_scanned = |cfg: &SearchConfig, expected_scanned: u64, expected_row: u64| {
+        let evs = collect_events(cfg);
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Match { kind: MatchKind::Value { row, .. }, .. }
+                    if *row == expected_row
+            )),
+            "expected hit at row {expected_row} in {evs:?}"
+        );
+        let end_rows = evs.iter().find_map(|ev| match ev {
+            SearchEvent::End { stats, .. } => Some(stats.rows_scanned),
+            _ => None,
+        });
+        assert_eq!(end_rows, Some(expected_scanned));
+    };
+
+    // Signed Int64 min/max pruning: id:205 -> RG2 only (10 rows scanned, global row 25)
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["id:205".to_owned()], vec![stats_path.clone()]),
+        10,
+        25,
+    );
+    // Unsigned UInt32 min/max pruning: uid:205 -> RG2 only (10 rows scanned, global row 25)
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["uid:205".to_owned()], vec![stats_path.clone()]),
+        10,
+        25,
+    );
+    // Float64 min/max pruning: score:42.5 -> RG1 only (10 rows scanned, global row 14)
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["score:42.5".to_owned()], vec![stats_path.clone()]),
+        10,
+        14,
+    );
+    // Boolean min/max pruning: active:false -> RG0 only (10 rows scanned, row 0)
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["active:false".to_owned()], vec![stats_path.clone()]),
+        10,
+        0,
+    );
+    // String prefix glob min/max + dictionary: city:ber* -> RG1 only (10 rows scanned, row 10)
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["city:ber*".to_owned()], vec![stats_path.clone()]),
+        10,
+        10,
+    );
+    // All-null pruning in Pattern & Where modes: notes all-null in RG0 & RG2 -> RG1 only
+    let mut null_pat_cfg = SearchConfig::new("sparse_note_hit", vec![stats_path.clone()]);
+    null_pat_cfg.columns = vec!["notes".to_owned()];
+    check_rows_scanned(&null_pat_cfg, 10, 17);
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["notes:sparse_note_hit".to_owned()], vec![stats_path.clone()]),
+        10,
+        17,
+    );
+
+    // Case-insensitive Pattern regex + wildcard --where use dictionary-page pruning (RG2 only)
+    let mut regex_i_cfg = SearchConfig::new("ZURICH", vec![stats_path.clone()]);
+    regex_i_cfg.matcher.ignore_case = true;
+    regex_i_cfg.threads = 1;
+    check_rows_scanned(&regex_i_cfg, 10, 20);
+
+    // Parallel fan-out (-j 4) parity when early RGs are pruned (slot_idx indexing test)
+    let mut par_cfg = regex_i_cfg.clone();
+    par_cfg.threads = 4;
+    check_rows_scanned(&par_cfg, 10, 20);
+
+    // 2. Bloom filter pruning (dictionary disabled; target lies inside [min, max]!)
+    let bloom_schema = Arc::new(Schema::new(vec![
+        Field::new("token", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let bloom_path = dir.path().join("bloom_pruning.parquet");
+    {
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_bloom_filter_enabled(true)
+            .build();
+        let f = fs::File::create(&bloom_path).unwrap();
+        let mut w = ArrowWriter::try_new(f, bloom_schema.clone(), Some(props)).unwrap();
+
+        // RG0: [1, 1000] and ["aaa_min", "zzz_max"] -> lacks 500 and "needle_mid"!
+        let b0 = RecordBatch::try_new(
+            bloom_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1000])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["aaa_min", "zzz_max"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        w.write(&b0).unwrap();
+        w.flush().unwrap();
+
+        // RG1: [1, 500, 1000] and ["aaa_min", "needle_mid", "zzz_max"] -> contains targets!
+        let b1 = RecordBatch::try_new(
+            bloom_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 500, 1000])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["aaa_min", "needle_mid", "zzz_max"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        w.write(&b1).unwrap();
+        w.flush().unwrap();
+        w.close().unwrap();
+    }
+
+    // Both `--where token:500` and `--where tag:needle_mid` must prune RG0 via Bloom filter!
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["token:500".to_owned()], vec![bloom_path.clone()]),
+        3,
+        3,
+    );
+    check_rows_scanned(
+        &SearchConfig::new_where(vec!["tag:needle_mid".to_owned()], vec![bloom_path.clone()]),
+        3,
+        3,
+    );
+
+    // 3. Dictionary fallback safety: when a chunk overflows dictionary and writes PLAIN pages,
+    // dictionary pruning MUST NOT falsely skip the fallback value!
+    let fb_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let fb_path = dir.path().join("dict_fallback.parquet");
+    {
+        let props = WriterProperties::builder()
+            .set_dictionary_page_size_limit(16)
+            .set_data_page_row_count_limit(4)
+            .build();
+        let f = fs::File::create(&fb_path).unwrap();
+        let mut w = ArrowWriter::try_new(f, fb_schema.clone(), Some(props)).unwrap();
+        let vals: Vec<String> = (0..12)
+            .map(|i| {
+                if i == 10 {
+                    "fallback_page_needle_target".to_owned()
+                } else {
+                    format!("distinct_padding_entry_{i:04}_xxxxxxxxxxxxxxxxxxxx")
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            fb_schema,
+            vec![Arc::new(StringArray::from(vals)) as ArrayRef],
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    let fb_evs = collect_events(&SearchConfig::new("fallback_page_needle_target", vec![fb_path]));
+    assert!(
+        fb_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { row: 10, value, .. },
+                ..
+            } if value == "fallback_page_needle_target"
+        )),
+        "value in PLAIN fallback page must never be skipped by dictionary pruning: {fb_evs:?}"
+    );
+}
+
+
 

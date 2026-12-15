@@ -135,7 +135,7 @@ pub(crate) struct ParquetFileCoordinator {
     slice: Option<ByteRange>,
     format: Format,
     metadata: ArrowReaderMetadata,
-    projection: ProjectionMask,
+    rg_projections: Vec<ProjectionMask>,
     header_events: Mutex<Vec<SearchEvent>>,
     depth_warning: Mutex<Option<SearchEvent>>,
     schema_matches: u64,
@@ -151,6 +151,7 @@ pub(crate) enum WorkItem {
     ParquetRowGroup {
         file_id: u64,
         rg_idx: usize,
+        slot_idx: usize,
         row_offset: u64,
         coordinator: Arc<ParquetFileCoordinator>,
     },
@@ -374,6 +375,65 @@ fn send_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_parquet_fanout_items(
+    file_id: u64,
+    path: PathBuf,
+    archive_path: Vec<String>,
+    slice: Option<ByteRange>,
+    format: Format,
+    metadata: ArrowReaderMetadata,
+    header_events: Vec<SearchEvent>,
+    depth_warning: Option<SearchEvent>,
+    schema_matches: u64,
+    metadata_matches: u64,
+    columns_scanned: usize,
+    max_count: Option<u64>,
+    row_groups: Vec<(usize, u64, ProjectionMask)>,
+) -> Vec<WorkItem> {
+    let num_groups = row_groups.len();
+    let mut slots = Vec::with_capacity(num_groups);
+    slots.resize_with(num_groups, || None);
+
+    let mut rg_projections = Vec::with_capacity(num_groups);
+    let mut rg_coords = Vec::with_capacity(num_groups);
+    for (rg_idx, row_offset, proj) in row_groups {
+        rg_coords.push((rg_idx, row_offset));
+        rg_projections.push(proj);
+    }
+
+    let coordinator = Arc::new(ParquetFileCoordinator {
+        path,
+        archive_path,
+        table: None,
+        slice,
+        format,
+        metadata,
+        rg_projections,
+        header_events: Mutex::new(header_events),
+        depth_warning: Mutex::new(depth_warning),
+        schema_matches,
+        metadata_matches,
+        columns_scanned,
+        max_count,
+        matched: AtomicU64::new(schema_matches + metadata_matches),
+        slots: Mutex::new(slots),
+        remaining: AtomicUsize::new(num_groups),
+    });
+
+    rg_coords
+        .into_iter()
+        .enumerate()
+        .map(|(slot_idx, (rg_idx, row_offset))| WorkItem::ParquetRowGroup {
+            file_id,
+            rg_idx,
+            slot_idx,
+            row_offset,
+            coordinator: Arc::clone(&coordinator),
+        })
+        .collect()
+}
+
 fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
     let slots = {
         let mut guard = coord.slots.lock().unwrap();
@@ -540,7 +600,6 @@ fn process_open_data_file(
             }
             Ok(ParquetPlan::FanOut {
                 metadata,
-                projection,
                 header_events,
                 depth_warning,
                 schema_matches,
@@ -548,38 +607,21 @@ fn process_open_data_file(
                 columns_scanned,
                 row_groups,
             }) => {
-                let num_groups = row_groups.len();
-                let mut slots = Vec::with_capacity(num_groups);
-                slots.resize_with(num_groups, || None);
-
-                let coordinator = Arc::new(ParquetFileCoordinator {
+                let items = build_parquet_fanout_items(
+                    file_id,
                     path,
-                    archive_path: Vec::new(),
-                    table: None,
-                    slice: None,
+                    Vec::new(),
+                    None,
                     format,
                     metadata,
-                    projection,
-                    header_events: Mutex::new(header_events),
-                    depth_warning: Mutex::new(depth_warning),
+                    header_events,
+                    depth_warning,
                     schema_matches,
                     metadata_matches,
                     columns_scanned,
-                    max_count: file_opts.max_count,
-                    matched: AtomicU64::new(schema_matches + metadata_matches),
-                    slots: Mutex::new(slots),
-                    remaining: AtomicUsize::new(num_groups),
-                });
-
-                let items = row_groups
-                    .into_iter()
-                    .map(|(rg_idx, row_offset)| WorkItem::ParquetRowGroup {
-                        file_id,
-                        rg_idx,
-                        row_offset,
-                        coordinator: Arc::clone(&coordinator),
-                    })
-                    .collect();
+                    file_opts.max_count,
+                    row_groups,
+                );
                 queue.push_fanout(items);
                 None
             }
@@ -919,7 +961,6 @@ pub(crate) fn run_parallel_search(
                                     } => {
                                         if let ParquetPlan::FanOut {
                                             metadata,
-                                            projection,
                                             header_events,
                                             depth_warning,
                                             schema_matches,
@@ -930,42 +971,21 @@ pub(crate) fn run_parallel_search(
                                         {
                                             let pq_file_id = next_file_id_workers
                                                 .fetch_add(1, Ordering::Relaxed);
-                                            let num_groups = row_groups.len();
-                                            let mut slots = Vec::with_capacity(num_groups);
-                                            slots.resize_with(num_groups, || None);
-
-                                            let coordinator = Arc::new(ParquetFileCoordinator {
-                                                path: outer_path,
+                                            let items = build_parquet_fanout_items(
+                                                pq_file_id,
+                                                outer_path,
                                                 archive_path,
-                                                table: None,
-                                                slice: Some(range),
-                                                format: Format::Parquet,
+                                                Some(range),
+                                                Format::Parquet,
                                                 metadata,
-                                                projection,
-                                                header_events: Mutex::new(header_events),
-                                                depth_warning: Mutex::new(depth_warning),
+                                                header_events,
+                                                depth_warning,
                                                 schema_matches,
                                                 metadata_matches,
                                                 columns_scanned,
-                                                max_count: file_opts.max_count,
-                                                matched: AtomicU64::new(
-                                                    schema_matches + metadata_matches,
-                                                ),
-                                                slots: Mutex::new(slots),
-                                                remaining: AtomicUsize::new(num_groups),
-                                            });
-
-                                            let items = row_groups
-                                                .into_iter()
-                                                .map(|(rg_idx, row_offset)| {
-                                                    WorkItem::ParquetRowGroup {
-                                                        file_id: pq_file_id,
-                                                        rg_idx,
-                                                        row_offset,
-                                                        coordinator: Arc::clone(&coordinator),
-                                                    }
-                                                })
-                                                .collect();
+                                                file_opts.max_count,
+                                                row_groups,
+                                            );
                                             queue_ref.push_fanout(items);
                                         }
                                     }
@@ -981,6 +1001,7 @@ pub(crate) fn run_parallel_search(
                         }
                         WorkItem::ParquetRowGroup {
                             rg_idx,
+                            slot_idx,
                             row_offset,
                             coordinator,
                             ..
@@ -990,7 +1011,7 @@ pub(crate) fn run_parallel_search(
                                 coordinator.table.as_deref(),
                                 coordinator.slice,
                                 &coordinator.metadata,
-                                &coordinator.projection,
+                                &coordinator.rg_projections[slot_idx],
                                 rg_idx,
                                 row_offset,
                                 query,
@@ -1000,7 +1021,7 @@ pub(crate) fn run_parallel_search(
                             );
                             {
                                 let mut slots = coordinator.slots.lock().unwrap();
-                                slots[rg_idx] = Some(res);
+                                slots[slot_idx] = Some(res);
                             }
                             if coordinator.remaining.fetch_sub(1, Ordering::AcqRel) == 1
                                 && !send_outcome(
@@ -1116,7 +1137,7 @@ mod tests {
             slice: None,
             format: Format::Parquet,
             metadata,
-            projection: ProjectionMask::all(),
+            rg_projections: vec![ProjectionMask::all(); num_slots],
             header_events: Mutex::new(Vec::new()),
             depth_warning: Mutex::new(None),
             schema_matches: 0,
@@ -1149,12 +1170,14 @@ mod tests {
             WorkItem::ParquetRowGroup {
                 file_id: 1,
                 rg_idx: 1,
+                slot_idx: 1,
                 row_offset: 10,
                 coordinator: Arc::clone(&coord),
             },
             WorkItem::ParquetRowGroup {
                 file_id: 1,
                 rg_idx: 0,
+                slot_idx: 0,
                 row_offset: 0,
                 coordinator: Arc::clone(&coord),
             },
@@ -1222,6 +1245,7 @@ mod tests {
             WorkItem::ParquetRowGroup {
                 file_id: 9,
                 rg_idx: 0,
+                slot_idx: 0,
                 row_offset: 0,
                 coordinator: Arc::clone(&coord),
             },
