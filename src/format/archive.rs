@@ -27,6 +27,7 @@ use crate::format::container::{ByteRange, FileSlice, FileSliceCursor, normalize_
 use crate::format::delimited::search_delimited_reader;
 #[cfg(feature = "duckdb")]
 use crate::format::duckdb::search_duckdb_file;
+use crate::format::hdf5::{search_hdf5_bytes, search_hdf5_path};
 use crate::format::jsonl::{search_json_reader, search_jsonl_reader};
 use crate::format::parquet::{ParquetPlan, prepare_parquet_source, search_parquet_reader};
 use crate::format::sqlite::search_sqlite_file;
@@ -290,6 +291,29 @@ fn extract_bounded<'a, R: Read>(
         Ok(Some(ExtractedData::TempFile(tf.into_temp_path(), permit)))
     } else {
         Ok(Some(ExtractedData::Memory(mem)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_hdf5_bounded_member<R: Read>(
+    reader: R,
+    outer_path: &Path,
+    child_path: &[String],
+    query: &SearchQuery,
+    file_opts: &FileSearchOptions,
+    max_size: u64,
+    spill_budget: &TempSpillBudget,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    match extract_bounded(reader, max_size, spill_budget, cancel)? {
+        None => Ok(FileStats::default()),
+        Some(ExtractedData::Memory(vec)) => {
+            search_hdf5_bytes(outer_path, child_path, vec, query, file_opts, cancel, sink)
+        }
+        Some(ExtractedData::TempFile(tf, _permit)) => {
+            search_hdf5_path(outer_path, child_path, &tf, query, file_opts, cancel, sink)
+        }
     }
 }
 
@@ -1632,6 +1656,24 @@ impl<'a> ArchiveContext<'a> {
                 ),
                 Err(err) => Err(err),
             },
+            Format::Hdf5 => match FileSliceCursor::open(self.outer_path, range) {
+                Ok(cursor) => {
+                    let bounded =
+                        BoundedReader::new(cursor, self.archive_opts.max_member_size, self.cancel);
+                    search_hdf5_bounded_member(
+                        bounded,
+                        self.outer_path,
+                        &child_path,
+                        self.query,
+                        self.file_opts,
+                        self.archive_opts.max_member_size,
+                        self.spill_budget,
+                        self.cancel,
+                        &mut |ev| inner_events.push(ev),
+                    )
+                }
+                Err(err) => Err(err),
+            },
             Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
                 match FileSliceCursor::open(self.outer_path, range) {
                     Ok(cursor) => {
@@ -1973,6 +2015,17 @@ impl<'a> ArchiveContext<'a> {
                 },
                 Err(err) => Err(err),
             },
+            Format::Hdf5 => search_hdf5_bounded_member(
+                bounded,
+                self.outer_path,
+                &child_path,
+                self.query,
+                self.file_opts,
+                self.archive_opts.max_member_size,
+                self.spill_budget,
+                self.cancel,
+                &mut |ev| inner_events.push(ev),
+            ),
             Format::Sqlite | Format::DuckDb => unreachable!(),
         };
 

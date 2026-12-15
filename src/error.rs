@@ -50,6 +50,10 @@ pub enum DripError {
     #[error("Excel error: {0}")]
     Xlsx(String),
 
+    /// Error reading or decoding an HDF5 container.
+    #[error("HDF5 error: {0}")]
+    Hdf5(String),
+
     /// Error opening or querying a DuckDB database.
     #[cfg(feature = "duckdb")]
     #[error("DuckDB error: {0}")]
@@ -125,6 +129,7 @@ impl DripError {
             | Self::Csv(_)
             | Self::Json(_)
             | Self::Xlsx(_)
+            | Self::Hdf5(_)
             | Self::Archive(_) => Some(WarningCode::Corrupt),
             Self::Io(err)
                 if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>

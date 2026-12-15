@@ -609,6 +609,7 @@ fn process_open_data_file(
         | Format::Json
         | Format::Sqlite
         | Format::Xlsx
+        | Format::Hdf5
         | Format::DuckDb => {
             let mut match_events = Vec::new();
             match search_file_cancellable(

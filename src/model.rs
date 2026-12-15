@@ -29,6 +29,7 @@ pub enum Format {
     Xlsx,
     #[serde(rename = "duckdb")]
     DuckDb,
+    Hdf5,
 }
 
 /// Machine- and human-readable metadata describing a supported file format.
@@ -125,6 +126,14 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         has_plain_text: false,
         default_enabled: true,
     },
+    FormatSpec {
+        id: "hdf5",
+        label: "HDF5",
+        aliases: &["h5", "h5ad", "h5mu", "loom", "nc", "netcdf"],
+        extensions: &[".h5", ".hdf5", ".h5ad", ".h5mu", ".loom", ".nc"],
+        has_plain_text: false,
+        default_enabled: true,
+    },
 ];
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -145,6 +154,11 @@ pub fn has_duckdb_magic(path: &Path) -> bool {
     };
     let mut header = [0u8; 12];
     file.read_exact(&mut header).is_ok() && &header[8..12] == b"DUCK"
+}
+
+/// Return `true` when `path` begins with HDF5's 8-byte signature (at offset 0 or a userblock boundary).
+pub fn has_hdf5_magic(path: &Path) -> bool {
+    hdf5_pure::is_hdf5(path).unwrap_or(false)
 }
 
 /// Return `true` if `path` ends with a `.gz` extension (case-insensitive).
@@ -254,6 +268,7 @@ impl Format {
             "sqlite" | "sqlite3" | "db" => Some(Self::Sqlite),
             "xlsx" | "excel" => Some(Self::Xlsx),
             "duckdb" | "ddb" => Some(Self::DuckDb),
+            "hdf5" | "h5" | "h5ad" | "h5mu" | "loom" | "nc" | "netcdf" => Some(Self::Hdf5),
             _ => None,
         }
     }
@@ -293,6 +308,7 @@ impl Format {
             "json" => Some(Self::Json),
             "sqlite" | "sqlite3" => Some(Self::Sqlite),
             "xlsx" => Some(Self::Xlsx),
+            "h5" | "hdf5" | "h5ad" | "h5mu" | "loom" | "nc" => Some(Self::Hdf5),
             #[cfg(feature = "duckdb")]
             "duckdb" | "ddb" => Some(Self::DuckDb),
             _ => None,
@@ -323,6 +339,9 @@ impl Format {
             }
             return None;
         }
+        if name.ends_with(".nc") {
+            return has_hdf5_magic(path).then_some(Self::Hdf5);
+        }
         Self::from_member_name(&name)
     }
 
@@ -336,7 +355,8 @@ impl Format {
             | Self::Jsonl
             | Self::Json
             | Self::Sqlite
-            | Self::Xlsx => EngineClass::Lightweight,
+            | Self::Xlsx
+            | Self::Hdf5 => EngineClass::Lightweight,
             Self::DuckDb => EngineClass::Heavy,
         }
     }

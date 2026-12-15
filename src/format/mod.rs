@@ -14,6 +14,7 @@ pub mod container;
 pub mod delimited;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
+pub mod hdf5;
 pub mod jsonl;
 pub mod parquet;
 pub mod sqlite;
@@ -283,6 +284,7 @@ pub(crate) fn search_file_cancellable(
         Format::Json => jsonl::search_json_cancellable(path, query, opts, cancel, sink),
         Format::Sqlite => sqlite::search_sqlite_cancellable(path, query, opts, cancel, sink),
         Format::Xlsx => xlsx::search_xlsx_cancellable(path, query, opts, cancel, sink),
+        Format::Hdf5 => hdf5::search_hdf5_cancellable(path, query, opts, cancel, sink),
         #[cfg(feature = "duckdb")]
         Format::DuckDb => duckdb::search_duckdb_cancellable(path, query, opts, cancel, sink),
         #[cfg(not(feature = "duckdb"))]

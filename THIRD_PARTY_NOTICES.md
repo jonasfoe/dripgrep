@@ -73,6 +73,13 @@ Apache Arrow®, Apache Parquet®, and Apache® are registered trademarks or trad
 
 ---
 
+## `hdf5-pure` (Pure-Rust HDF5 Reader)
+
+* **License:** MIT OR Apache-2.0
+* **Source:** https://crates.io/crates/hdf5-pure
+
+---
+
 ## Additional Core Rust Dependencies
 
 * **`clap`** — MIT OR Apache-2.0 (https://github.com/clap-rs/clap)

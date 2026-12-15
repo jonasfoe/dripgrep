@@ -76,7 +76,7 @@ cargo run --release -- "email" ./testdata
 
 ## Current Scope
 
-- **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), streaming CSV / TSV / JSONL, and opt-in JSON (`-t json`), including `.gz` / `.zst` streams.
+- **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), HDF5 (`.h5`/`.h5ad`/`.h5mu`/`.loom`/NetCDF-4 `.nc`), CSV / TSV / JSONL, and opt-in JSON (`-t json`), including `.gz` / `.zst` streams.
 - **Search targets:** Table/sheet names, schema column and nested field paths, file/container metadata, and text cell values (plus `--all-types` for non-text scalars).
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
 - **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.xlsx`/`.duckdb`.

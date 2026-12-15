@@ -35,6 +35,7 @@ csv = "1"
 duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"], optional = true }
 flate2 = "1"
 globset = "0.4"
+hdf5-pure = "0.48"
 ignore = "0.4"
 msoffice-crypto = { version = "0.1", features = ["crypto-ops"] }
 parquet = "60"
