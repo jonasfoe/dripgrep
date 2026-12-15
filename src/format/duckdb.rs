@@ -1,5 +1,6 @@
 //! Read-only DuckDB database search adapter (`.duckdb`, `.ddb`, and magic-sniffed `.db`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,13 +104,16 @@ fn is_duckdb_variant_type(data_type: &str) -> bool {
     data_type.eq_ignore_ascii_case("VARIANT")
 }
 
+fn is_duckdb_blob_type(data_type: &str) -> bool {
+    let upper = data_type.to_ascii_uppercase();
+    matches!(upper.as_str(), "BLOB" | "BYTEA" | "BINARY" | "VARBINARY")
+        || upper.contains("BLOB")
+        || upper.contains("BINARY")
+}
+
 fn is_duckdb_binary_type(data_type: &str) -> bool {
     let upper = data_type.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" | "BIT" | "GEOMETRY"
-    ) || upper.contains("BLOB")
-        || upper.contains("BINARY")
+    is_duckdb_blob_type(data_type) || matches!(upper.as_str(), "BIT" | "GEOMETRY")
 }
 
 fn is_variant_text_like(variant_type: &str) -> bool {
@@ -135,11 +139,19 @@ fn matches_u64_pred(pred: &FieldPredicate, v: u64) -> Option<String> {
     matched.then(|| v.to_string())
 }
 
-fn matches_duckdb_value(pred: &FieldPredicate, val: ValueRef<'_>) -> Option<String> {
+fn matches_duckdb_value(
+    pred: &FieldPredicate,
+    val: ValueRef<'_>,
+    binary_as_utf8: bool,
+) -> Option<String> {
     match val {
         ValueRef::Text(bytes) => {
             let s = String::from_utf8_lossy(bytes);
             pred.matches_text_cell(&s).then(|| s.into_owned())
+        }
+        ValueRef::Blob(bytes) if binary_as_utf8 => {
+            let s = std::str::from_utf8(bytes).ok()?;
+            pred.matches_text_cell(s).then(|| s.to_owned())
         }
         ValueRef::TinyInt(v) => matches_i64_pred(pred, i64::from(v)),
         ValueRef::SmallInt(v) => matches_i64_pred(pred, i64::from(v)),
@@ -508,6 +520,7 @@ fn search_duckdb_table_pattern(
                 field.name(),
                 col_filter,
                 opts.all_types,
+                opts.binary_as_utf8,
                 max_depth,
                 depth_truncated,
             )
@@ -516,11 +529,12 @@ fn search_duckdb_table_pattern(
                 arrow_selected.push(col.name.as_str());
             }
         } else if col_filter.matches_flat(&col.name)
-            && if opts.all_types {
-                !is_duckdb_binary_type(&col.data_type)
-            } else {
-                is_duckdb_text_type(&col.data_type) || is_duckdb_variant_type(&col.data_type)
-            }
+            && ((opts.binary_as_utf8 && is_duckdb_blob_type(&col.data_type))
+                || if opts.all_types {
+                    !is_duckdb_binary_type(&col.data_type)
+                } else {
+                    is_duckdb_text_type(&col.data_type) || is_duckdb_variant_type(&col.data_type)
+                })
         {
             sql_selected.push(col);
         }
@@ -550,7 +564,9 @@ fn search_duckdb_table_pattern(
                     None
                 };
                 col_slots.push((col.name.as_str(), val_slot, typeof_slot));
-            } else if is_duckdb_text_type(&col.data_type) {
+            } else if is_duckdb_text_type(&col.data_type)
+                || is_duckdb_blob_type(&col.data_type)
+            {
                 select_exprs.push(quoted);
                 col_slots.push((col.name.as_str(), val_slot, None));
             } else {
@@ -589,10 +605,16 @@ fn search_duckdb_table_pattern(
                         continue;
                     }
                 }
-                let ValueRef::Text(bytes) = row.get_ref(val_slot)? else {
-                    continue;
+                let val: Cow<'_, str> = match row.get_ref(val_slot)? {
+                    ValueRef::Text(bytes) => String::from_utf8_lossy(bytes),
+                    ValueRef::Blob(bytes) if opts.binary_as_utf8 => {
+                        let Ok(s) = std::str::from_utf8(bytes) else {
+                            continue;
+                        };
+                        Cow::Owned(s.to_owned())
+                    }
+                    _ => continue,
                 };
-                let val = String::from_utf8_lossy(bytes);
                 let spans = matcher.find_spans(&val);
                 if !spans.is_empty() {
                     stats.value_matches += 1;
@@ -650,6 +672,7 @@ fn search_duckdb_table_pattern(
                 matcher,
                 col_filter,
                 opts.all_types,
+                opts.binary_as_utf8,
                 max_depth,
                 &mut dummy_truncated,
                 remaining,
@@ -699,6 +722,7 @@ fn search_duckdb_table_where(
                     field.name(),
                     col_filter,
                     pred,
+                    opts.binary_as_utf8,
                     max_depth,
                     depth_truncated,
                 )
@@ -758,6 +782,7 @@ fn search_duckdb_table_where(
                     row_offset,
                     preds,
                     col_filter,
+                    opts.binary_as_utf8,
                     max_depth,
                     &mut dummy_truncated,
                     remaining,
@@ -833,6 +858,7 @@ fn search_duckdb_table_where(
                         row_offset,
                         preds,
                         col_filter,
+                        opts.binary_as_utf8,
                         max_depth,
                         &mut dummy_truncated,
                         remaining,
@@ -928,7 +954,9 @@ fn search_duckdb_sql_where(
                     break;
                 }
                 let pos = idx_to_pos[&col_idx];
-                if let Some(val) = matches_duckdb_value(pred, row.get_ref(pos)?) {
+                if let Some(val) =
+                    matches_duckdb_value(pred, row.get_ref(pos)?, opts.binary_as_utf8)
+                {
                     stats.value_matches += 1;
                     let len = val.len();
                     sink(SearchEvent::Match {
@@ -952,7 +980,9 @@ fn search_duckdb_sql_where(
                 let mut this_pred_hit = false;
                 for &col_idx in pred_cols {
                     let pos = idx_to_pos[&col_idx];
-                    if let Some(val) = matches_duckdb_value(pred, row.get_ref(pos)?) {
+                    if let Some(val) =
+                    matches_duckdb_value(pred, row.get_ref(pos)?, opts.binary_as_utf8)
+                {
                         this_pred_hit = true;
                         row_hits.push((col_idx, val));
                     }

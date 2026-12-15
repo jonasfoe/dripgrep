@@ -44,6 +44,22 @@ pub fn is_text_type(dt: &DataType) -> bool {
     }
 }
 
+/// Return `true` if `dt` is a raw Arrow binary column type (or dictionary over binary values).
+pub fn is_binary_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => true,
+        DataType::Dictionary(_, value_type) => is_binary_type(value_type.as_ref()),
+        _ => false,
+    }
+}
+
+fn is_searchable_text_type(dt: &DataType, binary_as_utf8: bool) -> bool {
+    is_text_type(dt) || (binary_as_utf8 && is_binary_type(dt))
+}
+
 /// Return `true` if `dt` is a scalar Arrow type whose non-null values can be formatted as text
 /// (all scalar types except `Null`, binary byte buffers, and nested container types).
 pub fn is_printable_scalar_type(dt: &DataType) -> bool {
@@ -478,6 +494,7 @@ pub fn search_record_batch_with_options(
         matcher,
         &filter,
         all_types,
+        false,
         usize::MAX,
         &mut truncated,
         remaining,
@@ -494,6 +511,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
     matcher: &Matcher,
     col_filter: &ColumnFilter,
     all_types: bool,
+    binary_as_utf8: bool,
     max_depth: usize,
     depth_truncated: &mut bool,
     remaining: Option<u64>,
@@ -515,7 +533,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
         let col_remaining = remaining.map(|r| r.saturating_sub(emitted));
         let col_array = batch.column(col_idx).as_ref();
 
-        if is_text_type(field.data_type()) {
+        if is_searchable_text_type(field.data_type(), binary_as_utf8) {
             if !col_filter.matches_flat(field.name()) {
                 continue;
             }
@@ -526,6 +544,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
                 col_array,
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 col_remaining,
                 sink,
             );
@@ -550,6 +569,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
                 field.name(),
                 col_filter,
                 all_types,
+                binary_as_utf8,
                 max_depth,
                 depth_truncated,
             )
@@ -562,6 +582,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
                 &plan,
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 col_remaining,
                 sink,
             );
@@ -642,6 +663,7 @@ impl NestedPlan {
         top_column: &str,
         col_filter: &ColumnFilter,
         all_types: bool,
+        binary_as_utf8: bool,
         max_depth: usize,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
@@ -650,11 +672,8 @@ impl NestedPlan {
             if !top_allowed {
                 return None;
             }
-            let leaf_ok = if all_types {
-                is_printable_scalar_type(dt)
-            } else {
-                is_text_type(dt)
-            };
+            let leaf_ok = is_searchable_text_type(dt, binary_as_utf8)
+                || (all_types && is_printable_scalar_type(dt));
             return leaf_ok.then(|| Self::Leaf {
                 field_path: String::new(),
             });
@@ -669,6 +688,7 @@ impl NestedPlan {
             col_filter,
             top_allowed,
             all_types,
+            binary_as_utf8,
             0,
             max_depth,
             depth_truncated,
@@ -683,15 +703,13 @@ impl NestedPlan {
         col_filter: &ColumnFilter,
         inherited: bool,
         all_types: bool,
+        binary_as_utf8: bool,
         depth: usize,
         max_depth: usize,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
-        let leaf_ok = if all_types {
-            is_printable_scalar_type(dt)
-        } else {
-            is_text_type(dt)
-        };
+        let leaf_ok = is_searchable_text_type(dt, binary_as_utf8)
+            || (all_types && is_printable_scalar_type(dt));
         if leaf_ok {
             return inherited.then(|| Self::Leaf {
                 field_path: prefix.to_owned(),
@@ -717,6 +735,7 @@ impl NestedPlan {
                             col_filter,
                             child_allowed,
                             all_types,
+                            binary_as_utf8,
                             depth + 1,
                             max_depth,
                             depth_truncated,
@@ -741,6 +760,7 @@ impl NestedPlan {
                     col_filter,
                     child_allowed,
                     all_types,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -762,6 +782,7 @@ impl NestedPlan {
                     col_filter,
                     child_allowed,
                     all_types,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -783,6 +804,7 @@ impl NestedPlan {
                     col_filter,
                     child_allowed,
                     all_types,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -804,6 +826,7 @@ impl NestedPlan {
                     col_filter,
                     child_allowed,
                     all_types,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -825,6 +848,7 @@ impl NestedPlan {
                     col_filter,
                     child_allowed,
                     all_types,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -850,6 +874,7 @@ impl NestedPlan {
                         col_filter,
                         key_allowed,
                         all_types,
+                        binary_as_utf8,
                         depth + 1,
                         max_depth,
                         depth_truncated,
@@ -867,6 +892,7 @@ impl NestedPlan {
                         col_filter,
                         val_allowed,
                         all_types,
+                        binary_as_utf8,
                         depth + 1,
                         max_depth,
                         depth_truncated,
@@ -889,6 +915,7 @@ fn search_nested_column(
     plan: &NestedPlan,
     row_offset: u64,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -909,6 +936,7 @@ fn search_nested_column(
             row_idx,
             plan,
             matcher,
+            binary_as_utf8,
             step_remaining,
             sink,
         );
@@ -926,6 +954,7 @@ fn visit_nested_value(
     idx: usize,
     plan: &NestedPlan,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -936,8 +965,10 @@ fn visit_nested_value(
     match plan {
         NestedPlan::Leaf { field_path } => {
             let owned: Option<String>;
-            let val: &str = if let Some(s) = scalar_text_at(array, idx) {
+            let val: &str = if let Some(s) = scalar_text_at(array, idx, binary_as_utf8) {
                 s
+            } else if is_binary_type(array.data_type()) {
+                return 0;
             } else {
                 owned = array_value_to_string(array, idx).ok();
                 let Some(ref s) = owned else {
@@ -981,6 +1012,7 @@ fn visit_nested_value(
                     idx,
                     child_plan,
                     matcher,
+                    binary_as_utf8,
                     remaining.map(|limit| limit.saturating_sub(emitted)),
                     sink,
                 );
@@ -996,6 +1028,7 @@ fn visit_nested_value(
             idx,
             inner,
             matcher,
+            binary_as_utf8,
             remaining,
             sink,
         ),
@@ -1008,6 +1041,7 @@ fn visit_nested_value(
             idx,
             inner,
             matcher,
+            binary_as_utf8,
             remaining,
             sink,
         ),
@@ -1026,6 +1060,7 @@ fn visit_nested_value(
                 end,
                 inner,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             )
@@ -1039,6 +1074,7 @@ fn visit_nested_value(
             idx,
             inner,
             matcher,
+            binary_as_utf8,
             remaining,
             sink,
         ),
@@ -1051,6 +1087,7 @@ fn visit_nested_value(
             idx,
             inner,
             matcher,
+            binary_as_utf8,
             remaining,
             sink,
         ),
@@ -1071,6 +1108,7 @@ fn visit_nested_value(
                     end,
                     key_plan,
                     matcher,
+                    binary_as_utf8,
                     remaining,
                     sink,
                 );
@@ -1086,6 +1124,7 @@ fn visit_nested_value(
                     end,
                     val_plan,
                     matcher,
+                    binary_as_utf8,
                     remaining.map(|limit| limit.saturating_sub(emitted)),
                     sink,
                 );
@@ -1105,6 +1144,7 @@ fn visit_list_range<O: OffsetSizeTrait>(
     idx: usize,
     inner: &NestedPlan,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -1122,6 +1162,7 @@ fn visit_list_range<O: OffsetSizeTrait>(
         end,
         inner,
         matcher,
+        binary_as_utf8,
         remaining,
         sink,
     )
@@ -1137,6 +1178,7 @@ fn visit_list_view_range<O: OffsetSizeTrait>(
     idx: usize,
     inner: &NestedPlan,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -1153,6 +1195,7 @@ fn visit_list_view_range<O: OffsetSizeTrait>(
         start + size,
         inner,
         matcher,
+        binary_as_utf8,
         remaining,
         sink,
     )
@@ -1169,6 +1212,7 @@ fn visit_child_slice(
     end: usize,
     plan: &NestedPlan,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -1188,6 +1232,7 @@ fn visit_child_slice(
             elem_idx,
             plan,
             matcher,
+            binary_as_utf8,
             remaining.map(|limit| limit.saturating_sub(emitted)),
             sink,
         );
@@ -1195,7 +1240,7 @@ fn visit_child_slice(
     emitted
 }
 
-fn scalar_text_at(array: &dyn Array, idx: usize) -> Option<&str> {
+fn scalar_text_at(array: &dyn Array, idx: usize, binary_as_utf8: bool) -> Option<&str> {
     if !array.is_valid(idx) {
         return None;
     }
@@ -1203,32 +1248,61 @@ fn scalar_text_at(array: &dyn Array, idx: usize) -> Option<&str> {
         DataType::Utf8 => Some(array.as_string::<i32>().value(idx)),
         DataType::LargeUtf8 => Some(array.as_string::<i64>().value(idx)),
         DataType::Utf8View => Some(array.as_string_view().value(idx)),
-        DataType::Dictionary(key_type, _) => dictionary_str_at(array, key_type.as_ref(), idx),
+        DataType::Binary if binary_as_utf8 => {
+            std::str::from_utf8(array.as_binary::<i32>().value(idx)).ok()
+        }
+        DataType::LargeBinary if binary_as_utf8 => {
+            std::str::from_utf8(array.as_binary::<i64>().value(idx)).ok()
+        }
+        DataType::BinaryView if binary_as_utf8 => {
+            std::str::from_utf8(array.as_binary_view().value(idx)).ok()
+        }
+        DataType::FixedSizeBinary(_) if binary_as_utf8 => {
+            std::str::from_utf8(array.as_fixed_size_binary().value(idx)).ok()
+        }
+        DataType::Dictionary(key_type, _) => {
+            dictionary_str_at(array, key_type.as_ref(), idx, binary_as_utf8)
+        }
         _ => None,
     }
 }
 
-fn dictionary_str_at<'a>(array: &'a dyn Array, key_type: &DataType, idx: usize) -> Option<&'a str> {
+fn dictionary_str_at<'a>(
+    array: &'a dyn Array,
+    key_type: &DataType,
+    idx: usize,
+    binary_as_utf8: bool,
+) -> Option<&'a str> {
     match key_type {
-        DataType::Int8 => dict_entry_str(array.as_dictionary::<Int8Type>(), idx),
-        DataType::Int16 => dict_entry_str(array.as_dictionary::<Int16Type>(), idx),
-        DataType::Int32 => dict_entry_str(array.as_dictionary::<Int32Type>(), idx),
-        DataType::Int64 => dict_entry_str(array.as_dictionary::<Int64Type>(), idx),
-        DataType::UInt8 => dict_entry_str(array.as_dictionary::<UInt8Type>(), idx),
-        DataType::UInt16 => dict_entry_str(array.as_dictionary::<UInt16Type>(), idx),
-        DataType::UInt32 => dict_entry_str(array.as_dictionary::<UInt32Type>(), idx),
-        DataType::UInt64 => dict_entry_str(array.as_dictionary::<UInt64Type>(), idx),
+        DataType::Int8 => dict_entry_str(array.as_dictionary::<Int8Type>(), idx, binary_as_utf8),
+        DataType::Int16 => dict_entry_str(array.as_dictionary::<Int16Type>(), idx, binary_as_utf8),
+        DataType::Int32 => dict_entry_str(array.as_dictionary::<Int32Type>(), idx, binary_as_utf8),
+        DataType::Int64 => dict_entry_str(array.as_dictionary::<Int64Type>(), idx, binary_as_utf8),
+        DataType::UInt8 => dict_entry_str(array.as_dictionary::<UInt8Type>(), idx, binary_as_utf8),
+        DataType::UInt16 => {
+            dict_entry_str(array.as_dictionary::<UInt16Type>(), idx, binary_as_utf8)
+        }
+        DataType::UInt32 => {
+            dict_entry_str(array.as_dictionary::<UInt32Type>(), idx, binary_as_utf8)
+        }
+        DataType::UInt64 => {
+            dict_entry_str(array.as_dictionary::<UInt64Type>(), idx, binary_as_utf8)
+        }
         _ => None,
     }
 }
 
-fn dict_entry_str<K>(dict: &DictionaryArray<K>, idx: usize) -> Option<&str>
+fn dict_entry_str<K>(
+    dict: &DictionaryArray<K>,
+    idx: usize,
+    binary_as_utf8: bool,
+) -> Option<&str>
 where
     K: ArrowDictionaryKeyType,
     K::Native: DictKeyIndex,
 {
     let dict_idx = dict.keys().value(idx).to_index()?;
-    scalar_text_at(dict.values().as_ref(), dict_idx)
+    scalar_text_at(dict.values().as_ref(), dict_idx, binary_as_utf8)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1239,6 +1313,7 @@ fn search_text_array(
     array: &dyn Array,
     row_offset: u64,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -1285,6 +1360,74 @@ fn search_text_array(
                 sink,
             )
         }
+        DataType::Binary if binary_as_utf8 => {
+            let arr = array.as_binary::<i32>();
+            scan_string_values(
+                path,
+                table,
+                column,
+                arr.len(),
+                |i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())?
+                },
+                row_offset,
+                matcher,
+                remaining,
+                sink,
+            )
+        }
+        DataType::LargeBinary if binary_as_utf8 => {
+            let arr = array.as_binary::<i64>();
+            scan_string_values(
+                path,
+                table,
+                column,
+                arr.len(),
+                |i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())?
+                },
+                row_offset,
+                matcher,
+                remaining,
+                sink,
+            )
+        }
+        DataType::BinaryView if binary_as_utf8 => {
+            let arr = array.as_binary_view();
+            scan_string_values(
+                path,
+                table,
+                column,
+                arr.len(),
+                |i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())?
+                },
+                row_offset,
+                matcher,
+                remaining,
+                sink,
+            )
+        }
+        DataType::FixedSizeBinary(_) if binary_as_utf8 => {
+            let arr = array.as_fixed_size_binary();
+            scan_string_values(
+                path,
+                table,
+                column,
+                arr.len(),
+                |i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())?
+                },
+                row_offset,
+                matcher,
+                remaining,
+                sink,
+            )
+        }
         DataType::Dictionary(key_type, _) => match key_type.as_ref() {
             DataType::Int8 => scan_dictionary(
                 path,
@@ -1293,6 +1436,7 @@ fn search_text_array(
                 array.as_dictionary::<Int8Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1303,6 +1447,7 @@ fn search_text_array(
                 array.as_dictionary::<Int16Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1313,6 +1458,7 @@ fn search_text_array(
                 array.as_dictionary::<Int32Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1323,6 +1469,7 @@ fn search_text_array(
                 array.as_dictionary::<Int64Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1333,6 +1480,7 @@ fn search_text_array(
                 array.as_dictionary::<UInt8Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1343,6 +1491,7 @@ fn search_text_array(
                 array.as_dictionary::<UInt16Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1353,6 +1502,7 @@ fn search_text_array(
                 array.as_dictionary::<UInt32Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1363,6 +1513,7 @@ fn search_text_array(
                 array.as_dictionary::<UInt64Type>(),
                 row_offset,
                 matcher,
+                binary_as_utf8,
                 remaining,
                 sink,
             ),
@@ -1444,6 +1595,7 @@ fn scan_dictionary<K>(
     dict: &DictionaryArray<K>,
     row_offset: u64,
     matcher: &Matcher,
+    binary_as_utf8: bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64
@@ -1452,7 +1604,7 @@ where
     K::Native: DictKeyIndex,
 {
     let values = dict.values();
-    let dict_hits = match_dictionary_values(values.as_ref(), matcher);
+    let dict_hits = match_dictionary_values(values.as_ref(), matcher, binary_as_utf8);
     if dict_hits.iter().all(|entry| entry.is_none()) {
         return 0;
     }
@@ -1494,6 +1646,7 @@ where
 fn match_dictionary_values<'a>(
     values: &'a dyn Array,
     matcher: &Matcher,
+    binary_as_utf8: bool,
 ) -> Vec<Option<(&'a str, Vec<MatchSpan>)>> {
     match values.data_type() {
         DataType::Utf8 => {
@@ -1532,6 +1685,58 @@ fn match_dictionary_values<'a>(
                 })
                 .collect()
         }
+        DataType::Binary if binary_as_utf8 => {
+            let arr = values.as_binary::<i32>();
+            (0..arr.len())
+                .map(|i| {
+                    if !arr.is_valid(i) {
+                        return None;
+                    }
+                    let s = std::str::from_utf8(arr.value(i)).ok()?;
+                    let spans = matcher.find_spans(s);
+                    (!spans.is_empty()).then_some((s, spans))
+                })
+                .collect()
+        }
+        DataType::LargeBinary if binary_as_utf8 => {
+            let arr = values.as_binary::<i64>();
+            (0..arr.len())
+                .map(|i| {
+                    if !arr.is_valid(i) {
+                        return None;
+                    }
+                    let s = std::str::from_utf8(arr.value(i)).ok()?;
+                    let spans = matcher.find_spans(s);
+                    (!spans.is_empty()).then_some((s, spans))
+                })
+                .collect()
+        }
+        DataType::BinaryView if binary_as_utf8 => {
+            let arr = values.as_binary_view();
+            (0..arr.len())
+                .map(|i| {
+                    if !arr.is_valid(i) {
+                        return None;
+                    }
+                    let s = std::str::from_utf8(arr.value(i)).ok()?;
+                    let spans = matcher.find_spans(s);
+                    (!spans.is_empty()).then_some((s, spans))
+                })
+                .collect()
+        }
+        DataType::FixedSizeBinary(_) if binary_as_utf8 => {
+            let arr = values.as_fixed_size_binary();
+            (0..arr.len())
+                .map(|i| {
+                    if !arr.is_valid(i) {
+                        return None;
+                    }
+                    let s = std::str::from_utf8(arr.value(i)).ok()?;
+                    let spans = matcher.find_spans(s);
+                    (!spans.is_empty()).then_some((s, spans))
+                })
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -1542,7 +1747,7 @@ fn match_dictionary_values<'a>(
 pub fn predicate_matches_field(pred: &FieldPredicate, top_name: &str, dt: &DataType) -> bool {
     let filter = ColumnFilter::default();
     let mut truncated = false;
-    WherePlan::build_root(dt, top_name, &filter, pred, usize::MAX, &mut truncated).is_some()
+    WherePlan::build_root(dt, top_name, &filter, pred, false, usize::MAX, &mut truncated).is_some()
 }
 
 /// Select top-level Arrow column indices needed to evaluate all `predicates` (`AND` semantics).
@@ -1556,13 +1761,21 @@ pub fn select_where_column_indices(
 ) -> Option<Vec<usize>> {
     let filter = ColumnFilter::new(column_filter, &[]).unwrap_or_default();
     let mut truncated = false;
-    select_where_column_indices_filtered(schema, predicates, &filter, usize::MAX, &mut truncated)
+    select_where_column_indices_filtered(
+        schema,
+        predicates,
+        &filter,
+        false,
+        usize::MAX,
+        &mut truncated,
+    )
 }
 
 pub(crate) fn select_where_column_indices_filtered(
     schema: &Schema,
     predicates: &[FieldPredicate],
     col_filter: &ColumnFilter,
+    binary_as_utf8: bool,
     max_depth: usize,
     depth_truncated: &mut bool,
 ) -> Option<Vec<usize>> {
@@ -1579,6 +1792,7 @@ pub(crate) fn select_where_column_indices_filtered(
                 field.name(),
                 col_filter,
                 pred,
+                binary_as_utf8,
                 max_depth,
                 depth_truncated,
             )
@@ -1632,6 +1846,7 @@ impl WherePlan {
         top_column: &str,
         col_filter: &ColumnFilter,
         pred: &FieldPredicate,
+        binary_as_utf8: bool,
         max_depth: usize,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
@@ -1640,8 +1855,9 @@ impl WherePlan {
             if !top_allowed {
                 return None;
             }
-            return (pred.matches_column(top_column) && pred.is_compatible_scalar_type(dt))
-                .then_some(Self::Leaf { field_path: None });
+            return (pred.matches_column(top_column)
+                && pred.is_compatible_scalar_type_with_binary(dt, binary_as_utf8))
+            .then_some(Self::Leaf { field_path: None });
         }
         if !col_filter.may_match_container(top_column) {
             return None;
@@ -1653,6 +1869,7 @@ impl WherePlan {
             col_filter,
             top_allowed,
             pred,
+            binary_as_utf8,
             0,
             max_depth,
             depth_truncated,
@@ -1667,6 +1884,7 @@ impl WherePlan {
         col_filter: &ColumnFilter,
         inherited: bool,
         pred: &FieldPredicate,
+        binary_as_utf8: bool,
         depth: usize,
         max_depth: usize,
         depth_truncated: &mut bool,
@@ -1675,7 +1893,10 @@ impl WherePlan {
             top_column,
             (!prefix.is_empty()).then_some(prefix),
         );
-        if inherited && pred.matches_column(&full_path) && pred.is_compatible_scalar_type(dt) {
+        if inherited
+            && pred.matches_column(&full_path)
+            && pred.is_compatible_scalar_type_with_binary(dt, binary_as_utf8)
+        {
             return Some(Self::Leaf {
                 field_path: (!prefix.is_empty()).then(|| prefix.to_owned()),
             });
@@ -1700,6 +1921,7 @@ impl WherePlan {
                             col_filter,
                             child_allowed,
                             pred,
+                            binary_as_utf8,
                             depth + 1,
                             max_depth,
                             depth_truncated,
@@ -1724,6 +1946,7 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -1745,6 +1968,7 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -1766,6 +1990,7 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -1787,6 +2012,7 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -1808,6 +2034,7 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
+                    binary_as_utf8,
                     depth + 1,
                     max_depth,
                     depth_truncated,
@@ -1833,6 +2060,7 @@ impl WherePlan {
                         col_filter,
                         key_allowed,
                         pred,
+                        binary_as_utf8,
                         depth + 1,
                         max_depth,
                         depth_truncated,
@@ -1850,6 +2078,7 @@ impl WherePlan {
                         col_filter,
                         val_allowed,
                         pred,
+                        binary_as_utf8,
                         depth + 1,
                         max_depth,
                         depth_truncated,
@@ -1882,6 +2111,7 @@ pub fn search_record_batch_where(
         row_offset,
         predicates,
         &filter,
+        false,
         usize::MAX,
         &mut truncated,
         remaining,
@@ -1897,6 +2127,7 @@ pub(crate) fn search_record_batch_where_filtered(
     row_offset: u64,
     predicates: &[FieldPredicate],
     col_filter: &ColumnFilter,
+    binary_as_utf8: bool,
     max_depth: usize,
     depth_truncated: &mut bool,
     remaining: Option<u64>,
@@ -1921,6 +2152,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 field.name(),
                 col_filter,
                 pred,
+                binary_as_utf8,
                 max_depth,
                 depth_truncated,
             ) else {
@@ -1931,6 +2163,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 batch.column(col_idx).as_ref(),
                 &plan,
                 pred,
+                binary_as_utf8,
                 &mut |row_in_batch, field_path, val| {
                     if let Some(limit) = remaining
                         && emitted >= limit
@@ -1972,6 +2205,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 field.name(),
                 col_filter,
                 pred,
+                binary_as_utf8,
                 max_depth,
                 depth_truncated,
             ) else {
@@ -1982,6 +2216,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 batch.column(col_idx).as_ref(),
                 &plan,
                 pred,
+                binary_as_utf8,
                 &mut |row_in_batch, field_path, val| {
                     if let Some(allowed) = &common_rows
                         && !allowed.contains(&row_in_batch)
@@ -2050,14 +2285,15 @@ fn scan_where_column(
     array: &dyn Array,
     plan: &WherePlan,
     pred: &FieldPredicate,
+    binary_as_utf8: bool,
     on_hit: &mut dyn FnMut(usize, Option<String>, String) -> bool,
 ) {
     if let WherePlan::Leaf { field_path } = plan {
-        scan_where_scalar_array(array, field_path.as_deref(), pred, on_hit);
+        scan_where_scalar_array(array, field_path.as_deref(), pred, binary_as_utf8, on_hit);
         return;
     }
     for row_idx in 0..array.len() {
-        if !visit_where_nested(row_idx, array, row_idx, plan, pred, on_hit) {
+        if !visit_where_nested(row_idx, array, row_idx, plan, pred, binary_as_utf8, on_hit) {
             break;
         }
     }
@@ -2069,6 +2305,7 @@ fn visit_where_nested(
     idx: usize,
     plan: &WherePlan,
     pred: &FieldPredicate,
+    binary_as_utf8: bool,
     on_hit: &mut dyn FnMut(usize, Option<String>, String) -> bool,
 ) -> bool {
     if !array.is_valid(idx) {
@@ -2076,7 +2313,7 @@ fn visit_where_nested(
     }
     match plan {
         WherePlan::Leaf { field_path } => {
-            if let Some(val) = match_where_scalar_at(array, idx, pred) {
+            if let Some(val) = match_where_scalar_at(array, idx, pred, binary_as_utf8) {
                 return on_hit(row_in_batch, field_path.clone(), val);
             }
             true
@@ -2090,6 +2327,7 @@ fn visit_where_nested(
                     idx,
                     child_plan,
                     pred,
+                    binary_as_utf8,
                     on_hit,
                 ) {
                     return false;
@@ -2107,6 +2345,7 @@ fn visit_where_nested(
                 offsets[idx + 1] as usize,
                 inner,
                 pred,
+                binary_as_utf8,
                 on_hit,
             )
         }
@@ -2120,6 +2359,7 @@ fn visit_where_nested(
                 offsets[idx + 1] as usize,
                 inner,
                 pred,
+                binary_as_utf8,
                 on_hit,
             )
         }
@@ -2134,6 +2374,7 @@ fn visit_where_nested(
                 start + len,
                 inner,
                 pred,
+                binary_as_utf8,
                 on_hit,
             )
         }
@@ -2148,6 +2389,7 @@ fn visit_where_nested(
                 start + size,
                 inner,
                 pred,
+                binary_as_utf8,
                 on_hit,
             )
         }
@@ -2162,6 +2404,7 @@ fn visit_where_nested(
                 start + size,
                 inner,
                 pred,
+                binary_as_utf8,
                 on_hit,
             )
         }
@@ -2178,6 +2421,7 @@ fn visit_where_nested(
                     end,
                     kp,
                     pred,
+                    binary_as_utf8,
                     on_hit,
                 )
             {
@@ -2191,6 +2435,7 @@ fn visit_where_nested(
                     end,
                     vp,
                     pred,
+                    binary_as_utf8,
                     on_hit,
                 )
             {
@@ -2201,6 +2446,7 @@ fn visit_where_nested(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit_where_slice(
     row_in_batch: usize,
     values: &dyn Array,
@@ -2208,10 +2454,19 @@ fn visit_where_slice(
     end: usize,
     plan: &WherePlan,
     pred: &FieldPredicate,
+    binary_as_utf8: bool,
     on_hit: &mut dyn FnMut(usize, Option<String>, String) -> bool,
 ) -> bool {
     for elem_idx in start..end {
-        if !visit_where_nested(row_in_batch, values, elem_idx, plan, pred, on_hit) {
+        if !visit_where_nested(
+            row_in_batch,
+            values,
+            elem_idx,
+            plan,
+            pred,
+            binary_as_utf8,
+            on_hit,
+        ) {
             return false;
         }
     }
@@ -2222,6 +2477,7 @@ fn scan_where_scalar_array(
     array: &dyn Array,
     field_path: Option<&str>,
     pred: &FieldPredicate,
+    binary_as_utf8: bool,
     on_hit: &mut dyn FnMut(usize, Option<String>, String) -> bool,
 ) {
     let owned_fp = field_path.map(str::to_owned);
@@ -2259,15 +2515,111 @@ fn scan_where_scalar_array(
                 }
             }
         }
+        DataType::Binary if binary_as_utf8 => {
+            let arr = array.as_binary::<i32>();
+            for i in 0..arr.len() {
+                if arr.is_valid(i)
+                    && let Ok(s) = std::str::from_utf8(arr.value(i))
+                    && pred.matches_str(s)
+                    && !on_hit(i, owned_fp.clone(), s.to_owned())
+                {
+                    break;
+                }
+            }
+        }
+        DataType::LargeBinary if binary_as_utf8 => {
+            let arr = array.as_binary::<i64>();
+            for i in 0..arr.len() {
+                if arr.is_valid(i)
+                    && let Ok(s) = std::str::from_utf8(arr.value(i))
+                    && pred.matches_str(s)
+                    && !on_hit(i, owned_fp.clone(), s.to_owned())
+                {
+                    break;
+                }
+            }
+        }
+        DataType::BinaryView if binary_as_utf8 => {
+            let arr = array.as_binary_view();
+            for i in 0..arr.len() {
+                if arr.is_valid(i)
+                    && let Ok(s) = std::str::from_utf8(arr.value(i))
+                    && pred.matches_str(s)
+                    && !on_hit(i, owned_fp.clone(), s.to_owned())
+                {
+                    break;
+                }
+            }
+        }
+        DataType::FixedSizeBinary(_) if binary_as_utf8 => {
+            let arr = array.as_fixed_size_binary();
+            for i in 0..arr.len() {
+                if arr.is_valid(i)
+                    && let Ok(s) = std::str::from_utf8(arr.value(i))
+                    && pred.matches_str(s)
+                    && !on_hit(i, owned_fp.clone(), s.to_owned())
+                {
+                    break;
+                }
+            }
+        }
         DataType::Dictionary(key_type, _) => match key_type.as_ref() {
-            DataType::Int8 => scan_where_dict(array.as_dictionary::<Int8Type>(), owned_fp, pred, on_hit),
-            DataType::Int16 => scan_where_dict(array.as_dictionary::<Int16Type>(), owned_fp, pred, on_hit),
-            DataType::Int32 => scan_where_dict(array.as_dictionary::<Int32Type>(), owned_fp, pred, on_hit),
-            DataType::Int64 => scan_where_dict(array.as_dictionary::<Int64Type>(), owned_fp, pred, on_hit),
-            DataType::UInt8 => scan_where_dict(array.as_dictionary::<UInt8Type>(), owned_fp, pred, on_hit),
-            DataType::UInt16 => scan_where_dict(array.as_dictionary::<UInt16Type>(), owned_fp, pred, on_hit),
-            DataType::UInt32 => scan_where_dict(array.as_dictionary::<UInt32Type>(), owned_fp, pred, on_hit),
-            DataType::UInt64 => scan_where_dict(array.as_dictionary::<UInt64Type>(), owned_fp, pred, on_hit),
+            DataType::Int8 => scan_where_dict(
+                array.as_dictionary::<Int8Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::Int16 => scan_where_dict(
+                array.as_dictionary::<Int16Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::Int32 => scan_where_dict(
+                array.as_dictionary::<Int32Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::Int64 => scan_where_dict(
+                array.as_dictionary::<Int64Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::UInt8 => scan_where_dict(
+                array.as_dictionary::<UInt8Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::UInt16 => scan_where_dict(
+                array.as_dictionary::<UInt16Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::UInt32 => scan_where_dict(
+                array.as_dictionary::<UInt32Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
+            DataType::UInt64 => scan_where_dict(
+                array.as_dictionary::<UInt64Type>(),
+                owned_fp,
+                pred,
+                binary_as_utf8,
+                on_hit,
+            ),
             _ => {}
         },
         DataType::Int8 => {
@@ -2377,6 +2729,7 @@ fn scan_where_dict<K>(
     dict: &DictionaryArray<K>,
     field_path: Option<String>,
     pred: &FieldPredicate,
+    binary_as_utf8: bool,
     on_hit: &mut dyn FnMut(usize, Option<String>, String) -> bool,
 ) where
     K: ArrowDictionaryKeyType,
@@ -2402,6 +2755,50 @@ fn scan_where_dict<K>(
                 .map(|i| arr.is_valid(i).then(|| arr.value(i)).filter(|s| pred.matches_str(s)))
                 .collect()
         }
+        DataType::Binary if binary_as_utf8 => {
+            let arr = values.as_binary::<i32>();
+            (0..arr.len())
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())
+                        .flatten()
+                        .filter(|s| pred.matches_str(s))
+                })
+                .collect()
+        }
+        DataType::LargeBinary if binary_as_utf8 => {
+            let arr = values.as_binary::<i64>();
+            (0..arr.len())
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())
+                        .flatten()
+                        .filter(|s| pred.matches_str(s))
+                })
+                .collect()
+        }
+        DataType::BinaryView if binary_as_utf8 => {
+            let arr = values.as_binary_view();
+            (0..arr.len())
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())
+                        .flatten()
+                        .filter(|s| pred.matches_str(s))
+                })
+                .collect()
+        }
+        DataType::FixedSizeBinary(_) if binary_as_utf8 => {
+            let arr = values.as_fixed_size_binary();
+            (0..arr.len())
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| std::str::from_utf8(arr.value(i)).ok())
+                        .flatten()
+                        .filter(|s| pred.matches_str(s))
+                })
+                .collect()
+        }
         _ => return,
     };
     if hits.iter().all(Option::is_none) {
@@ -2424,11 +2821,16 @@ fn scan_where_dict<K>(
     }
 }
 
-fn match_where_scalar_at(array: &dyn Array, idx: usize, pred: &FieldPredicate) -> Option<String> {
+fn match_where_scalar_at(
+    array: &dyn Array,
+    idx: usize,
+    pred: &FieldPredicate,
+    binary_as_utf8: bool,
+) -> Option<String> {
     if !array.is_valid(idx) {
         return None;
     }
-    if let Some(s) = scalar_text_at(array, idx) {
+    if let Some(s) = scalar_text_at(array, idx, binary_as_utf8) {
         return pred.matches_str(s).then(|| s.to_owned());
     }
     match array.data_type() {
@@ -2546,6 +2948,7 @@ mod tests {
                 "deep",
                 &filter,
                 false,
+                false,
                 DEFAULT_MAX_FIELD_DEPTH,
                 &mut plan_truncated,
             )
@@ -2560,6 +2963,7 @@ mod tests {
                 "deep",
                 &filter,
                 &pred,
+                false,
                 DEFAULT_MAX_FIELD_DEPTH,
                 &mut where_truncated,
             )
@@ -2590,6 +2994,7 @@ mod tests {
                 "deep",
                 &filter,
                 false,
+                false,
                 70,
                 &mut plan_truncated_ok,
             )
@@ -2604,6 +3009,7 @@ mod tests {
                 "deep",
                 &filter,
                 &pred,
+                false,
                 70,
                 &mut where_truncated_ok,
             )

@@ -23,11 +23,19 @@ fn quote_sqlite_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn matches_sqlite_value(pred: &FieldPredicate, val: ValueRef<'_>) -> Option<String> {
+fn matches_sqlite_value(
+    pred: &FieldPredicate,
+    val: ValueRef<'_>,
+    binary_as_utf8: bool,
+) -> Option<String> {
     match val {
         ValueRef::Text(bytes) => {
             let s = String::from_utf8_lossy(bytes);
             pred.matches_text_cell(&s).then(|| s.into_owned())
+        }
+        ValueRef::Blob(bytes) if binary_as_utf8 => {
+            let s = std::str::from_utf8(bytes).ok()?;
+            pred.matches_text_cell(s).then(|| s.to_owned())
         }
         ValueRef::Integer(v) => {
             let matched = pred.value_i64() == Some(v)
@@ -41,7 +49,8 @@ fn matches_sqlite_value(pred: &FieldPredicate, val: ValueRef<'_>) -> Option<Stri
         ValueRef::Real(f) => {
             (f.is_finite() && pred.value_f64().is_some_and(|t| t == f)).then(|| f.to_string())
         }
-        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Null => None,
+        ValueRef::Blob(_) => None,
     }
 }
 
@@ -363,6 +372,12 @@ fn search_sqlite_table_pattern(
             }
             let val: Cow<'_, str> = match row.get_ref(pos)? {
                 ValueRef::Text(bytes) => String::from_utf8_lossy(bytes),
+                ValueRef::Blob(bytes) if opts.binary_as_utf8 => {
+                    let Ok(s) = std::str::from_utf8(bytes) else {
+                        continue;
+                    };
+                    Cow::Owned(s.to_owned())
+                }
                 ValueRef::Integer(v) if opts.all_types => Cow::Owned(v.to_string()),
                 ValueRef::Real(f) if opts.all_types && f.is_finite() => Cow::Owned(f.to_string()),
                 _ => continue,
@@ -461,7 +476,7 @@ fn search_sqlite_table_where(
                     break;
                 }
                 let pos = idx_to_pos[&col_idx];
-                if let Some(val) = matches_sqlite_value(pred, row.get_ref(pos)?) {
+                if let Some(val) = matches_sqlite_value(pred, row.get_ref(pos)?, opts.binary_as_utf8) {
                     stats.value_matches += 1;
                     let len = val.len();
                     sink(SearchEvent::Match {
@@ -485,7 +500,7 @@ fn search_sqlite_table_where(
                 let mut this_pred_hit = false;
                 for &col_idx in pred_cols {
                     let pos = idx_to_pos[&col_idx];
-                    if let Some(val) = matches_sqlite_value(pred, row.get_ref(pos)?) {
+                    if let Some(val) = matches_sqlite_value(pred, row.get_ref(pos)?, opts.binary_as_utf8) {
                         this_pred_hit = true;
                         row_hits.push((col_idx, val));
                     }

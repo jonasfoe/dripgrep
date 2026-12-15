@@ -50,6 +50,8 @@ pub struct SearchConfig {
     pub icolumns: Vec<String>,
     /// Also pattern-search non-text scalar columns (numbers, booleans, dates, VARIANT).
     pub all_types: bool,
+    /// Search raw binary/BLOB columns as strict UTF-8 text (invalid UTF-8 cells skipped).
+    pub binary_as_utf8: bool,
     /// Optional maximum number of matches per file.
     pub max_count: Option<u64>,
     /// Maximum nested field depth to descend (`None` = default safety cap 64 with warning).
@@ -77,6 +79,7 @@ impl SearchConfig {
             columns: Vec::new(),
             icolumns: Vec::new(),
             all_types: false,
+            binary_as_utf8: false,
             max_count: None,
             max_field_depth: None,
             max_archive_member_size: None,
@@ -98,6 +101,7 @@ impl SearchConfig {
             columns: Vec::new(),
             icolumns: Vec::new(),
             all_types: false,
+            binary_as_utf8: false,
             max_count: None,
             max_field_depth: None,
             max_archive_member_size: None,
@@ -218,6 +222,7 @@ pub fn search_paths_cancellable(
         columns: config.columns.clone(),
         icolumns: config.icolumns.clone(),
         all_types: config.all_types,
+        binary_as_utf8: config.binary_as_utf8,
         max_count: config.max_count,
         max_field_depth: config.max_field_depth,
         parallel: threads > 1,

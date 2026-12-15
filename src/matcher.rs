@@ -166,6 +166,16 @@ impl FieldPredicate {
         }
     }
 
+    /// Return `true` if a scalar Arrow `DataType` can match this predicate, optionally treating
+    /// raw binary types as strict UTF-8 strings when `binary_as_utf8` is enabled.
+    pub fn is_compatible_scalar_type_with_binary(
+        &self,
+        dt: &DataType,
+        binary_as_utf8: bool,
+    ) -> bool {
+        self.is_compatible_scalar_type(dt) || (binary_as_utf8 && crate::text::is_binary_type(dt))
+    }
+
     /// Match a UTF-8 string value against this predicate.
     pub fn matches_str(&self, s: &str) -> bool {
         if let Some(glob) = &self.string_glob {

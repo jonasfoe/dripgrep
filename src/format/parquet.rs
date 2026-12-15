@@ -155,12 +155,14 @@ fn collect_leaves_for_where(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_parquet_projection(
     arrow_schema: &Schema,
     parquet_schema: &SchemaDescriptor,
     query: &SearchQuery,
     col_filter: &ColumnFilter,
     all_types: bool,
+    binary_as_utf8: bool,
     max_depth: usize,
     depth_truncated: &mut bool,
 ) -> Option<(ProjectionMask, usize)> {
@@ -189,6 +191,7 @@ fn build_parquet_projection(
                     field.name(),
                     col_filter,
                     all_types,
+                    binary_as_utf8,
                     max_depth,
                     depth_truncated,
                 ) {
@@ -228,6 +231,7 @@ fn build_parquet_projection(
                         field.name(),
                         col_filter,
                         pred,
+                        binary_as_utf8,
                         max_depth,
                         depth_truncated,
                     ) {
@@ -407,6 +411,7 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
         query,
         &col_filter,
         opts.all_types,
+        opts.binary_as_utf8,
         max_depth,
         &mut depth_truncated,
     ) else {
@@ -529,6 +534,7 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
         query,
         &col_filter,
         opts.all_types,
+        opts.binary_as_utf8,
         max_depth,
         &mut depth_truncated,
     ) else {
@@ -713,6 +719,7 @@ fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
                 matcher,
                 &col_filter,
                 opts.all_types,
+                opts.binary_as_utf8,
                 max_depth,
                 &mut dummy_truncated,
                 remaining,
@@ -725,6 +732,7 @@ fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
                 local_row_offset,
                 preds,
                 &col_filter,
+                opts.binary_as_utf8,
                 max_depth,
                 &mut dummy_truncated,
                 remaining,
@@ -779,6 +787,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
                 matcher,
                 col_filter,
                 opts.all_types,
+                opts.binary_as_utf8,
                 max_depth,
                 &mut dummy_truncated,
                 remaining,
@@ -791,6 +800,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
                 row_offset,
                 preds,
                 col_filter,
+                opts.binary_as_utf8,
                 max_depth,
                 &mut dummy_truncated,
                 remaining,

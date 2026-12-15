@@ -4748,3 +4748,228 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
     );
 }
 
+#[test]
+fn binary_as_utf8_searches_valid_utf8_and_skips_invalid_across_engines() {
+    use arrow_array::builder::{FixedSizeBinaryBuilder, StructBuilder};
+    use arrow_array::{BinaryArray, LargeBinaryArray};
+    use arrow_ipc::writer::FileWriter as IpcFileWriter;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Parquet with Binary, LargeBinary, FixedSizeBinary(4), and nested Struct<Binary>
+    let inner_fields = arrow_schema::Fields::from(vec![Field::new("blob", DataType::Binary, false)]);
+    let pq_schema = Arc::new(Schema::new(vec![
+        Field::new("raw_bin", DataType::Binary, false),
+        Field::new("large_bin", DataType::LargeBinary, false),
+        Field::new("fixed_bin", DataType::FixedSizeBinary(4), false),
+        Field::new("nested", DataType::Struct(inner_fields.clone()), false),
+    ]));
+
+    let raw_bin = BinaryArray::from(vec![
+        b"alpha_needle".as_slice(),
+        b"\xff\xfeinvalid_needle".as_slice(),
+    ]);
+    let large_bin = LargeBinaryArray::from(vec![
+        b"\x80bad_bytes".as_slice(),
+        b"large_needle_ok".as_slice(),
+    ]);
+    let mut fixed_builder = FixedSizeBinaryBuilder::new(4);
+    fixed_builder.append_value(b"TAG1").unwrap();
+    fixed_builder.append_value(b"\xff\xfe\xfd\xfc").unwrap();
+    let fixed_bin = fixed_builder.finish();
+
+    let mut nested_builder = StructBuilder::from_fields(inner_fields, 2);
+    nested_builder
+        .field_builder::<arrow_array::builder::BinaryBuilder>(0)
+        .unwrap()
+        .append_value(b"nested_needle");
+    nested_builder.append(true);
+    nested_builder
+        .field_builder::<arrow_array::builder::BinaryBuilder>(0)
+        .unwrap()
+        .append_value(b"\xffnested_invalid");
+    nested_builder.append(true);
+
+    let pq_batch = RecordBatch::try_new(
+        pq_schema.clone(),
+        vec![
+            Arc::new(raw_bin) as ArrayRef,
+            Arc::new(large_bin) as ArrayRef,
+            Arc::new(fixed_bin) as ArrayRef,
+            Arc::new(nested_builder.finish()) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let pq_path = dir.path().join("blobs.parquet");
+    {
+        let f = fs::File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(f, pq_schema.clone(), None).unwrap();
+        writer.write(&pq_batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    // 2. Arrow IPC with Binary column
+    let ipc_path = dir.path().join("blobs.arrow");
+    {
+        let ipc_schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Binary,
+            false,
+        )]));
+        let ipc_batch = RecordBatch::try_new(
+            ipc_schema.clone(),
+            vec![Arc::new(BinaryArray::from(vec![
+                b"ipc_needle_hit".as_slice(),
+                b"\xff\xfe_skip".as_slice(),
+            ])) as ArrayRef],
+        )
+        .unwrap();
+        let f = fs::File::create(&ipc_path).unwrap();
+        let mut w = IpcFileWriter::try_new(f, &ipc_schema).unwrap();
+        w.write(&ipc_batch).unwrap();
+        w.finish().unwrap();
+    }
+
+    // 3. SQLite with BLOB column
+    let sqlite_path = dir.path().join("blobs.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+        conn.execute(
+            "CREATE TABLE items (id INTEGER, payload BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (id, payload) VALUES (?1, ?2), (?3, ?4)",
+            rusqlite::params![
+                1i64,
+                b"sqlite_needle_hit".as_slice(),
+                2i64,
+                b"\xff\xfe_sqlite_invalid".as_slice()
+            ],
+        )
+        .unwrap();
+    }
+
+    // 4. Default search and --all-types both skip binary columns
+    for all_types in [false, true] {
+        let mut cfg = SearchConfig::new("needle|TAG1", vec![pq_path.clone(), ipc_path.clone(), sqlite_path.clone()]);
+        cfg.all_types = all_types;
+        let evs = collect_events(&cfg);
+        assert!(
+            !evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+            )),
+            "binary columns should be skipped by default (all_types={all_types}): {evs:?}"
+        );
+    }
+
+    // 5. CLI --binary-as-utf8 matches valid UTF-8 across Parquet, Arrow IPC, and SQLite
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args([
+            "--json",
+            "--binary-as-utf8",
+            "needle|TAG1",
+            pq_path.to_str().unwrap(),
+            ipc_path.to_str().unwrap(),
+            sqlite_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let matches: Vec<Value> = String::from_utf8(cli_out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "match" && v["kind"] == "value")
+        .collect();
+
+    assert!(matches.iter().any(|m| m["column"] == "raw_bin" && m["value"] == "alpha_needle"));
+    assert!(matches.iter().any(|m| m["column"] == "large_bin" && m["value"] == "large_needle_ok"));
+    assert!(matches.iter().any(|m| m["column"] == "fixed_bin" && m["value"] == "TAG1"));
+    assert!(matches.iter().any(|m| {
+        m["column"] == "nested" && m["field_path"] == "blob" && m["value"] == "nested_needle"
+    }));
+    assert!(matches.iter().any(|m| m["column"] == "payload" && m["value"] == "ipc_needle_hit"));
+    assert!(matches.iter().any(|m| m["column"] == "payload" && m["value"] == "sqlite_needle_hit"));
+    assert!(
+        !matches
+            .iter()
+            .any(|m| m["value"].as_str().unwrap_or("").contains('\u{FFFD}')
+                || m["value"].as_str().unwrap_or("").contains("invalid")),
+        "invalid UTF-8 binary rows must be skipped strictly without replacement chars: {matches:?}"
+    );
+
+    // 6. --where with --binary-as-utf8 on Parquet nested binary + Arrow + SQLite
+    let where_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args([
+            "--json",
+            "--binary-as-utf8",
+            "--where",
+            "raw_bin:alpha_needle",
+            "--where",
+            "nested.blob:nested_needle",
+            pq_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(where_out.status.success());
+    let where_stdout = String::from_utf8(where_out.stdout).unwrap();
+    assert!(where_stdout.contains("alpha_needle"));
+    assert!(where_stdout.contains("nested_needle"));
+
+    // 7. DuckDB BLOB column (when compiled with `duckdb` feature)
+    #[cfg(feature = "duckdb")]
+    {
+        let ddb_path = dir.path().join("blobs.duckdb");
+        let conn = duckdb::Connection::open(&ddb_path).unwrap();
+        conn.execute(
+            "CREATE TABLE ddb_blobs (id INTEGER, data BLOB); INSERT INTO ddb_blobs VALUES (1, 'duckdb_needle_ok'::BLOB), (2, '\\xFF\\xFEinvalid'::BLOB);",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut ddb_cfg = SearchConfig::new("duckdb_needle|invalid", vec![ddb_path.clone()]);
+        ddb_cfg.binary_as_utf8 = true;
+        let ddb_evs = collect_events(&ddb_cfg);
+        assert!(
+            ddb_evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Match {
+                    kind: MatchKind::Value { row: 0, column, value, .. },
+                    ..
+                } if column == "data" && value == "duckdb_needle_ok"
+            )),
+            "expected DuckDB BLOB match with --binary-as-utf8: {ddb_evs:?}"
+        );
+        assert!(
+            !ddb_evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Match {
+                    kind: MatchKind::Value { value, .. },
+                    ..
+                } if value.contains("invalid")
+            )),
+            "invalid UTF-8 DuckDB BLOB row must be skipped: {ddb_evs:?}"
+        );
+
+        let mut ddb_where = SearchConfig::new_where(
+            vec!["id:1".to_owned(), "data:duckdb_needle_ok".to_owned()],
+            vec![ddb_path],
+        );
+        ddb_where.binary_as_utf8 = true;
+        let ddb_where_evs = collect_events(&ddb_where);
+        assert!(ddb_where_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { column, value, .. },
+                ..
+            } if column == "data" && value == "duckdb_needle_ok"
+        )));
+    }
+}
+
+

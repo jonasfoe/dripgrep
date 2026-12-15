@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Pure-Rust HDF5 support (`.h5`, `.hdf5`, `.h5ad`, `.h5mu`, `.loom`, `.nc`):** Added zero-C-dependency HDF5 searching via `hdf5-pure`, covering groups, AnnData/MuData DataFrames (categorical `{categories, codes}` and legacy `__categories`), Compound datasets, attributes (`--metadata-only`), and Deflate/LZF compressed chunks (dense numeric matrices skipped by default unless `--all-types`).
+- **Opt-in binary/BLOB text search (`--binary-as-utf8`):** Search raw binary and BLOB columns (`Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary`, SQLite/DuckDB `BLOB`) as strict UTF-8 text in both pattern and `--where` modes while skipping non-UTF-8 payloads.
+- **Pure-Rust HDF5 support (`.h5`, `.hdf5`, `.h5ad`, `.h5mu`, `.loom`, `.nc`):** Added zero-C-dependency HDF5 searching via `hdf5-pure`, covering groups, AnnData/MuData DataFrames (categorical `{categories, codes}` and legacy `__categories`), Compound datasets, attributes (`--metadata-only`), and Deflate/LZF chunks (dense numeric matrices skipped by default unless `--all-types`).
 - **TACO (`.tacozip`) container support:** Added `.tacozip` to zero-extraction ZIP container traversal alongside `.mzpeak`, searching inner Parquet/tabular entries and `COLLECTION.json` metadata by default.
 
 ## [0.4.0] - 2026-12-09

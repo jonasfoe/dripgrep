@@ -178,6 +178,10 @@ pub struct Cli {
     #[arg(long)]
     pub all_types: bool,
 
+    /// Search raw binary and BLOB columns as strict UTF-8 text (invalid UTF-8 cells skipped).
+    #[arg(long = "binary-as-utf8")]
+    pub binary_as_utf8: bool,
+
     /// Only search files matching TYPE (repeatable; run --type-list to see types).
     #[arg(short = 't', long = "type", value_name = "TYPE")]
     pub include_types: Vec<String>,
@@ -291,6 +295,7 @@ impl Cli {
             columns: self.columns,
             icolumns: self.icolumns,
             all_types: self.all_types,
+            binary_as_utf8: self.binary_as_utf8,
             max_count: self.max_count,
             max_field_depth: self.max_field_depth,
             max_archive_member_size,

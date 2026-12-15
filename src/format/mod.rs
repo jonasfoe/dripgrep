@@ -120,6 +120,7 @@ pub struct FileSearchOptions {
     pub columns: Vec<String>,
     pub icolumns: Vec<String>,
     pub all_types: bool,
+    pub binary_as_utf8: bool,
     pub max_count: Option<u64>,
     pub max_field_depth: Option<usize>,
     pub parallel: bool,
@@ -327,6 +328,7 @@ pub(crate) fn select_pattern_column_indices_filtered(
     schema: &Schema,
     col_filter: &ColumnFilter,
     all_types: bool,
+    binary_as_utf8: bool,
     max_depth: usize,
     depth_truncated: &mut bool,
 ) -> Vec<usize> {
@@ -340,6 +342,7 @@ pub(crate) fn select_pattern_column_indices_filtered(
                 field.name(),
                 col_filter,
                 all_types,
+                binary_as_utf8,
                 max_depth,
                 depth_truncated,
             )
