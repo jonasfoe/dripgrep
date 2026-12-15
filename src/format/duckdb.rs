@@ -421,7 +421,6 @@ pub(crate) fn search_duckdb_file(
                     &arrow_nested,
                     preds,
                     &col_filter,
-                    max_depth,
                     &mut depth_truncated,
                     opts,
                     &mut stats,
@@ -511,6 +510,7 @@ fn search_duckdb_table_pattern(
         return Ok(());
     }
 
+    let scan = opts.arrow_scan_options();
     let mut arrow_selected: Vec<&str> = Vec::new();
     let mut sql_selected: Vec<&DuckDbCol> = Vec::new();
     for col in cols {
@@ -519,9 +519,7 @@ fn search_duckdb_table_pattern(
                 field.data_type(),
                 field.name(),
                 col_filter,
-                opts.all_types,
-                opts.binary_as_utf8,
-                max_depth,
+                scan,
                 depth_truncated,
             )
             .is_some()
@@ -671,9 +669,7 @@ fn search_duckdb_table_pattern(
                 row_offset,
                 matcher,
                 col_filter,
-                opts.all_types,
-                opts.binary_as_utf8,
-                max_depth,
+                scan,
                 &mut dummy_truncated,
                 remaining,
                 sink,
@@ -702,13 +698,13 @@ fn search_duckdb_table_where(
     arrow_nested: &HashMap<String, FieldRef>,
     preds: &[FieldPredicate],
     col_filter: &ColumnFilter,
-    max_depth: usize,
     depth_truncated: &mut bool,
     opts: &FileSearchOptions,
     stats: &mut FileStats,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
+    let scan = opts.arrow_scan_options();
     let mut per_pred_cols: Vec<Vec<usize>> = Vec::with_capacity(preds.len());
     let mut unique_indices = BTreeSet::new();
     let mut touches_nested = false;
@@ -722,8 +718,7 @@ fn search_duckdb_table_where(
                     field.name(),
                     col_filter,
                     pred,
-                    opts.binary_as_utf8,
-                    max_depth,
+                    scan,
                     depth_truncated,
                 )
                 .is_some()
@@ -782,8 +777,7 @@ fn search_duckdb_table_where(
                     row_offset,
                     preds,
                     col_filter,
-                    opts.binary_as_utf8,
-                    max_depth,
+                    scan,
                     &mut dummy_truncated,
                     remaining,
                     sink,
@@ -858,8 +852,7 @@ fn search_duckdb_table_where(
                         row_offset,
                         preds,
                         col_filter,
-                        opts.binary_as_utf8,
-                        max_depth,
+                        scan,
                         &mut dummy_truncated,
                         remaining,
                         sink,

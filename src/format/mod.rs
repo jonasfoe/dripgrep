@@ -36,7 +36,7 @@ use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
 use crate::model::{
     FileStats, Format, MatchKind, SearchEvent, WarningCode, is_gzip_path, is_zstd_path,
 };
-use crate::text::{NestedPlan, column_allowed, contains_printable_type, contains_text_type};
+use crate::text::{ArrowScanOptions, NestedPlan, column_allowed, contains_printable_type, contains_text_type};
 
 /// Default safety cap for descending into nested struct/list/map/JSON structures.
 pub const DEFAULT_MAX_FIELD_DEPTH: usize = 64;
@@ -141,6 +141,15 @@ impl FileSearchOptions {
             .as_ref()
             .map(|store| store.candidates(target))
             .unwrap_or_default()
+    }
+
+    /// Return bundled Arrow scan flags and nesting cap for record-batch / schema planners.
+    pub(crate) fn arrow_scan_options(&self) -> ArrowScanOptions {
+        ArrowScanOptions::new(
+            self.all_types,
+            self.binary_as_utf8,
+            self.effective_max_field_depth(),
+        )
     }
 
     /// Return the active nested-field depth cap (`DEFAULT_MAX_FIELD_DEPTH` when unset).
@@ -327,9 +336,7 @@ pub fn select_text_column_indices(schema: &Schema, column_filter: &[String]) -> 
 pub(crate) fn select_pattern_column_indices_filtered(
     schema: &Schema,
     col_filter: &ColumnFilter,
-    all_types: bool,
-    binary_as_utf8: bool,
-    max_depth: usize,
+    scan: ArrowScanOptions,
     depth_truncated: &mut bool,
 ) -> Vec<usize> {
     schema
@@ -341,9 +348,7 @@ pub(crate) fn select_pattern_column_indices_filtered(
                 field.data_type(),
                 field.name(),
                 col_filter,
-                all_types,
-                binary_as_utf8,
-                max_depth,
+                scan,
                 depth_truncated,
             )
             .is_some()

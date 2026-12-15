@@ -16,6 +16,24 @@ use arrow_schema::{DataType, Schema};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher};
 use crate::model::{MatchKind, MatchSpan, SearchEvent};
 
+/// Bundled Arrow value/type traversal options threaded through schema planners and batch scanners.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArrowScanOptions {
+    pub all_types: bool,
+    pub binary_as_utf8: bool,
+    pub max_depth: usize,
+}
+
+impl ArrowScanOptions {
+    pub(crate) const fn new(all_types: bool, binary_as_utf8: bool, max_depth: usize) -> Self {
+        Self {
+            all_types,
+            binary_as_utf8,
+            max_depth,
+        }
+    }
+}
+
 /// Return `true` if `dt` is a nested Arrow container (`Struct`, `List*`, `Map`).
 pub(crate) fn is_nested_container(dt: &DataType) -> bool {
     matches!(
@@ -493,9 +511,7 @@ pub fn search_record_batch_with_options(
         row_offset,
         matcher,
         &filter,
-        all_types,
-        false,
-        usize::MAX,
+        ArrowScanOptions::new(all_types, false, usize::MAX),
         &mut truncated,
         remaining,
         sink,
@@ -510,9 +526,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
     row_offset: u64,
     matcher: &Matcher,
     col_filter: &ColumnFilter,
-    all_types: bool,
-    binary_as_utf8: bool,
-    max_depth: usize,
+    scan: ArrowScanOptions,
     depth_truncated: &mut bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
@@ -533,7 +547,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
         let col_remaining = remaining.map(|r| r.saturating_sub(emitted));
         let col_array = batch.column(col_idx).as_ref();
 
-        if is_searchable_text_type(field.data_type(), binary_as_utf8) {
+        if is_searchable_text_type(field.data_type(), scan.binary_as_utf8) {
             if !col_filter.matches_flat(field.name()) {
                 continue;
             }
@@ -544,11 +558,11 @@ pub(crate) fn search_record_batch_with_options_filtered(
                 col_array,
                 row_offset,
                 matcher,
-                binary_as_utf8,
+                scan.binary_as_utf8,
                 col_remaining,
                 sink,
             );
-        } else if all_types && is_printable_scalar_type(field.data_type()) {
+        } else if scan.all_types && is_printable_scalar_type(field.data_type()) {
             if !col_filter.matches_flat(field.name()) {
                 continue;
             }
@@ -568,9 +582,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
                 field.data_type(),
                 field.name(),
                 col_filter,
-                all_types,
-                binary_as_utf8,
-                max_depth,
+                scan,
                 depth_truncated,
             )
         {
@@ -582,7 +594,7 @@ pub(crate) fn search_record_batch_with_options_filtered(
                 &plan,
                 row_offset,
                 matcher,
-                binary_as_utf8,
+                scan.binary_as_utf8,
                 col_remaining,
                 sink,
             );
@@ -662,9 +674,7 @@ impl NestedPlan {
         dt: &DataType,
         top_column: &str,
         col_filter: &ColumnFilter,
-        all_types: bool,
-        binary_as_utf8: bool,
-        max_depth: usize,
+        scan: ArrowScanOptions,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
         let top_allowed = col_filter.matches_path(top_column);
@@ -672,8 +682,8 @@ impl NestedPlan {
             if !top_allowed {
                 return None;
             }
-            let leaf_ok = is_searchable_text_type(dt, binary_as_utf8)
-                || (all_types && is_printable_scalar_type(dt));
+            let leaf_ok = is_searchable_text_type(dt, scan.binary_as_utf8)
+                || (scan.all_types && is_printable_scalar_type(dt));
             return leaf_ok.then(|| Self::Leaf {
                 field_path: String::new(),
             });
@@ -687,10 +697,8 @@ impl NestedPlan {
             "",
             col_filter,
             top_allowed,
-            all_types,
-            binary_as_utf8,
+            scan,
             0,
-            max_depth,
             depth_truncated,
         )
     }
@@ -702,14 +710,12 @@ impl NestedPlan {
         prefix: &str,
         col_filter: &ColumnFilter,
         inherited: bool,
-        all_types: bool,
-        binary_as_utf8: bool,
+        scan: ArrowScanOptions,
         depth: usize,
-        max_depth: usize,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
-        let leaf_ok = is_searchable_text_type(dt, binary_as_utf8)
-            || (all_types && is_printable_scalar_type(dt));
+        let leaf_ok = is_searchable_text_type(dt, scan.binary_as_utf8)
+            || (scan.all_types && is_printable_scalar_type(dt));
         if leaf_ok {
             return inherited.then(|| Self::Leaf {
                 field_path: prefix.to_owned(),
@@ -717,7 +723,7 @@ impl NestedPlan {
         }
         match dt {
             DataType::Struct(fields) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -734,10 +740,8 @@ impl NestedPlan {
                             &child_path,
                             col_filter,
                             child_allowed,
-                            all_types,
-                            binary_as_utf8,
+                            scan,
                             depth + 1,
-                            max_depth,
                             depth_truncated,
                         )
                         .map(|p| (idx, p))
@@ -746,7 +750,7 @@ impl NestedPlan {
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
             DataType::List(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -759,16 +763,14 @@ impl NestedPlan {
                     &child_path,
                     col_filter,
                     child_allowed,
-                    all_types,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::List(Box::new(p)))
             }
             DataType::LargeList(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -781,16 +783,14 @@ impl NestedPlan {
                     &child_path,
                     col_filter,
                     child_allowed,
-                    all_types,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::LargeList(Box::new(p)))
             }
             DataType::FixedSizeList(f, _) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -803,16 +803,14 @@ impl NestedPlan {
                     &child_path,
                     col_filter,
                     child_allowed,
-                    all_types,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::FixedSizeList(Box::new(p)))
             }
             DataType::ListView(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -825,16 +823,14 @@ impl NestedPlan {
                     &child_path,
                     col_filter,
                     child_allowed,
-                    all_types,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::ListView(Box::new(p)))
             }
             DataType::LargeListView(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -847,16 +843,14 @@ impl NestedPlan {
                     &child_path,
                     col_filter,
                     child_allowed,
-                    all_types,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::LargeListView(Box::new(p)))
             }
             DataType::Map(entries_field, _) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -873,10 +867,8 @@ impl NestedPlan {
                         &key_path,
                         col_filter,
                         key_allowed,
-                        all_types,
-                        binary_as_utf8,
+                        scan,
                         depth + 1,
-                        max_depth,
                         depth_truncated,
                     )
                     .map(Box::new)
@@ -891,10 +883,8 @@ impl NestedPlan {
                         &val_path,
                         col_filter,
                         val_allowed,
-                        all_types,
-                        binary_as_utf8,
+                        scan,
                         depth + 1,
-                        max_depth,
                         depth_truncated,
                     )
                     .map(Box::new)
@@ -1747,7 +1737,15 @@ fn match_dictionary_values<'a>(
 pub fn predicate_matches_field(pred: &FieldPredicate, top_name: &str, dt: &DataType) -> bool {
     let filter = ColumnFilter::default();
     let mut truncated = false;
-    WherePlan::build_root(dt, top_name, &filter, pred, false, usize::MAX, &mut truncated).is_some()
+    WherePlan::build_root(
+        dt,
+        top_name,
+        &filter,
+        pred,
+        ArrowScanOptions::new(false, false, usize::MAX),
+        &mut truncated,
+    )
+    .is_some()
 }
 
 /// Select top-level Arrow column indices needed to evaluate all `predicates` (`AND` semantics).
@@ -1765,8 +1763,7 @@ pub fn select_where_column_indices(
         schema,
         predicates,
         &filter,
-        false,
-        usize::MAX,
+        ArrowScanOptions::new(false, false, usize::MAX),
         &mut truncated,
     )
 }
@@ -1775,8 +1772,7 @@ pub(crate) fn select_where_column_indices_filtered(
     schema: &Schema,
     predicates: &[FieldPredicate],
     col_filter: &ColumnFilter,
-    binary_as_utf8: bool,
-    max_depth: usize,
+    scan: ArrowScanOptions,
     depth_truncated: &mut bool,
 ) -> Option<Vec<usize>> {
     if predicates.is_empty() {
@@ -1792,8 +1788,7 @@ pub(crate) fn select_where_column_indices_filtered(
                 field.name(),
                 col_filter,
                 pred,
-                binary_as_utf8,
-                max_depth,
+                scan,
                 depth_truncated,
             )
             .is_some()
@@ -1846,8 +1841,7 @@ impl WherePlan {
         top_column: &str,
         col_filter: &ColumnFilter,
         pred: &FieldPredicate,
-        binary_as_utf8: bool,
-        max_depth: usize,
+        scan: ArrowScanOptions,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
         let top_allowed = col_filter.matches_path(top_column);
@@ -1856,7 +1850,7 @@ impl WherePlan {
                 return None;
             }
             return (pred.matches_column(top_column)
-                && pred.is_compatible_scalar_type_with_binary(dt, binary_as_utf8))
+                && pred.is_compatible_scalar_type_with_binary(dt, scan.binary_as_utf8))
             .then_some(Self::Leaf { field_path: None });
         }
         if !col_filter.may_match_container(top_column) {
@@ -1869,9 +1863,8 @@ impl WherePlan {
             col_filter,
             top_allowed,
             pred,
-            binary_as_utf8,
+            scan,
             0,
-            max_depth,
             depth_truncated,
         )
     }
@@ -1884,9 +1877,8 @@ impl WherePlan {
         col_filter: &ColumnFilter,
         inherited: bool,
         pred: &FieldPredicate,
-        binary_as_utf8: bool,
+        scan: ArrowScanOptions,
         depth: usize,
-        max_depth: usize,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
         let full_path = format_full_column_path(
@@ -1895,7 +1887,7 @@ impl WherePlan {
         );
         if inherited
             && pred.matches_column(&full_path)
-            && pred.is_compatible_scalar_type_with_binary(dt, binary_as_utf8)
+            && pred.is_compatible_scalar_type_with_binary(dt, scan.binary_as_utf8)
         {
             return Some(Self::Leaf {
                 field_path: (!prefix.is_empty()).then(|| prefix.to_owned()),
@@ -1903,7 +1895,7 @@ impl WherePlan {
         }
         match dt {
             DataType::Struct(fields) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -1921,9 +1913,8 @@ impl WherePlan {
                             col_filter,
                             child_allowed,
                             pred,
-                            binary_as_utf8,
+                            scan,
                             depth + 1,
-                            max_depth,
                             depth_truncated,
                         )
                         .map(|p| (idx, p))
@@ -1932,7 +1923,7 @@ impl WherePlan {
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
             DataType::List(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -1946,15 +1937,14 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::List(Box::new(p)))
             }
             DataType::LargeList(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -1968,15 +1958,14 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::LargeList(Box::new(p)))
             }
             DataType::FixedSizeList(f, _) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -1990,15 +1979,14 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::FixedSizeList(Box::new(p)))
             }
             DataType::ListView(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -2012,15 +2000,14 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::ListView(Box::new(p)))
             }
             DataType::LargeListView(f) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -2034,15 +2021,14 @@ impl WherePlan {
                     col_filter,
                     child_allowed,
                     pred,
-                    binary_as_utf8,
+                    scan,
                     depth + 1,
-                    max_depth,
                     depth_truncated,
                 )
                 .map(|p| Self::LargeListView(Box::new(p)))
             }
             DataType::Map(entries_field, _) => {
-                if depth >= max_depth {
+                if depth >= scan.max_depth {
                     *depth_truncated = true;
                     return None;
                 }
@@ -2060,9 +2046,8 @@ impl WherePlan {
                         col_filter,
                         key_allowed,
                         pred,
-                        binary_as_utf8,
+                        scan,
                         depth + 1,
-                        max_depth,
                         depth_truncated,
                     )
                     .map(Box::new)
@@ -2078,9 +2063,8 @@ impl WherePlan {
                         col_filter,
                         val_allowed,
                         pred,
-                        binary_as_utf8,
+                        scan,
                         depth + 1,
-                        max_depth,
                         depth_truncated,
                     )
                     .map(Box::new)
@@ -2111,8 +2095,7 @@ pub fn search_record_batch_where(
         row_offset,
         predicates,
         &filter,
-        false,
-        usize::MAX,
+        ArrowScanOptions::new(false, false, usize::MAX),
         &mut truncated,
         remaining,
         sink,
@@ -2127,8 +2110,7 @@ pub(crate) fn search_record_batch_where_filtered(
     row_offset: u64,
     predicates: &[FieldPredicate],
     col_filter: &ColumnFilter,
-    binary_as_utf8: bool,
-    max_depth: usize,
+    scan: ArrowScanOptions,
     depth_truncated: &mut bool,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
@@ -2152,8 +2134,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 field.name(),
                 col_filter,
                 pred,
-                binary_as_utf8,
-                max_depth,
+                scan,
                 depth_truncated,
             ) else {
                 continue;
@@ -2163,7 +2144,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 batch.column(col_idx).as_ref(),
                 &plan,
                 pred,
-                binary_as_utf8,
+                scan.binary_as_utf8,
                 &mut |row_in_batch, field_path, val| {
                     if let Some(limit) = remaining
                         && emitted >= limit
@@ -2205,8 +2186,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 field.name(),
                 col_filter,
                 pred,
-                binary_as_utf8,
-                max_depth,
+                scan,
                 depth_truncated,
             ) else {
                 continue;
@@ -2216,7 +2196,7 @@ pub(crate) fn search_record_batch_where_filtered(
                 batch.column(col_idx).as_ref(),
                 &plan,
                 pred,
-                binary_as_utf8,
+                scan.binary_as_utf8,
                 &mut |row_in_batch, field_path, val| {
                     if let Some(allowed) = &common_rows
                         && !allowed.contains(&row_in_batch)
@@ -2947,9 +2927,7 @@ mod tests {
                 schema.field(0).data_type(),
                 "deep",
                 &filter,
-                false,
-                false,
-                DEFAULT_MAX_FIELD_DEPTH,
+                ArrowScanOptions::new(false, false, DEFAULT_MAX_FIELD_DEPTH),
                 &mut plan_truncated,
             )
             .is_none()
@@ -2963,8 +2941,7 @@ mod tests {
                 "deep",
                 &filter,
                 &pred,
-                false,
-                DEFAULT_MAX_FIELD_DEPTH,
+                ArrowScanOptions::new(false, false, DEFAULT_MAX_FIELD_DEPTH),
                 &mut where_truncated,
             )
             .is_none()
@@ -2993,9 +2970,7 @@ mod tests {
                 schema.field(0).data_type(),
                 "deep",
                 &filter,
-                false,
-                false,
-                70,
+                ArrowScanOptions::new(false, false, 70),
                 &mut plan_truncated_ok,
             )
             .is_some()
@@ -3009,8 +2984,7 @@ mod tests {
                 "deep",
                 &filter,
                 &pred,
-                false,
-                70,
+                ArrowScanOptions::new(false, false, 70),
                 &mut where_truncated_ok,
             )
             .is_some()

@@ -159,21 +159,20 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
         return Ok(stats);
     }
 
+    let scan = opts.arrow_scan_options();
+
     let col_indices = match query {
         SearchQuery::Pattern(_) => select_pattern_column_indices_filtered(
             &schema,
             &col_filter,
-            opts.all_types,
-            opts.binary_as_utf8,
-            max_depth,
+            scan,
             &mut depth_truncated,
         ),
         SearchQuery::Where(preds) => match select_where_column_indices_filtered(
             &schema,
             preds,
             &col_filter,
-            opts.binary_as_utf8,
-            max_depth,
+            scan,
             &mut depth_truncated,
         ) {
             Some(indices) => indices,
@@ -215,9 +214,7 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
                 row_offset,
                 matcher,
                 &col_filter,
-                opts.all_types,
-                opts.binary_as_utf8,
-                max_depth,
+                scan,
                 &mut dummy_truncated,
                 remaining,
                 sink,
@@ -229,8 +226,7 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
                 row_offset,
                 preds,
                 &col_filter,
-                opts.binary_as_utf8,
-                max_depth,
+                scan,
                 &mut dummy_truncated,
                 remaining,
                 sink,

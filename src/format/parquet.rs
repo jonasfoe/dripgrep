@@ -27,9 +27,9 @@ use crate::format::container::{ByteRange, FileSlice};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
-    NestedPlan, WherePlan, is_binary_type, is_text_type, search_metadata_for_table,
-    search_record_batch_where_filtered, search_record_batch_with_options_filtered,
-    search_schema_filtered,
+    ArrowScanOptions, NestedPlan, WherePlan, is_binary_type, is_text_type,
+    search_metadata_for_table, search_record_batch_where_filtered,
+    search_record_batch_with_options_filtered, search_schema_filtered,
 };
 
 struct SharedChunkReader<R>(Arc<R>);
@@ -242,15 +242,12 @@ fn collect_leaves_for_where(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_parquet_projection(
     arrow_schema: &Schema,
     parquet_schema: &SchemaDescriptor,
     query: &SearchQuery,
     col_filter: &ColumnFilter,
-    all_types: bool,
-    binary_as_utf8: bool,
-    max_depth: usize,
+    scan: ArrowScanOptions,
     depth_truncated: &mut bool,
 ) -> Option<(ParquetLeafPlan, usize)> {
     let pq_root_fields = parquet_schema.root_schema().get_fields();
@@ -277,9 +274,7 @@ fn build_parquet_projection(
                     field.data_type(),
                     field.name(),
                     col_filter,
-                    all_types,
-                    binary_as_utf8,
-                    max_depth,
+                    scan,
                     depth_truncated,
                 ) {
                     root_indices.push(idx);
@@ -331,8 +326,7 @@ fn build_parquet_projection(
                         field.name(),
                         col_filter,
                         pred,
-                        binary_as_utf8,
-                        max_depth,
+                        scan,
                         depth_truncated,
                     ) {
                         plans_by_col[idx].push((pred_idx, plan));
@@ -960,7 +954,7 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
-    let max_depth = opts.effective_max_field_depth();
+    let scan = opts.arrow_scan_options();
     let mut depth_truncated = false;
 
     let shared = SharedChunkReader(Arc::new(reader));
@@ -975,7 +969,7 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
             &reader_meta,
             matcher,
             &col_filter,
-            max_depth,
+            scan.max_depth,
             &mut depth_truncated,
             opts,
             &mut stats,
@@ -1000,9 +994,7 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
         reader_meta.parquet_schema(),
         query,
         &col_filter,
-        opts.all_types,
-        opts.binary_as_utf8,
-        max_depth,
+        scan,
         &mut depth_truncated,
     ) else {
         if depth_truncated && opts.warn_on_depth_truncation() {
@@ -1041,7 +1033,7 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
         kept_row_groups,
         query,
         &col_filter,
-        max_depth,
+        scan,
         opts,
         stats,
         cancel,
@@ -1095,7 +1087,7 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
     cancel: &AtomicBool,
 ) -> Result<ParquetPlan, DripError> {
     let col_filter = opts.effective_column_filter()?;
-    let max_depth = opts.effective_max_field_depth();
+    let scan = opts.arrow_scan_options();
     let mut depth_truncated = false;
 
     let shared = SharedChunkReader(Arc::new(reader));
@@ -1111,7 +1103,7 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
             &reader_meta,
             matcher,
             &col_filter,
-            max_depth,
+            scan.max_depth,
             &mut depth_truncated,
             opts,
             &mut stats,
@@ -1139,9 +1131,7 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
         reader_meta.parquet_schema(),
         query,
         &col_filter,
-        opts.all_types,
-        opts.binary_as_utf8,
-        max_depth,
+        scan,
         &mut depth_truncated,
     ) else {
         let depth_warning = (depth_truncated && opts.warn_on_depth_truncation())
@@ -1192,7 +1182,7 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
             kept_row_groups,
             query,
             &col_filter,
-            max_depth,
+            scan,
             opts,
             stats,
             cancel,
@@ -1290,7 +1280,7 @@ fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
     cancel: &AtomicBool,
 ) -> Result<RowGroupResult, DripError> {
     let col_filter = opts.effective_column_filter()?;
-    let max_depth = opts.effective_max_field_depth();
+    let scan = opts.arrow_scan_options();
     let mut dummy_truncated = false;
 
     let rg_builder = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata.clone());
@@ -1325,9 +1315,7 @@ fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
                 local_row_offset,
                 matcher,
                 &col_filter,
-                opts.all_types,
-                opts.binary_as_utf8,
-                max_depth,
+                scan,
                 &mut dummy_truncated,
                 remaining,
                 &mut |ev| rg_res.events.push(ev),
@@ -1339,8 +1327,7 @@ fn scan_parquet_row_group_reader<R: ChunkReader + 'static>(
                 local_row_offset,
                 preds,
                 &col_filter,
-                opts.binary_as_utf8,
-                max_depth,
+                scan,
                 &mut dummy_truncated,
                 remaining,
                 &mut |ev| rg_res.events.push(ev),
@@ -1364,7 +1351,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
     row_groups: Vec<(usize, u64, ProjectionMask)>,
     query: &SearchQuery,
     col_filter: &ColumnFilter,
-    max_depth: usize,
+    scan: ArrowScanOptions,
     opts: &FileSearchOptions,
     mut stats: FileStats,
     cancel: &AtomicBool,
@@ -1407,9 +1394,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
                     row_offset,
                     matcher,
                     col_filter,
-                    opts.all_types,
-                    opts.binary_as_utf8,
-                    max_depth,
+                    scan,
                     &mut dummy_truncated,
                     remaining,
                     sink,
@@ -1421,8 +1406,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
                     row_offset,
                     preds,
                     col_filter,
-                    opts.binary_as_utf8,
-                    max_depth,
+                    scan,
                     &mut dummy_truncated,
                     remaining,
                     sink,
