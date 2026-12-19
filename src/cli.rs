@@ -16,7 +16,7 @@ use crate::error::DripError;
 use crate::format::SearchScope;
 use crate::format::archive::parse_byte_size;
 use crate::matcher::MatcherOptions;
-use crate::mcp::run_stdio_server;
+use crate::mcp::{McpRootPolicy, run_stdio_server_with_policy};
 use crate::model::Format;
 use crate::output::{OutputFormat, Printer};
 use crate::search_paths_cancellable;
@@ -335,18 +335,18 @@ impl Cli {
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     if cli.mcp {
-        let roots = if cli.mcp_roots.is_empty() {
+        let policy = if cli.mcp_roots.is_empty() {
             match std::env::current_dir() {
-                Ok(dir) => vec![dir],
+                Ok(dir) => McpRootPolicy::Dynamic { fallback_cwd: dir },
                 Err(err) => {
                     eprintln!("dripgrep: failed to resolve current directory: {err}");
                     return ExitCode::from(2);
                 }
             }
         } else {
-            cli.mcp_roots
+            McpRootPolicy::Pinned(cli.mcp_roots)
         };
-        return match run_stdio_server(roots) {
+        return match run_stdio_server_with_policy(policy) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("dripgrep: {err}");

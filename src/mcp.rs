@@ -44,11 +44,26 @@ Workflow:\n\
 Defaults: `.gitignore` is NOT respected by default; plain `.json` is off by default (pass `types: [\"json\"]`); compressed archives require `search_zip: true`; numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`.\n\
 Keep outputs focused with `paths`, `columns`, `types`, `tables_only`, and small match limits.";
 
-/// Run the stdio MCP server confined to `roots` (blocking until stdin EOF).
+/// Root-confinement policy for [`run_stdio_server_with_policy`] and [`run_mcp_server_with_policy`].
+#[derive(Debug, Clone)]
+pub enum McpRootPolicy {
+    /// Strictly pinned to explicit `--mcp-root` directories (never overridden by client `roots/list`).
+    Pinned(Vec<PathBuf>),
+    /// Dynamically tracks MCP client `roots/list` (and `notifications/roots/list_changed`),
+    /// falling back to `fallback_cwd` when the client does not advertise `roots`.
+    Dynamic { fallback_cwd: PathBuf },
+}
+
+/// Run the stdio MCP server strictly confined to explicit `roots` (blocking until stdin EOF).
 pub fn run_stdio_server(roots: Vec<PathBuf>) -> Result<(), DripError> {
+    run_stdio_server_with_policy(McpRootPolicy::Pinned(roots))
+}
+
+/// Run the stdio MCP server using the given [`McpRootPolicy`] (blocking until stdin EOF).
+pub fn run_stdio_server_with_policy(policy: McpRootPolicy) -> Result<(), DripError> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_mcp_server(roots, stdin.lock(), BufWriter::new(stdout.lock()))
+    run_mcp_server_with_policy(policy, stdin.lock(), BufWriter::new(stdout.lock()))
 }
 
 /// Canonicalize and validate explicit MCP workspace roots.
@@ -61,18 +76,7 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, DripError> 
     }
     let mut out = Vec::with_capacity(roots.len());
     for root in roots {
-        let canon = std::fs::canonicalize(root).map_err(|e| {
-            DripError::Io(io::Error::new(
-                e.kind(),
-                format!("invalid MCP root '{}': {e}", root.display()),
-            ))
-        })?;
-        if !canon.is_dir() {
-            return Err(DripError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("MCP root '{}' is not a directory", root.display()),
-            )));
-        }
+        let canon = canonicalize_root_dir(root)?;
         if !out.contains(&canon) {
             out.push(canon);
         }
@@ -80,13 +84,38 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, DripError> 
     Ok(out)
 }
 
-/// Run the newline-delimited JSON-RPC 2.0 MCP loop over arbitrary `reader`/`writer` streams.
+fn canonicalize_root_dir(root: &Path) -> Result<PathBuf, DripError> {
+    let canon = std::fs::canonicalize(root).map_err(|e| {
+        DripError::Io(io::Error::new(
+            e.kind(),
+            format!("invalid MCP root '{}': {e}", root.display()),
+        ))
+    })?;
+    if !canon.is_dir() {
+        return Err(DripError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("MCP root '{}' is not a directory", root.display()),
+        )));
+    }
+    Ok(canon)
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP loop strictly pinned to `roots`.
 pub fn run_mcp_server<R: BufRead, W: Write>(
     roots: Vec<PathBuf>,
+    reader: R,
+    writer: W,
+) -> Result<(), DripError> {
+    run_mcp_server_with_policy(McpRootPolicy::Pinned(roots), reader, writer)
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP loop over arbitrary `reader`/`writer` streams.
+pub fn run_mcp_server_with_policy<R: BufRead, W: Write>(
+    policy: McpRootPolicy,
     mut reader: R,
     mut writer: W,
 ) -> Result<(), DripError> {
-    let roots = canonicalize_roots(&roots)?;
+    let mut session = McpSession::new(policy)?;
     let mut line = String::new();
 
     loop {
@@ -101,7 +130,7 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
         }
 
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_message(&roots, &req),
+            Ok(msg) => session.handle_message(&msg),
             Err(err) => Some(json_error(Value::Null, -32700, format!("Parse error: {err}"))),
         };
 
@@ -116,6 +145,276 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
     }
 
     Ok(())
+}
+
+struct McpSession {
+    pinned: bool,
+    fallback_roots: Vec<PathBuf>,
+    client_supports_roots: bool,
+    active_roots: Option<Result<Vec<PathBuf>, String>>,
+    next_request_id: u64,
+    pending_roots_id: Option<String>,
+}
+
+impl McpSession {
+    fn new(policy: McpRootPolicy) -> Result<Self, DripError> {
+        let (pinned, raw_roots) = match policy {
+            McpRootPolicy::Pinned(roots) => (true, roots),
+            McpRootPolicy::Dynamic { fallback_cwd } => (false, vec![fallback_cwd]),
+        };
+        let fallback_roots = canonicalize_roots(&raw_roots)?;
+        Ok(Self {
+            pinned,
+            fallback_roots,
+            client_supports_roots: false,
+            active_roots: None,
+            next_request_id: 0,
+            pending_roots_id: None,
+        })
+    }
+
+    fn effective_roots(&self) -> Result<&[PathBuf], &str> {
+        if self.pinned || !self.client_supports_roots {
+            return Ok(&self.fallback_roots);
+        }
+        match &self.active_roots {
+            Some(Ok(roots)) => Ok(roots),
+            Some(Err(err)) => Err(err.as_str()),
+            None => Ok(&self.fallback_roots),
+        }
+    }
+
+    fn make_roots_list_request(&mut self) -> Value {
+        self.next_request_id += 1;
+        let id = format!("dripgrep-roots-{}", self.next_request_id);
+        self.pending_roots_id = Some(id.clone());
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "roots/list",
+        })
+    }
+
+    fn handle_message(&mut self, msg: &Value) -> Option<Value> {
+        let method = msg.get("method").and_then(Value::as_str);
+
+        // Client responses to server-initiated requests carry no `method`.
+        if method.is_none() {
+            if let Some(pending_id) = self.pending_roots_id.as_deref()
+                && msg.get("id").and_then(Value::as_str) == Some(pending_id)
+            {
+                self.pending_roots_id = None;
+                self.active_roots = Some(parse_roots_list_response(msg));
+                return None;
+            }
+            if msg.get("result").is_some() || msg.get("error").is_some() {
+                return None;
+            }
+            let id = msg.get("id").cloned()?;
+            return Some(json_error(id, -32600, "Invalid Request: missing method"));
+        }
+
+        let method = method.unwrap_or_default();
+        let params = msg.get("params").unwrap_or(&Value::Null);
+
+        // Notifications have no `id` and never receive a JSON-RPC response,
+        // though in dynamic mode we trigger a server->client `roots/list` request.
+        let Some(id) = msg.get("id").cloned() else {
+            if !self.pinned
+                && self.client_supports_roots
+                && matches!(
+                    method,
+                    "notifications/initialized" | "notifications/roots/list_changed"
+                )
+            {
+                return Some(self.make_roots_list_request());
+            }
+            return None;
+        };
+
+        match method {
+            "initialize" => {
+                if !self.pinned {
+                    self.client_supports_roots = params
+                        .get("capabilities")
+                        .and_then(|c| c.get("roots"))
+                        .is_some();
+                }
+                let protocol_version = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                Some(json_result(
+                    id,
+                    json!({
+                        "protocolVersion": protocol_version,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": "dripgrep",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                        "instructions": MCP_INSTRUCTIONS,
+                    }),
+                ))
+            }
+            "ping" => Some(json_result(id, json!({}))),
+            "tools/list" => Some(json_result(id, json!({ "tools": tool_definitions() }))),
+            "tools/call" => match self.effective_roots() {
+                Ok(roots) => Some(handle_tools_call(roots, id, params)),
+                Err(err) => Some(json_result(id, tool_error(err))),
+            },
+            _ => Some(json_error(
+                id,
+                -32601,
+                format!("Method not found: {method}"),
+            )),
+        }
+    }
+}
+
+fn parse_roots_list_response(msg: &Value) -> Result<Vec<PathBuf>, String> {
+    if let Some(err) = msg.get("error") {
+        let detail = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("client roots/list failed: {detail}"));
+    }
+
+    let entries = msg
+        .get("result")
+        .and_then(|r| r.get("roots"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid roots/list response: missing result.roots array".to_owned())?;
+
+    if entries.is_empty() {
+        return Err(
+            "No workspace roots are attached to this MCP session. Open a folder or attach a workspace to the session."
+                .to_owned(),
+        );
+    }
+
+    let mut out = Vec::new();
+    let mut first_error: Option<String> = None;
+
+    for entry in entries {
+        let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
+            if first_error.is_none() {
+                first_error = Some("invalid MCP root entry: missing uri string".to_owned());
+            }
+            continue;
+        };
+        let path = match file_uri_to_path(uri) {
+            Ok(p) => p,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
+        };
+        match canonicalize_root_dir(&path) {
+            Ok(canon) => {
+                if !out.contains(&canon) {
+                    out.push(canon);
+                }
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(first_error.unwrap_or_else(|| {
+            "No accessible local workspace roots were returned by the MCP client.".to_owned()
+        }));
+    }
+
+    Ok(out)
+}
+
+fn file_uri_to_path(uri: &str) -> Result<PathBuf, String> {
+    file_uri_to_path_for(uri, cfg!(windows))
+}
+
+fn file_uri_to_path_for(uri: &str, is_windows: bool) -> Result<PathBuf, String> {
+    let rest = uri
+        .strip_prefix("file://")
+        .ok_or_else(|| format!("unsupported MCP root URI '{uri}': expected file:// URI"))?;
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let decoded_path = percent_decode_utf8(raw_path)
+        .ok_or_else(|| format!("invalid percent-encoding in MCP root URI '{uri}'"))?;
+
+    let is_local_authority = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
+
+    if is_windows {
+        if !is_local_authority {
+            let decoded_host = percent_decode_utf8(authority)
+                .ok_or_else(|| format!("invalid host encoding in MCP root URI '{uri}'"))?;
+            let unc_tail = decoded_path.replace('/', "\\");
+            return Ok(PathBuf::from(format!("\\\\{decoded_host}{unc_tail}")));
+        }
+        // Windows drive-letter URIs: file:///C:/path or file:///c%3A/path
+        let bytes = decoded_path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Ok(PathBuf::from(decoded_path[1..].replace('/', "\\")));
+        }
+        Ok(PathBuf::from(decoded_path.replace('/', "\\")))
+    } else {
+        if !is_local_authority {
+            return Err(format!(
+                "unsupported non-local file URI '{uri}' on this platform"
+            ));
+        }
+        if decoded_path.is_empty() {
+            return Err(format!("invalid MCP root URI '{uri}': empty path"));
+        }
+        Ok(PathBuf::from(decoded_path))
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_digit(bytes[i + 1])?;
+            let lo = hex_digit(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
@@ -141,48 +440,6 @@ fn json_error(id: Value, code: i64, message: impl Into<String>) -> Value {
             "message": message.into(),
         },
     })
-}
-
-fn handle_message(roots: &[PathBuf], req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned();
-    // Notifications have no `id` and must not receive a response.
-    let id = id?;
-
-    let Some(method) = req.get("method").and_then(Value::as_str) else {
-        return Some(json_error(id, -32600, "Invalid Request: missing method"));
-    };
-    let params = req.get("params").unwrap_or(&Value::Null);
-
-    match method {
-        "initialize" => {
-            let protocol_version = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            Some(json_result(
-                id,
-                json!({
-                    "protocolVersion": protocol_version,
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "dripgrep",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "instructions": MCP_INSTRUCTIONS,
-                }),
-            ))
-        }
-        "ping" => Some(json_result(id, json!({}))),
-        "tools/list" => Some(json_result(id, json!({ "tools": tool_definitions() }))),
-        "tools/call" => Some(handle_tools_call(roots, id, params)),
-        _ => Some(json_error(
-            id,
-            -32601,
-            format!("Method not found: {method}"),
-        )),
-    }
 }
 
 fn read_only_annotations() -> Value {
@@ -923,4 +1180,54 @@ fn run_search_tool(roots: &[PathBuf], cfg: &SearchConfig, max_total: usize) -> R
     }
     text.push_str(&format_warnings_footer(&warnings, total_warnings));
     Ok(text.trim_end().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_uri_to_path_for;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_uri_posix_and_percent_decoding() {
+        assert_eq!(
+            file_uri_to_path_for("file:///home/user/my%20data", false).unwrap(),
+            PathBuf::from("/home/user/my data")
+        );
+        assert_eq!(
+            file_uri_to_path_for("file://localhost/tmp/demo", false).unwrap(),
+            PathBuf::from("/tmp/demo")
+        );
+    }
+
+    #[test]
+    fn file_uri_windows_drive_and_unc() {
+        assert_eq!(
+            file_uri_to_path_for("file:///C:/Users/me/my%20data", true).unwrap(),
+            PathBuf::from(r"C:\Users\me\my data")
+        );
+        assert_eq!(
+            file_uri_to_path_for("file:///c%3A/Users/me/data", true).unwrap(),
+            PathBuf::from(r"c:\Users\me\data")
+        );
+        assert_eq!(
+            file_uri_to_path_for("file://localhost/D:/work", true).unwrap(),
+            PathBuf::from(r"D:\work")
+        );
+        assert_eq!(
+            file_uri_to_path_for(
+                "file://wsl.localhost/Ubuntu-26.04/home/jonas/demo%20data",
+                true
+            )
+            .unwrap(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\jonas\demo data")
+        );
+    }
+
+    #[test]
+    fn file_uri_rejects_invalid_or_non_file_uris() {
+        assert!(file_uri_to_path_for("https://example.com/data", false).is_err());
+        assert!(file_uri_to_path_for("file://otherhost/share/data", false).is_err());
+        assert!(file_uri_to_path_for("file:///bad%ZZencoding", false).is_err());
+        assert!(file_uri_to_path_for("file://", false).is_err());
+    }
 }

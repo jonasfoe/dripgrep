@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Read-only stdio MCP server (`--mcp` / `--mcp-root`) & Agent Skill:** Added a zero-dependency stdio JSON-RPC 2.0 MCP server exposing workspace-confined `catalog`, `search`, and `where` tools (with `readOnlyHint: true`, path canonicalization, and output/match caps), plus an installable CLI agent skill at `skills/dripgrep/SKILL.md`.
+- **Read-only stdio MCP server (`--mcp` / `--mcp-root`) & Agent Skill:** Added a zero-dependency stdio JSON-RPC 2.0 MCP server exposing workspace-confined `catalog`, `search`, and `where` tools (with `readOnlyHint: true`, path canonicalization, dynamic MCP `roots/list` tracking when `--mcp-root` is omitted, and output/match caps), plus an installable CLI agent skill at `skills/dripgrep/SKILL.md`.
 - **Metadata-fast schema catalog (`--catalog`):** Print a compact overview of files, tables/sheets, sizes, zero-scan row counts (Parquet, DuckDB, HDF5), and column schemas without scanning row values, integrated across `--heading`, `--no-heading`, and `--json` (`type: "catalog"`). Composes with `--scope tables`, `-c`/`--icolumn`, `-t`/`-T`, `--no-text`, `-z`, and `-m <N>` (per-table column cap).
 - **`.7z`, `.tar.bz2`, and `.tar.xz` archive support:** Added pure-Rust decompression (zero C dependencies) for `.7z` (including AES-256 encrypted headers and content via `--password`, `--password-file`, and `--try-default-passwords`), `.tar.bz2`/`.tbz2`/`.tbz`, and `.tar.xz`/`.txz` archives behind `-z` or explicit file paths.
 

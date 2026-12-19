@@ -3,7 +3,7 @@ mod common;
 use std::io::{Cursor, Write};
 
 use common::*;
-use dripgrep::mcp::run_mcp_server;
+use dripgrep::mcp::{McpRootPolicy, run_mcp_server, run_mcp_server_with_policy};
 use serde_json::json;
 
 fn build_mcp_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
@@ -304,4 +304,333 @@ fn mcp_cli_subprocess_smoke_test() {
     let text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("users.parquet:[parquet,"));
     assert!(!text.contains("email (Utf8)"));
+}
+
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+struct InteractiveMcpClient {
+    tx: std::sync::mpsc::Sender<String>,
+    rx: std::sync::mpsc::Receiver<Value>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+struct ChanBufRead(std::sync::mpsc::Receiver<String>);
+
+impl std::io::Read for ChanBufRead {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl std::io::BufRead for ChanBufRead {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(&[])
+    }
+    fn consume(&mut self, _amt: usize) {}
+    fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+        match self.0.recv() {
+            Ok(mut line) => {
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                let n = line.len();
+                buf.push_str(&line);
+                Ok(n)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+}
+
+struct ChanLineWriter {
+    tx: std::sync::mpsc::Sender<Value>,
+    pending: Vec<u8>,
+}
+
+impl Write for ChanLineWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line = self.pending.drain(..=pos).collect::<Vec<_>>();
+            let val: Value = serde_json::from_slice(&line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let _ = self.tx.send(val);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl InteractiveMcpClient {
+    fn spawn(policy: McpRootPolicy) -> Self {
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<Value>();
+        let handle = std::thread::spawn(move || {
+            let reader = ChanBufRead(in_rx);
+            let writer = ChanLineWriter {
+                tx: out_tx,
+                pending: Vec::new(),
+            };
+            run_mcp_server_with_policy(policy, reader, writer).expect("mcp loop succeeds");
+        });
+        Self {
+            tx: in_tx,
+            rx: out_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn send(&self, msg: Value) {
+        self.tx.send(msg.to_string()).expect("send message");
+    }
+
+    fn recv(&self) -> Value {
+        self.rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("receive message")
+    }
+
+    fn close(mut self) {
+        drop(self.tx);
+        if let Some(h) = self.handle.take() {
+            h.join().expect("server thread exits cleanly");
+        }
+    }
+}
+
+#[test]
+fn mcp_dynamic_roots_list_and_refresh() {
+    let fallback = tempdir().expect("fallback tempdir");
+    let root_a = tempdir().expect("root_a tempdir");
+    let root_b = tempdir().expect("root_b tempdir");
+
+    fs::write(fallback.path().join("fallback.csv"), "k,v\nfb,0\n").unwrap();
+    fs::write(root_a.path().join("alpha.csv"), "k,v\nalpha_hit,1\n").unwrap();
+    fs::write(root_b.path().join("beta.csv"), "k,v\nbeta_hit,2\n").unwrap();
+
+    let client = InteractiveMcpClient::spawn(McpRootPolicy::Dynamic {
+        fallback_cwd: fallback.path().to_path_buf(),
+    });
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": { "roots": { "listChanged": true } }
+        }
+    }));
+    let init_resp = client.recv();
+    assert_eq!(init_resp["id"], 1);
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+    let roots_req = client.recv();
+    assert_eq!(roots_req["method"], "roots/list");
+    let roots_req_id = roots_req["id"].clone();
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": roots_req_id,
+        "result": {
+            "roots": [{ "uri": path_to_file_uri(root_a.path()), "name": "A" }]
+        }
+    }));
+
+    // Catalog sees root_a only, not fallback.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "catalog", "arguments": { "tables_only": true } }
+    }));
+    let cat_a = client.recv();
+    let text_a = cat_a["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text_a.contains("alpha.csv"));
+    assert!(!text_a.contains("fallback.csv"));
+
+    // Accessing root_b before refresh is rejected.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": { "pattern": "beta_hit", "paths": [root_b.path().to_string_lossy()] }
+        }
+    }));
+    let denied = client.recv();
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(
+        denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("outside allowed MCP workspace root")
+    );
+
+    // Refresh roots -> root_b.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/roots/list_changed"
+    }));
+    let roots_req_2 = client.recv();
+    assert_eq!(roots_req_2["method"], "roots/list");
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": roots_req_2["id"],
+        "result": {
+            "roots": [{ "uri": path_to_file_uri(root_b.path()), "name": "B" }]
+        }
+    }));
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "search", "arguments": { "pattern": "beta_hit" } }
+    }));
+    let search_b = client.recv();
+    assert_eq!(search_b["result"]["isError"], false);
+    assert!(
+        search_b["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("beta_hit")
+    );
+
+    // Empty roots returns a clear tool error.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/roots/list_changed"
+    }));
+    let roots_req_3 = client.recv();
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": roots_req_3["id"],
+        "result": { "roots": [] }
+    }));
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "catalog", "arguments": {} }
+    }));
+    let empty_err = client.recv();
+    assert_eq!(empty_err["result"]["isError"], true);
+    assert!(
+        empty_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No workspace roots")
+    );
+
+    client.close();
+}
+
+#[test]
+fn mcp_pinned_mode_ignores_client_roots_capability() {
+    let pinned = tempdir().expect("pinned tempdir");
+    fs::write(pinned.path().join("pinned.csv"), "k,v\npinned_val,1\n").unwrap();
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "roots": { "listChanged": true } }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "tables_only": true } }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![pinned.path().to_path_buf()], &reqs);
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0]["id"], 1);
+    assert_eq!(resps[1]["id"], 2);
+    assert!(
+        resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pinned.csv")
+    );
+}
+
+#[test]
+fn mcp_dynamic_mode_without_client_roots_uses_fallback_cwd() {
+    let fallback = tempdir().expect("fallback tempdir");
+    fs::write(fallback.path().join("fallback.csv"), "k,v\nfb_val,1\n").unwrap();
+
+    let mut input = String::new();
+    for msg in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "tables_only": true } }
+        }),
+    ] {
+        input.push_str(&msg.to_string());
+        input.push('\n');
+    }
+
+    let mut out = Vec::new();
+    run_mcp_server_with_policy(
+        McpRootPolicy::Dynamic {
+            fallback_cwd: fallback.path().to_path_buf(),
+        },
+        Cursor::new(input.into_bytes()),
+        &mut out,
+    )
+    .expect("mcp loop succeeds");
+
+    let resps: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0]["id"], 1);
+    assert_eq!(resps[1]["id"], 2);
+    assert!(
+        resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fallback.csv")
+    );
 }
