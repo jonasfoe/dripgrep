@@ -9,7 +9,7 @@ repository = "https://github.com/jonasfoe/dripgrep"
 readme = "README.md"
 keywords = ["search", "parquet", "arrow", "duckdb", "cli"]
 categories = ["command-line-utilities", "database"]
-exclude = [".github/*", "assets/*", "pyproject.toml"]
+exclude = [".github/*", "assets/*", "scripts/*", "pyproject.toml"]
 
 [lib]
 name = "dripgrep"
