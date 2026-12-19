@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hdf5_pure::{CompoundMember, Datatype, File};
 
 use crate::error::DripError;
-use crate::format::{FileSearchOptions, emit_table_matches};
+use crate::format::{FileSearchOptions, emit_table_matches_with_rows};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
 
@@ -103,14 +103,40 @@ fn search_hdf5_file(
         return Ok(stats);
     }
 
+    let (df_rows, ds_rows): (HashMap<&str, u64>, HashMap<&str, u64>) = if opts.collect_row_counts {
+        let mut df_map = HashMap::new();
+        for df in &discovered.dataframes {
+            if let Some(first_col) = df.columns.first() {
+                let first_dim = match &first_col.source {
+                    DataFrameColSource::Scalar(ds) => ds.shape().ok().and_then(|s| s.first().copied()),
+                    DataFrameColSource::Categorical { codes, .. } => {
+                        codes.shape().ok().and_then(|s| s.first().copied())
+                    }
+                };
+                if let Some(n) = first_dim {
+                    df_map.insert(df.table.as_str(), n);
+                }
+            }
+        }
+        let mut ds_map = HashMap::new();
+        for st in &discovered.standalones {
+            if let Some(n) = st.shape.first().copied() {
+                ds_map.insert(st.table.as_str(), n);
+            }
+        }
+        (df_map, ds_map)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+
     // Pass 1: emit MatchKind::Table before per-table schema, metadata, and values.
-    emit_table_matches(
+    emit_table_matches_with_rows(
         path,
         archive_path,
         discovered
             .group_tables
             .iter()
-            .map(|t| Cow::Borrowed(t.as_str())),
+            .map(|t| (Cow::Borrowed(t.as_str()), df_rows.get(t.as_str()).copied())),
         "group",
         query,
         &col_filter,
@@ -119,13 +145,13 @@ fn search_hdf5_file(
         cancel,
         sink,
     );
-    emit_table_matches(
+    emit_table_matches_with_rows(
         path,
         archive_path,
         discovered
             .dataset_tables
             .iter()
-            .map(|t| Cow::Borrowed(t.as_str())),
+            .map(|t| (Cow::Borrowed(t.as_str()), ds_rows.get(t.as_str()).copied())),
         "dataset",
         query,
         &col_filter,

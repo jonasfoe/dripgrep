@@ -94,6 +94,13 @@ dripgrep -j 4 -i "germany|france" ./testdata
 # Restrict search to specific columns or nested paths (values only)
 dripgrep --values-only -c email -c address.city "berlin" ./testdata
 
+# Print a metadata-fast schema catalog (file sizes, row counts where cheap, columns & types)
+dripgrep --catalog ./testdata
+
+# Table/sheet-only overview, or cap displayed columns per table with -m
+dripgrep --catalog --scope tables ./testdata
+dripgrep --catalog -m 10 ./testdata
+
 # Schema-only search (decodes Parquet metadata without scanning row data)
 dripgrep --schema-only "first_name" ./testdata
 
@@ -169,6 +176,7 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `-i`, `--ignore-case` | Case-insensitive matching |
 | `-S`, `--smart-case` | Case-insensitive unless pattern has uppercase characters |
 | `-F`, `--fixed-strings` | Treat pattern as a literal string |
+| `--catalog` | Emit a metadata-fast schema catalog of files, tables, sizes, cheap row counts, and columns (no `<PATTERN>`; `-m` caps columns per table) |
 | `--scope <SCOPE>` | Composable search scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated) |
 | `--schema-only` | Shorthand for `--scope schema`: search table/sheet names and column/nested field names only |
 | `--values-only` | Shorthand for `--scope values`: search text cell values only |

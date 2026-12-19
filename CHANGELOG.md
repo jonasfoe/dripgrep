@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Metadata-fast schema catalog (`--catalog`):** Print a compact overview of files, tables/sheets, sizes, zero-scan row counts (Parquet, DuckDB, HDF5), and column schemas without scanning row values, integrated across `--heading`, `--no-heading`, and `--json` (`type: "catalog"`). Composes with `--scope tables`, `-c`/`--icolumn`, `-t`/`-T`, `--no-text`, `-z`, and `-m <N>` (per-table column cap).
 - **`.7z`, `.tar.bz2`, and `.tar.xz` archive support:** Added pure-Rust decompression (zero C dependencies) for `.7z` (including AES-256 encrypted headers and content via `--password`, `--password-file`, and `--try-default-passwords`), `.tar.bz2`/`.tbz2`/`.tbz`, and `.tar.xz`/`.txz` archives behind `-z` or explicit file paths.
 
 ## [0.5.0] - 2026-12-16

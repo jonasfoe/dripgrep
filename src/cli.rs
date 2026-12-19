@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 use clap::{Parser, ValueEnum};
 
 use crate::SearchConfig;
+use crate::catalog::{CatalogPrinter, catalog_paths_cancellable};
 use crate::credentials::PasswordConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
@@ -68,9 +69,13 @@ fn resolve_color(choice: ColorChoice, is_terminal: bool) -> bool {
     name = "dripgrep",
     version,
     about = "ripgrep-class search for structured columnar data — dripping with speed.",
-    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]..."
+    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]..."
 )]
 pub struct Cli {
+    /// Emit a compact, metadata-fast schema catalog of data files (skips row scanning and <PATTERN>).
+    #[arg(long, conflicts_with_all = ["where_clauses", "values_only", "metadata_only", "type_list"])]
+    pub catalog: bool,
+
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
     #[arg(long = "where", value_name = "COL:VALUE")]
     pub where_clauses: Vec<String>,
@@ -254,7 +259,14 @@ impl Cli {
             SearchScope::default()
         };
 
-        let (pattern, paths) = if self.where_clauses.is_empty() {
+        let (pattern, paths) = if self.catalog || !self.where_clauses.is_empty() {
+            let paths = if self.args.is_empty() {
+                vec![PathBuf::from(".")]
+            } else {
+                self.args.into_iter().map(PathBuf::from).collect()
+            };
+            (String::new(), paths)
+        } else {
             let mut it = self.args.into_iter();
             let pattern = it.next().unwrap_or_default();
             let rest: Vec<PathBuf> = it.map(PathBuf::from).collect();
@@ -264,13 +276,6 @@ impl Cli {
                 rest
             };
             (pattern, paths)
-        } else {
-            let paths = if self.args.is_empty() {
-                vec![PathBuf::from(".")]
-            } else {
-                self.args.into_iter().map(PathBuf::from).collect()
-            };
-            (String::new(), paths)
         };
 
         Ok(SearchConfig {
@@ -358,8 +363,17 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if cli.where_clauses.is_empty() && cli.args.is_empty() {
-        eprintln!("dripgrep: missing search <PATTERN> (or specify --where <COL:VALUE>)");
+    if !cli.catalog && cli.where_clauses.is_empty() && cli.args.is_empty() {
+        eprintln!("dripgrep: missing search <PATTERN> (or specify --where <COL:VALUE> or --catalog)");
+        return ExitCode::from(2);
+    }
+    if cli.catalog
+        && !cli.scopes.is_empty()
+        && !cli.scopes.iter().any(|s| {
+            matches!(s, ScopeChoice::All | ScopeChoice::Schema | ScopeChoice::Tables)
+        })
+    {
+        eprintln!("dripgrep: --catalog only supports --scope schema, tables, or all");
         return ExitCode::from(2);
     }
     let output_format = if cli.json {
@@ -378,6 +392,7 @@ pub fn run() -> ExitCode {
     };
     let color_out = !cli.json && resolve_color(cli.color, stdout.is_terminal());
     let color_err = !cli.json && resolve_color(cli.color, stderr.is_terminal());
+    let is_catalog = cli.catalog;
     let config = match cli.try_into_config() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -385,6 +400,50 @@ pub fn run() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if is_catalog {
+        let mut printer =
+            CatalogPrinter::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())
+                .with_heading(heading)
+                .with_color_streams(color_out, color_err);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut io_err: Option<io::Error> = None;
+        let res = catalog_paths_cancellable(&config, cancel, &mut |event| {
+            if let Err(err) = printer.write_event(&event) {
+                io_err = Some(err);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+
+        if io_err.is_none()
+            && let Err(err) = printer.flush()
+        {
+            io_err = Some(err);
+        }
+
+        if let Some(err) = io_err {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("dripgrep: write error: {err}");
+            return ExitCode::from(2);
+        }
+
+        return match res {
+            Ok(summary) => {
+                if summary.files_cataloged > 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(err) => {
+                eprintln!("dripgrep: {err}");
+                ExitCode::from(2)
+            }
+        };
+    }
 
     let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())
         .with_heading(heading)

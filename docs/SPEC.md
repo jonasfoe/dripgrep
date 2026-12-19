@@ -152,3 +152,13 @@ Archive and intra-file container adapters (such as `.zip`/`.tar`/`mzPeak`, `QPX`
 - **Compressed (`Deflate` / `Zstd`) member policy:** Compressed archive members cannot be randomly sought in place; archive adapters use bounded streaming or size-capped temp extraction with non-fatal `SearchEvent::Warning` codes (`compressed_archive_skipped` / `member_too_large`) to protect against zip bombs and unbounded memory growth.
 - **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `datapackage.json`, SDRF/JSON sidecars) emit `MatchKind::Metadata` (with `archive_path` identifying the manifest member when inside an archive, and `table: null`), while intra-file schema/metadata/value matches set `table` to the inner table/sheet/group when applicable.
 - **Directory-based bundles (`QPX` folders):** Multi-file directory datasets remain file-centric by default (each `.parquet`/`.h5ad` file keeps its own `path`), preserving `--json` `path` compatibility.
+
+---
+
+## 10. Catalog Mode (`--catalog`)
+
+`dripgrep --catalog [PATHS...]` produces a metadata-fast directory/schema map without scanning row values. It takes no `<PATTERN>` (all positional arguments are paths), composes with `-t`/`-T`, `--no-text`, `-z`, `--no-archives`, `--respect-gitignore`, `-c`/`--icolumn`, `--max-field-depth`, and password options, treats `--scope tables` as table-only, and treats `-m <N>` as a per-table displayed column cap (lossless by default).
+
+- **TTY default (`--heading`):** File heading `{display_path} [{format}, {size}, {rows}]` followed by indented inline columns (`col1 (Type), col2 (Type)`), or `[table] {name} ({rows}): col1 (Type), ...` for multi-table containers.
+- **Piped default (`--no-heading`):** One self-contained `{display_path}:[{format}, {size}, {rows}]:{cols}` line per single-table file (or `{display_path}:{table}:[{object_type}, {format}, {size}, {rows}]:{cols}` per table), with zero blank lines.
+- **NDJSON (`--json`):** Emits one `{"type":"catalog","path":"...","archive_path":[...],"format":"...","size_bytes":N,"tables":[{"name":...,"object_type":...,"rows":N,"columns":[{"column":"...","field_path":"...","data_type":"..."}],"columns_truncated":K}]}` line per file (plus standard `{"type":"warning",...}` frames). Optional `archive_path`, `size_bytes`, `rows`, `field_path`, and `columns_truncated` fields are omitted when absent. Row counts are populated only from zero-scan metadata (Parquet footer, DuckDB `estimated_size`, HDF5 shape); CSV/TSV/JSONL/SQLite/XLSX omit `rows`.

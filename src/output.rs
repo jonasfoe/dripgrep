@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{MatchKind, MatchSpan, SearchEvent, format_event_path};
 
-const ANSI_RESET: &str = "\x1b[0m";
-const ANSI_PATH: &str = "\x1b[35m";
-const ANSI_TABLE: &str = "\x1b[33m";
+pub(crate) const ANSI_RESET: &str = "\x1b[0m";
+pub(crate) const ANSI_PATH: &str = "\x1b[35m";
+pub(crate) const ANSI_TABLE: &str = "\x1b[33m";
 const ANSI_ROW: &str = "\x1b[32m";
 const ANSI_COL: &str = "\x1b[36m";
-const ANSI_TAG: &str = "\x1b[36m";
-const ANSI_TYPE: &str = "\x1b[2m";
+pub(crate) const ANSI_TAG: &str = "\x1b[36m";
+pub(crate) const ANSI_TYPE: &str = "\x1b[2m";
 const ANSI_MATCH: &str = "\x1b[1;31m";
-const ANSI_WARN: &str = "\x1b[1;33m";
+pub(crate) const ANSI_WARN: &str = "\x1b[1;33m";
 
 /// Output mode selected by the CLI or caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,7 +145,11 @@ impl<W: Write, E: Write> Printer<W, E> {
                         self.out.write_all(b":")?;
                     }
                     match kind {
-                        MatchKind::Table { object_type, spans } => {
+                        MatchKind::Table {
+                            object_type,
+                            spans,
+                            ..
+                        } => {
                             let tbl = table.as_deref().unwrap_or("");
                             write_styled(&mut self.out, &format!("[{object_type}]"), ANSI_TAG, color)?;
                             self.out.write_all(b" ")?;
@@ -205,7 +209,11 @@ impl<W: Write, E: Write> Printer<W, E> {
                         self.out.write_all(b":")?;
                     }
                     match kind {
-                        MatchKind::Table { object_type, spans } => {
+                        MatchKind::Table {
+                            object_type,
+                            spans,
+                            ..
+                        } => {
                             let tbl = table.as_deref().unwrap_or("");
                             write_styled(&mut self.out, &format!("[{object_type}]"), ANSI_TAG, color)?;
                             self.out.write_all(b":")?;
@@ -272,7 +280,7 @@ impl<W: Write, E: Write> Printer<W, E> {
     }
 }
 
-fn format_column_path<'a>(column: &'a str, field_path: Option<&str>) -> Cow<'a, str> {
+pub(crate) fn format_column_path<'a>(column: &'a str, field_path: Option<&str>) -> Cow<'a, str> {
     match field_path {
         None | Some("") => Cow::Borrowed(column),
         Some(fp) if fp.starts_with("[]") => Cow::Owned(format!("{column}{fp}")),
@@ -295,7 +303,7 @@ fn single_line(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn write_styled<W: Write>(out: &mut W, text: &str, style: &str, color: bool) -> io::Result<()> {
+pub(crate) fn write_styled<W: Write>(out: &mut W, text: &str, style: &str, color: bool) -> io::Result<()> {
     if color {
         out.write_all(style.as_bytes())?;
         out.write_all(text.as_bytes())?;
@@ -313,7 +321,7 @@ fn write_styled_u64<W: Write>(out: &mut W, num: u64, style: &str, color: bool) -
     }
 }
 
-fn write_type_parens<W: Write>(out: &mut W, data_type: &str, color: bool) -> io::Result<()> {
+pub(crate) fn write_type_parens<W: Write>(out: &mut W, data_type: &str, color: bool) -> io::Result<()> {
     if color {
         write!(out, "{ANSI_TYPE}({data_type}){ANSI_RESET}")
     } else {
@@ -601,6 +609,7 @@ mod tests {
                 kind: MatchKind::Table {
                     object_type: "table".to_owned(),
                     spans: vec![MatchSpan { start: 0, end: 6 }],
+                    rows: None,
                 },
             },
             SearchEvent::Match {

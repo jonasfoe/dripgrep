@@ -124,6 +124,7 @@ pub struct FileSearchOptions {
     pub max_count: Option<u64>,
     pub max_field_depth: Option<usize>,
     pub parallel: bool,
+    pub(crate) collect_row_counts: bool,
     pub(crate) compiled_column_filter: Option<ColumnFilter>,
     pub(crate) passwords: Option<Arc<PasswordStore>>,
 }
@@ -189,6 +190,34 @@ pub(crate) fn emit_table_matches<'a>(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) {
+    emit_table_matches_with_rows(
+        path,
+        archive_path,
+        table_names.into_iter().map(|name| (name, None)),
+        object_type,
+        query,
+        col_filter,
+        opts,
+        stats,
+        cancel,
+        sink,
+    );
+}
+
+/// Pass 1 helper for multi-table adapters that also supply optional metadata-fast row counts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_table_matches_with_rows<'a>(
+    path: &Path,
+    archive_path: &[String],
+    tables: impl IntoIterator<Item = (Cow<'a, str>, Option<u64>)>,
+    object_type: &str,
+    query: &SearchQuery,
+    col_filter: &ColumnFilter,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
     use std::sync::atomic::Ordering;
 
     let SearchQuery::Pattern(matcher) = query else {
@@ -197,7 +226,7 @@ pub(crate) fn emit_table_matches<'a>(
     if !opts.scope.tables || !col_filter.is_empty() {
         return;
     }
-    for name in table_names {
+    for (name, rows) in tables {
         if cancel.load(Ordering::Relaxed)
             || opts
                 .max_count
@@ -215,6 +244,7 @@ pub(crate) fn emit_table_matches<'a>(
                 kind: MatchKind::Table {
                     object_type: object_type.to_owned(),
                     spans,
+                    rows: if opts.collect_row_counts { rows } else { None },
                 },
             });
         }

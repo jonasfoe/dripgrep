@@ -327,12 +327,42 @@ pub(crate) fn search_duckdb_file(
         })
         .collect();
 
-    crate::format::emit_table_matches(
+    let row_counts: HashMap<(String, String), u64> = if opts.collect_row_counts {
+        conn.prepare(
+            "SELECT schema_name, table_name, estimated_size
+             FROM duckdb_tables()
+             WHERE database_name = current_database()
+               AND NOT internal",
+        )
+        .and_then(|mut stmt| {
+            let mapped = stmt.query_map([], |row| {
+                let schema_name = row.get::<_, String>(0)?;
+                let table_name = row.get::<_, String>(1)?;
+                let est = row.get::<_, Option<i64>>(2)?;
+                Ok((schema_name, table_name, est.and_then(|v| u64::try_from(v).ok())))
+            })?;
+            let mut map = HashMap::new();
+            for entry in mapped.flatten() {
+                if let Some(count) = entry.2 {
+                    map.insert((entry.0, entry.1), count);
+                }
+            }
+            Ok(map)
+        })
+        .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    crate::format::emit_table_matches_with_rows(
         logical_path,
         archive_path,
-        table_labels
-            .iter()
-            .map(|l| std::borrow::Cow::Borrowed(l.as_str())),
+        tables.iter().zip(table_labels.iter()).map(|(key, label)| {
+            (
+                std::borrow::Cow::Borrowed(label.as_str()),
+                row_counts.get(key).copied(),
+            )
+        }),
         "table",
         query,
         &col_filter,

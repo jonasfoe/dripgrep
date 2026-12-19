@@ -1,6 +1,7 @@
 //! Core library for `dripgrep`, a ripgrep-inspired search tool for
 //! structured columnar data.
 
+pub mod catalog;
 pub mod cli;
 pub mod credentials;
 pub mod error;
@@ -204,6 +205,15 @@ pub fn search_paths_cancellable(
     cancel: Arc<AtomicBool>,
     sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
 ) -> Result<SearchSummary, DripError> {
+    search_paths_internal(config, false, cancel, sink)
+}
+
+pub(crate) fn search_paths_internal(
+    config: &SearchConfig,
+    collect_row_counts: bool,
+    cancel: Arc<AtomicBool>,
+    sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
+) -> Result<SearchSummary, DripError> {
     let query = if config.where_clauses.is_empty() {
         SearchQuery::Pattern(Matcher::new(&config.pattern, config.matcher)?)
     } else {
@@ -226,6 +236,7 @@ pub fn search_paths_cancellable(
         max_count: config.max_count,
         max_field_depth: config.max_field_depth,
         parallel: threads > 1,
+        collect_row_counts,
         compiled_column_filter: Some(compiled_column_filter),
         passwords: Some(password_store),
     };

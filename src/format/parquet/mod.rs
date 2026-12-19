@@ -495,6 +495,9 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
+    if opts.collect_row_counts {
+        stats.rows_total = u64::try_from(reader_meta.metadata().file_metadata().num_rows()).ok();
+    }
     if let SearchQuery::Pattern(matcher) = query {
         search_parquet_headers(
             path,
@@ -628,6 +631,9 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
     let arrow_schema = reader_meta.schema();
 
     let mut stats = FileStats::default();
+    if opts.collect_row_counts {
+        stats.rows_total = u64::try_from(reader_meta.metadata().file_metadata().num_rows()).ok();
+    }
     let mut header_events = Vec::new();
     if let SearchQuery::Pattern(matcher) = query {
         search_parquet_headers(

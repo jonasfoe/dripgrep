@@ -251,6 +251,22 @@ pub fn format_from_db_magic(header: &[u8]) -> Option<Format> {
 }
 
 impl Format {
+    /// Return the canonical machine-readable format identifier (`parquet`, `arrow_ipc`, `duckdb`, ...).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Parquet => "parquet",
+            Self::ArrowIpc => "arrow_ipc",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Jsonl => "jsonl",
+            Self::Json => "json",
+            Self::Sqlite => "sqlite",
+            Self::Xlsx => "xlsx",
+            Self::DuckDb => "duckdb",
+            Self::Hdf5 => "hdf5",
+        }
+    }
+
     /// Return metadata specs for all formats supported by `dripgrep`.
     pub fn all_specs() -> &'static [FormatSpec] {
         FORMAT_SPECS
@@ -389,6 +405,8 @@ pub enum MatchKind {
     Table {
         object_type: String,
         spans: Vec<MatchSpan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u64>,
     },
     /// A match against a column name (or nested struct field name) in the file's schema.
     Schema {
@@ -426,6 +444,8 @@ pub struct FileStats {
     pub metadata_matches: u64,
     pub rows_scanned: u64,
     pub columns_scanned: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_total: Option<u64>,
 }
 
 impl FileStats {

@@ -508,6 +508,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         metadata_matches: coord.metadata_matches,
         rows_scanned: 0,
         columns_scanned: coord.columns_scanned,
+        rows_total: None,
     };
 
     for rg_res in parsed_groups {
