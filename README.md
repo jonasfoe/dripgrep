@@ -177,6 +177,8 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `-S`, `--smart-case` | Case-insensitive unless pattern has uppercase characters |
 | `-F`, `--fixed-strings` | Treat pattern as a literal string |
 | `--catalog` | Emit a metadata-fast schema catalog of files, tables, sizes, cheap row counts, and columns (no `<PATTERN>`; `-m` caps columns per table) |
+| `--mcp` | Run a read-only stdio MCP server exposing `catalog`, `search`, and `where` tools |
+| `--mcp-root <DIR>` | Allowed workspace root directory for `--mcp` (repeatable; defaults to current directory) |
 | `--scope <SCOPE>` | Composable search scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated) |
 | `--schema-only` | Shorthand for `--scope schema`: search table/sheet names and column/nested field names only |
 | `--values-only` | Shorthand for `--scope values`: search text cell values only |
@@ -209,6 +211,13 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 - `0`: One or more matches found (or clean exit on `BrokenPipe`, e.g. `dripgrep ... | head`)
 - `1`: No matches found
 - `2`: Invalid arguments/pattern or fatal I/O error
+
+## AI Coding Agents (MCP & Skill)
+
+Give AI coding agents (Claude Code, Cursor, Codex, Copilot, Antigravity) fast, read-only access to structured data without ad-hoc Python scripts:
+
+- **Stdio MCP server (zero dependencies):** Configure your MCP client to run `dripgrep --mcp --mcp-root /path/to/workspace` (or `uvx dripgrep --mcp --mcp-root /path/to/workspace`). Exposes three read-only, workspace-confined tools: `catalog`, `search`, and `where`. **DripGrep — Data Search** for VS Code registers its bundled `dripgrep` binary automatically.
+- **CLI Agent Skill:** Install [`skills/dripgrep/SKILL.md`](skills/dripgrep/SKILL.md) (e.g., `npx skills add jonasfoe/dripgrep`) when you prefer shell-based `dripgrep` / `uvx dripgrep` usage without MCP tool overhead.
 
 ## VS Code / VSCodium Extensions (Drip Ecosystem)
 

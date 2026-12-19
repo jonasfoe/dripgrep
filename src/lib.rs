@@ -7,6 +7,7 @@ pub mod credentials;
 pub mod error;
 pub mod format;
 pub mod matcher;
+pub mod mcp;
 pub mod model;
 pub mod output;
 pub(crate) mod scheduler;

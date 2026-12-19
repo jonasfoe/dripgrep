@@ -16,6 +16,7 @@ use crate::error::DripError;
 use crate::format::SearchScope;
 use crate::format::archive::parse_byte_size;
 use crate::matcher::MatcherOptions;
+use crate::mcp::run_stdio_server;
 use crate::model::Format;
 use crate::output::{OutputFormat, Printer};
 use crate::search_paths_cancellable;
@@ -69,9 +70,17 @@ fn resolve_color(choice: ColorChoice, is_terminal: bool) -> bool {
     name = "dripgrep",
     version,
     about = "ripgrep-class search for structured columnar data — dripping with speed.",
-    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]..."
+    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]...\n       dripgrep --mcp [--mcp-root <DIR>]..."
 )]
 pub struct Cli {
+    /// Run a read-only stdio MCP server exposing catalog, search, and where tools.
+    #[arg(long, conflicts_with_all = ["catalog", "where_clauses", "values_only", "metadata_only", "type_list", "json"])]
+    pub mcp: bool,
+
+    /// Workspace directory root allowed in --mcp mode (repeatable; defaults to current directory).
+    #[arg(long = "mcp-root", value_name = "DIR")]
+    pub mcp_roots: Vec<PathBuf>,
+
     /// Emit a compact, metadata-fast schema catalog of data files (skips row scanning and <PATTERN>).
     #[arg(long, conflicts_with_all = ["where_clauses", "values_only", "metadata_only", "type_list"])]
     pub catalog: bool,
@@ -325,6 +334,26 @@ impl Cli {
 /// `0` if matches were found, `1` if no matches were found, `2` on error.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    if cli.mcp {
+        let roots = if cli.mcp_roots.is_empty() {
+            match std::env::current_dir() {
+                Ok(dir) => vec![dir],
+                Err(err) => {
+                    eprintln!("dripgrep: failed to resolve current directory: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            cli.mcp_roots
+        };
+        return match run_stdio_server(roots) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("dripgrep: {err}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if cli.type_list {
         let stdout = io::stdout();
         let mut lock = stdout.lock();
