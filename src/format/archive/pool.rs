@@ -483,7 +483,11 @@ pub(crate) fn index_random_access_archive(
                 ));
             }
         }
-        ArchiveKind::TarGz | ArchiveKind::TarZst => {
+        ArchiveKind::TarGz
+        | ArchiveKind::TarZst
+        | ArchiveKind::TarBz2
+        | ArchiveKind::TarXz
+        | ArchiveKind::SevenZ => {
             debug_assert!(
                 false,
                 "index_random_access_archive called for streaming archive kind"

@@ -184,6 +184,9 @@ pub enum ArchiveKind {
     TacoZip,
     TarGz,
     TarZst,
+    TarBz2,
+    TarXz,
+    SevenZ,
 }
 
 impl ArchiveKind {
@@ -200,6 +203,12 @@ impl ArchiveKind {
             Some(Self::TarGz)
         } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
             Some(Self::TarZst)
+        } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz") {
+            Some(Self::TarBz2)
+        } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+            Some(Self::TarXz)
+        } else if lower.ends_with(".7z") {
+            Some(Self::SevenZ)
         } else if lower.ends_with(".tar") {
             Some(Self::Tar)
         } else if lower.ends_with(".zip") {
@@ -221,7 +230,10 @@ impl ArchiveKind {
 
     /// Return `true` when the entire archive stream itself is compressed (requiring `-z` in walks).
     pub fn is_compressed_container(self) -> bool {
-        matches!(self, Self::TarGz | Self::TarZst)
+        matches!(
+            self,
+            Self::TarGz | Self::TarZst | Self::TarBz2 | Self::TarXz | Self::SevenZ
+        )
     }
 }
 

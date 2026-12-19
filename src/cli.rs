@@ -158,7 +158,7 @@ pub struct Cli {
     #[arg(long)]
     pub no_text: bool,
 
-    /// Search inside compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tzst).
+    /// Search inside compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tzst, .tar.bz2, .tbz2, .tbz, .tar.xz, .txz, .7z).
     #[arg(short = 'z', long = "search-zip")]
     pub search_zip: bool,
 

@@ -539,3 +539,417 @@ fn tacozip_container_searches_parquet_and_collection_metadata() {
     );
 }
 
+fn build_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, *name, std::io::Cursor::new(*data))
+            .unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+fn build_bz2_bytes(raw: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
+
+fn build_xz_bytes(raw: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
+
+fn build_sevenz_bytes(
+    entries: &[(&str, &[u8])],
+    methods: Vec<sevenz_rust2::EncoderConfiguration>,
+    encrypt_header: bool,
+) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = sevenz_rust2::ArchiveWriter::new(&mut cursor).unwrap();
+    writer.set_content_methods(methods);
+    writer.set_encrypt_header(encrypt_header);
+    for (name, data) in entries {
+        let mut entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        entry.size = data.len() as u64;
+        entry.has_stream = !data.is_empty();
+        writer
+            .push_archive_entry(entry, Some(std::io::Cursor::new(*data)))
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    cursor.into_inner()
+}
+
+#[test]
+fn archive_tar_bz2_and_tar_xz_with_z_and_explicit() {
+    let dir = tempdir().unwrap();
+    let two_rg_pq = build_two_rg_parquet_bytes();
+    let sqlite_bytes = build_sqlite_bytes();
+    let tar_bytes = build_tar_bytes(&[
+        ("data/users.csv", b"id,email\n1,alice@berlin.de\n"),
+        ("data/events.jsonl", b"{\"city\":\"berlin\"}\n"),
+        ("data/two_rg.parquet", &two_rg_pq),
+        ("data/store.sqlite", &sqlite_bytes),
+    ]);
+
+    let bz2_bytes = build_bz2_bytes(&tar_bytes);
+    let xz_bytes = build_xz_bytes(&tar_bytes);
+
+    let p_tar_bz2 = dir.path().join("a.tar.bz2");
+    let p_tbz2 = dir.path().join("b.tbz2");
+    let p_tar_xz = dir.path().join("c.tar.xz");
+    let p_txz = dir.path().join("d.txz");
+    fs::write(&p_tar_bz2, &bz2_bytes).unwrap();
+    fs::write(&p_tbz2, &bz2_bytes).unwrap();
+    fs::write(&p_tar_xz, &xz_bytes).unwrap();
+    fs::write(&p_txz, &xz_bytes).unwrap();
+
+    // 1. Default directory walk skips compressed archives without -z
+    let default_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    let default_evs = collect_events(&default_cfg);
+    assert!(
+        !default_evs
+            .iter()
+            .any(|ev| matches!(ev, SearchEvent::Match { .. })),
+        "compressed archives must be skipped without -z: {default_evs:?}"
+    );
+
+    // 2. With -z, -j 1 and -j 4 match identically across all 4 extensions
+    let mut cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_seq.walk.search_zip = true;
+    cfg_seq.threads = 1;
+    let evs_seq = collect_events(&cfg_seq);
+
+    let mut cfg_par = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_par.walk.search_zip = true;
+    cfg_par.threads = 4;
+    let evs_par = collect_events(&cfg_par);
+
+    assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));
+    for archive in [&p_tar_bz2, &p_tbz2, &p_tar_xz, &p_txz] {
+        for member in [
+            "data/users.csv",
+            "data/events.jsonl",
+            "data/two_rg.parquet",
+            "data/store.sqlite",
+        ] {
+            assert!(
+                evs_par.iter().any(|ev| matches!(
+                    ev,
+                    SearchEvent::Match { path, archive_path, .. }
+                        if path == archive && archive_path == &vec![member.to_owned()]
+                )),
+                "missing match in {}!/{}: {:?}",
+                archive.display(),
+                member,
+                evs_par
+            );
+        }
+    }
+
+    // 3. Explicit single-file path searches without -z
+    for archive in [&p_tar_bz2, &p_tar_xz] {
+        let explicit_cfg = SearchConfig::new("berlin", vec![archive.clone()]);
+        let explicit_evs = collect_events(&explicit_cfg);
+        assert!(explicit_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { path, archive_path, .. }
+                if path == archive && archive_path == &vec!["data/users.csv".to_owned()]
+        )));
+    }
+
+    // 4. --no-text skips CSV/JSONL while keeping Parquet/SQLite
+    let mut no_text_cfg = SearchConfig::new("berlin", vec![p_tar_xz.clone()]);
+    no_text_cfg.walk.no_text = true;
+    let no_text_evs = collect_events(&no_text_cfg);
+    assert!(!no_text_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. }
+            if archive_path.iter().any(|p| p.ends_with(".csv") || p.ends_with(".jsonl"))
+    )));
+    assert!(no_text_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. }
+            if archive_path == &vec!["data/two_rg.parquet".to_owned()]
+    )));
+    assert!(no_text_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. }
+            if archive_path == &vec!["data/store.sqlite".to_owned()]
+    )));
+
+    // 5. --no-archives skips even explicit compressed archive arguments
+    let mut no_arch_cfg = SearchConfig::new("berlin", vec![p_tar_bz2.clone()]);
+    no_arch_cfg.walk.no_archives = true;
+    let no_arch_evs = collect_events(&no_arch_cfg);
+    assert!(no_arch_evs.is_empty(), "expected no events with --no-archives: {no_arch_evs:?}");
+}
+
+#[test]
+fn archive_sevenz_codecs_guardrails_and_nested() {
+    let dir = tempdir().unwrap();
+    let two_rg_pq = build_two_rg_parquet_bytes();
+    let inner_tar = build_tar_bytes(&[("inner/notes.csv", b"id,email\n9,nested@berlin.de\n")]);
+    let inner_txz = build_xz_bytes(&inner_tar);
+
+    // 1. LZMA2 .7z with CSV, Parquet, traversal ../escape.csv, and nested .tar
+    let lzma2_7z = dir.path().join("lzma2.7z");
+    fs::write(
+        &lzma2_7z,
+        build_sevenz_bytes(
+            &[
+                ("docs/users.csv", b"id,email\n1,lzma2@berlin.de\n"),
+                ("docs/data.parquet", &two_rg_pq),
+                ("../escape.csv", b"id,email\n2,escape@berlin.de\n"),
+                ("nested/bundle.tar", &inner_tar),
+            ],
+            vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::LZMA2,
+            )],
+            false,
+        ),
+    )
+    .unwrap();
+
+    // 2. BZip2 .7z with CSV
+    let bzip2_7z = dir.path().join("bzip2.7z");
+    fs::write(
+        &bzip2_7z,
+        build_sevenz_bytes(
+            &[("bz/users.csv", b"id,email\n3,bz2@berlin.de\n")],
+            vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::BZIP2,
+            )],
+            false,
+        ),
+    )
+    .unwrap();
+
+    // 3. Nested .7z and .tar.xz inside a Stored .zip
+    let outer_zip = dir.path().join("outer.zip");
+    let bzip2_bytes = fs::read(&bzip2_7z).unwrap();
+    fs::write(
+        &outer_zip,
+        build_stored_zip(&[
+            ("arc/sub.7z", &bzip2_bytes),
+            ("arc/sub.tar.xz", &inner_txz),
+        ]),
+    )
+    .unwrap();
+
+    // Default walk skips .7z and nested compressed archives inside .zip
+    let default_evs = collect_events(&SearchConfig::new("berlin", vec![dir.path().to_path_buf()]));
+    assert!(
+        !default_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { path, .. } if path == &lzma2_7z || path == &bzip2_7z
+        )),
+        "7z archives must be skipped without -z"
+    );
+
+    // With -z, -j 1 vs -j 4 parity across LZMA2 .7z, BZip2 .7z, and nested archives inside .zip
+    let mut cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_seq.walk.search_zip = true;
+    cfg_seq.threads = 1;
+    let evs_seq = collect_events(&cfg_seq);
+
+    let mut cfg_par = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    cfg_par.walk.search_zip = true;
+    cfg_par.threads = 4;
+    let evs_par = collect_events(&cfg_par);
+
+    assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &lzma2_7z && archive_path == &vec!["docs/users.csv".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &lzma2_7z && archive_path == &vec!["docs/data.parquet".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &lzma2_7z
+                && archive_path == &vec!["nested/bundle.tar".to_owned(), "inner/notes.csv".to_owned()]
+    )));
+    assert!(!evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. }
+            if archive_path.iter().any(|p| p.contains("escape"))
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &bzip2_7z && archive_path == &vec!["bz/users.csv".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &outer_zip
+                && archive_path == &vec!["arc/sub.7z".to_owned(), "bz/users.csv".to_owned()]
+    )));
+    assert!(evs_par.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { path, archive_path, .. }
+            if path == &outer_zip
+                && archive_path == &vec!["arc/sub.tar.xz".to_owned(), "inner/notes.csv".to_owned()]
+    )));
+
+    // Guardrail: --max-archive-member-size emits MemberTooLarge
+    let mut size_cfg = SearchConfig::new("berlin", vec![lzma2_7z.clone()]);
+    size_cfg.max_archive_member_size = Some(16);
+    let size_evs = collect_events(&size_cfg);
+    assert!(
+        size_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { code: Some(WarningCode::MemberTooLarge), .. }
+        )),
+        "expected MemberTooLarge warning: {size_evs:?}"
+    );
+
+    // Guardrail: --max-archive-depth 0 emits ArchiveDepthExceeded
+    let mut depth_cfg = SearchConfig::new("berlin", vec![lzma2_7z.clone()]);
+    depth_cfg.max_archive_depth = Some(0);
+    let depth_evs = collect_events(&depth_cfg);
+    assert!(
+        depth_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { code: Some(WarningCode::ArchiveDepthExceeded), archive_path, .. }
+                if archive_path == &vec!["nested/bundle.tar".to_owned()]
+        )),
+        "expected ArchiveDepthExceeded warning: {depth_evs:?}"
+    );
+}
+
+#[test]
+fn archive_sevenz_encrypted_passwords() {
+    let dir = tempdir().unwrap();
+    let enc_header_7z = dir.path().join("enc_header.7z");
+    let enc_content_7z = dir.path().join("enc_content.7z");
+    let enc_default_7z = dir.path().join("enc_default.7z");
+
+    let mk_methods = |pw: &str| {
+        vec![
+            sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2),
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(pw)).into(),
+        ]
+    };
+
+    fs::write(
+        &enc_header_7z,
+        build_sevenz_bytes(
+            &[("secret/payroll.csv", b"name,note\nAlice,berlin-bonus\n")],
+            mk_methods("s3cr3t!"),
+            true,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &enc_content_7z,
+        build_sevenz_bytes(
+            &[("secret/notes.csv", b"name,note\nBob,berlin-plan\n")],
+            mk_methods("filepw99"),
+            false,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &enc_default_7z,
+        build_sevenz_bytes(
+            &[("secret/def.csv", b"name,note\nCara,berlin-def\n")],
+            mk_methods("password"),
+            true,
+        ),
+    )
+    .unwrap();
+
+    // 1. No password -> WarningCode::Encrypted for both encrypted-header and encrypted-content
+    for p in [&enc_header_7z, &enc_content_7z] {
+        let evs = collect_events(&SearchConfig::new("berlin", vec![p.clone()]));
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Warning { path, code: Some(WarningCode::Encrypted), .. } if path == p
+            )),
+            "expected Encrypted warning for {}: {evs:?}",
+            p.display()
+        );
+    }
+
+    // 2. Wrong password -> WarningCode::Encrypted
+    for p in [&enc_header_7z, &enc_content_7z] {
+        let mut wrong_cfg = SearchConfig::new("berlin", vec![p.clone()]);
+        wrong_cfg.passwords.rules = vec!["wrong-pw".to_owned()];
+        let evs = collect_events(&wrong_cfg);
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Warning { path, code: Some(WarningCode::Encrypted), .. } if path == p
+            )),
+            "expected Encrypted warning on wrong pw for {}: {evs:?}",
+            p.display()
+        );
+    }
+
+    // 3. Valid --password (preceded by wrong candidate to verify fallback probing with zero spurious warnings)
+    let mut pw_cfg = SearchConfig::new("berlin", vec![enc_header_7z.clone()]);
+    pw_cfg.passwords.rules = vec!["nope".to_owned(), "s3cr3t!".to_owned()];
+    let pw_evs = collect_events(&pw_cfg);
+    assert!(
+        pw_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { path, archive_path, .. }
+                if path == &enc_header_7z && archive_path == &vec!["secret/payroll.csv".to_owned()]
+        )),
+        "expected match in encrypted-header 7z: {pw_evs:?}"
+    );
+    assert!(
+        !pw_evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+        "unexpected warning on valid encrypted-header 7z probe: {pw_evs:?}"
+    );
+
+    // 4. Encrypted content via --password-file (preceded by wrong candidate)
+    let pw_file = dir.path().join("passwords.txt");
+    fs::write(&pw_file, "wrong-first\n*enc_content.7z:filepw99\n").unwrap();
+    let mut file_cfg = SearchConfig::new("berlin", vec![enc_content_7z.clone()]);
+    file_cfg.passwords.files = vec![pw_file];
+    let file_evs = collect_events(&file_cfg);
+    assert!(
+        file_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { path, archive_path, .. }
+                if path == &enc_content_7z && archive_path == &vec!["secret/notes.csv".to_owned()]
+        )),
+        "expected match in encrypted-content 7z: {file_evs:?}"
+    );
+    assert!(
+        !file_evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+        "unexpected warning on valid encrypted-content 7z probe: {file_evs:?}"
+    );
+
+    // 5. --try-default-passwords unlocks default-password .7z
+    let mut def_cfg = SearchConfig::new("berlin", vec![enc_default_7z.clone()]);
+    def_cfg.passwords.try_default_passwords = true;
+    let def_evs = collect_events(&def_cfg);
+    assert!(
+        def_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { path, archive_path, .. }
+                if path == &enc_default_7z && archive_path == &vec!["secret/def.csv".to_owned()]
+        )),
+        "expected match in default-password 7z: {def_evs:?}"
+    );
+}
+

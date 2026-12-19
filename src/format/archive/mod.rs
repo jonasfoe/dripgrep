@@ -1,4 +1,4 @@
-//! Systematic archive & container traversal (`.tar`, `.zip`, `.mzpeak`, `.tacozip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`).
+//! Systematic archive & container traversal (`.tar`, `.zip`, `.mzpeak`, `.tacozip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, `.7z`).
 //!
 //! Uncompressed `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip` members use zero-extraction
 //! [`FileSlice`] / [`FileSliceCursor`] reads where supported (Parquet, Arrow IPC,
@@ -15,7 +15,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
+use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
+use lzma_rust2::XzReader;
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempPath};
 use zip::result::ZipError;
@@ -502,7 +504,7 @@ pub(super) fn emit_member_result(
     }
 }
 
-/// Search an archive container (`tar`, `zip`, `mzpeak`, `tacozip`, `tar.gz`, `tar.zst`) at `path`.
+/// Search an archive container (`tar`, `zip`, `mzpeak`, `tacozip`, `tar.gz`, `tar.zst`, `tar.bz2`, `tar.xz`, `7z`) at `path`.
 ///
 /// Each scanned inner data member is emitted atomically as a complete `Vec<SearchEvent>`
 /// (`Begin -> Match* -> (Warning) -> End` or `Begin -> Warning`), while archive-level
@@ -566,6 +568,24 @@ pub(crate) fn search_archive_cancellable(
                 Ok(decoder) => ctx.scan_tar_archive(decoder, false, Vec::new(), 0),
                 Err(err) => Err(DripError::Io(err)),
             },
+            Err(err) => Err(DripError::Io(err)),
+        },
+        ArchiveKind::TarBz2 => match File::open(path) {
+            Ok(file) => {
+                let decoder = MultiBzDecoder::new(BufReader::with_capacity(64 * 1024, file));
+                ctx.scan_tar_archive(decoder, false, Vec::new(), 0)
+            }
+            Err(err) => Err(DripError::Io(err)),
+        },
+        ArchiveKind::TarXz => match File::open(path) {
+            Ok(file) => {
+                let decoder = XzReader::new(BufReader::with_capacity(64 * 1024, file), true);
+                ctx.scan_tar_archive(decoder, false, Vec::new(), 0)
+            }
+            Err(err) => Err(DripError::Io(err)),
+        },
+        ArchiveKind::SevenZ => match File::open(path) {
+            Ok(file) => ctx.scan_sevenz_archive(file, Vec::new(), 0),
             Err(err) => Err(DripError::Io(err)),
         },
     };

@@ -1,11 +1,17 @@
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Seek};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
+use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
+use lzma_rust2::XzReader;
 use serde_json::Value;
+use sevenz_rust2::{
+    Archive as SevenZArchive, ArchiveReader as SevenZArchiveReader,
+    EntryDecision as SevenZEntryDecision, Error as SevenZError, Password as SevenZPassword,
+};
 use tar::{Archive as TarArchive, EntryType};
 use zip::ZipArchive;
 
@@ -51,56 +57,18 @@ pub(super) struct ArchiveContext<'a> {
 }
 
 impl<'a> ArchiveContext<'a> {
-    pub(super) fn open_nested_archive(
+    fn scan_extracted_nested_archive(
         &mut self,
         nested_kind: ArchiveKind,
+        extracted: ExtractedData<'_>,
         child_path: Vec<String>,
         depth: usize,
-        raw_range: Option<ByteRange>,
-        reader: &mut dyn Read,
     ) -> Result<(), DripError> {
-        if let Some(range) = raw_range {
-            match nested_kind {
-                ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => {
-                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
-                    return self.scan_zip_archive(cursor, false, child_path, depth);
-                }
-                ArchiveKind::Tar => {
-                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
-                    return self.scan_tar_archive(cursor, false, child_path, depth);
-                }
-                ArchiveKind::TarGz => {
-                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
-                    let decoder = MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, cursor));
-                    return self.scan_tar_archive(decoder, false, child_path, depth);
-                }
-                ArchiveKind::TarZst => {
-                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
-                    let decoder =
-                        zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, cursor))?;
-                    return self.scan_tar_archive(decoder, false, child_path, depth);
-                }
-            }
-        }
-
-        let bounded = BoundedReader::new(reader, self.archive_opts.max_member_size, self.cancel);
-        let Some(extracted) = extract_bounded(
-            bounded,
-            self.archive_opts.max_member_size,
-            self.spill_budget,
-            self.cancel,
-        )?
-        else {
-            return Ok(());
-        };
-
         match (nested_kind, extracted) {
             (
                 ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
                 ExtractedData::Memory(bytes),
-            ) => {
-                self.scan_zip_archive(Cursor::new(bytes), false, child_path, depth)
-            }
+            ) => self.scan_zip_archive(Cursor::new(bytes), false, child_path, depth),
             (
                 ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
                 ExtractedData::TempFile(tf, _permit),
@@ -135,7 +103,92 @@ impl<'a> ArchiveContext<'a> {
                 ))?;
                 self.scan_tar_archive(decoder, false, child_path, depth)
             }
+            (ArchiveKind::TarBz2, ExtractedData::Memory(bytes)) => {
+                let decoder = MultiBzDecoder::new(Cursor::new(bytes));
+                self.scan_tar_archive(decoder, false, child_path, depth)
+            }
+            (ArchiveKind::TarBz2, ExtractedData::TempFile(tf, _permit)) => {
+                let decoder =
+                    MultiBzDecoder::new(BufReader::with_capacity(64 * 1024, File::open(&tf)?));
+                self.scan_tar_archive(decoder, false, child_path, depth)
+            }
+            (ArchiveKind::TarXz, ExtractedData::Memory(bytes)) => {
+                let decoder = XzReader::new(Cursor::new(bytes), true);
+                self.scan_tar_archive(decoder, false, child_path, depth)
+            }
+            (ArchiveKind::TarXz, ExtractedData::TempFile(tf, _permit)) => {
+                let decoder =
+                    XzReader::new(BufReader::with_capacity(64 * 1024, File::open(&tf)?), true);
+                self.scan_tar_archive(decoder, false, child_path, depth)
+            }
+            (ArchiveKind::SevenZ, ExtractedData::Memory(bytes)) => {
+                self.scan_sevenz_archive(Cursor::new(bytes), child_path, depth)
+            }
+            (ArchiveKind::SevenZ, ExtractedData::TempFile(tf, _permit)) => {
+                let file = File::open(&tf)?;
+                self.scan_sevenz_archive(file, child_path, depth)
+            }
         }
+    }
+
+    pub(super) fn open_nested_archive(
+        &mut self,
+        nested_kind: ArchiveKind,
+        child_path: Vec<String>,
+        depth: usize,
+        raw_range: Option<ByteRange>,
+        reader: &mut dyn Read,
+    ) -> Result<(), DripError> {
+        if let Some(range) = raw_range {
+            match nested_kind {
+                ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    return self.scan_zip_archive(cursor, false, child_path, depth);
+                }
+                ArchiveKind::Tar => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    return self.scan_tar_archive(cursor, false, child_path, depth);
+                }
+                ArchiveKind::TarGz => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    let decoder = MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, cursor));
+                    return self.scan_tar_archive(decoder, false, child_path, depth);
+                }
+                ArchiveKind::TarZst => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    let decoder =
+                        zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, cursor))?;
+                    return self.scan_tar_archive(decoder, false, child_path, depth);
+                }
+                ArchiveKind::TarBz2 => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    let decoder = MultiBzDecoder::new(BufReader::with_capacity(64 * 1024, cursor));
+                    return self.scan_tar_archive(decoder, false, child_path, depth);
+                }
+                ArchiveKind::TarXz => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    let decoder = XzReader::new(BufReader::with_capacity(64 * 1024, cursor), true);
+                    return self.scan_tar_archive(decoder, false, child_path, depth);
+                }
+                ArchiveKind::SevenZ => {
+                    let cursor = FileSliceCursor::open(self.outer_path, range)?;
+                    return self.scan_sevenz_archive(cursor, child_path, depth);
+                }
+            }
+        }
+
+        let bounded = BoundedReader::new(reader, self.archive_opts.max_member_size, self.cancel);
+        let Some(extracted) = extract_bounded(
+            bounded,
+            self.archive_opts.max_member_size,
+            self.spill_budget,
+            self.cancel,
+        )?
+        else {
+            return Ok(());
+        };
+
+        self.scan_extracted_nested_archive(nested_kind, extracted, child_path, depth)
     }
 
     pub(super) fn search_mzpeak_manifest_stream(
@@ -991,91 +1044,12 @@ impl<'a> ArchiveContext<'a> {
                             if let Some(store) = &self.file_opts.passwords {
                                 store.cache_archive_password(self.outer_path, &pw);
                             }
-                            let res = match (nested_kind, extracted) {
-                                (
-                                    ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
-                                    ExtractedData::Memory(bytes),
-                                ) => self.scan_zip_archive(
-                                    Cursor::new(bytes),
-                                    false,
-                                    child_path.clone(),
-                                    next_depth,
-                                ),
-                                (
-                                    ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip,
-                                    ExtractedData::TempFile(tf, _),
-                                ) => File::open(&tf).map_err(DripError::Io).and_then(|f| {
-                                    self.scan_zip_archive(
-                                        f,
-                                        false,
-                                        child_path.clone(),
-                                        next_depth,
-                                    )
-                                }),
-                                (ArchiveKind::Tar, ExtractedData::Memory(bytes)) => self
-                                    .scan_tar_archive(
-                                        Cursor::new(bytes),
-                                        false,
-                                        child_path.clone(),
-                                        next_depth,
-                                    ),
-                                (ArchiveKind::Tar, ExtractedData::TempFile(tf, _)) => {
-                                    File::open(&tf).map_err(DripError::Io).and_then(|f| {
-                                        self.scan_tar_archive(
-                                            f,
-                                            false,
-                                            child_path.clone(),
-                                            next_depth,
-                                        )
-                                    })
-                                }
-                                (ArchiveKind::TarGz, ExtractedData::Memory(bytes)) => self
-                                    .scan_tar_archive(
-                                        MultiGzDecoder::new(Cursor::new(bytes)),
-                                        false,
-                                        child_path.clone(),
-                                        next_depth,
-                                    ),
-                                (ArchiveKind::TarGz, ExtractedData::TempFile(tf, _)) => {
-                                    File::open(&tf).map_err(DripError::Io).and_then(|f| {
-                                        let dec = MultiGzDecoder::new(BufReader::with_capacity(
-                                            64 * 1024,
-                                            f,
-                                        ));
-                                        self.scan_tar_archive(
-                                            dec,
-                                            false,
-                                            child_path.clone(),
-                                            next_depth,
-                                        )
-                                    })
-                                }
-                                (ArchiveKind::TarZst, ExtractedData::Memory(bytes)) => {
-                                    zstd::stream::read::Decoder::new(Cursor::new(bytes))
-                                        .map_err(DripError::Io)
-                                        .and_then(|dec| {
-                                            self.scan_tar_archive(
-                                                dec,
-                                                false,
-                                                child_path.clone(),
-                                                next_depth,
-                                            )
-                                        })
-                                }
-                                (ArchiveKind::TarZst, ExtractedData::TempFile(tf, _)) => {
-                                    File::open(&tf).map_err(DripError::Io).and_then(|f| {
-                                        let dec = zstd::stream::read::Decoder::new(
-                                            BufReader::with_capacity(64 * 1024, f),
-                                        )?;
-                                        self.scan_tar_archive(
-                                            dec,
-                                            false,
-                                            child_path.clone(),
-                                            next_depth,
-                                        )
-                                    })
-                                }
-                            };
+                            let res = self.scan_extracted_nested_archive(
+                                nested_kind,
+                                extracted,
+                                child_path.clone(),
+                                next_depth,
+                            );
                             if let Err(err) = res {
                                 (self.emit)(make_archive_warning(
                                     self.outer_path,
@@ -1398,4 +1372,329 @@ impl<'a> ArchiveContext<'a> {
 
         Ok(())
     }
+
+    pub(super) fn scan_sevenz_archive<R: Read + Seek>(
+        &mut self,
+        mut reader: R,
+        parent_archive_path: Vec<String>,
+        depth: usize,
+    ) -> Result<(), DripError> {
+        reader.seek(SeekFrom::Start(0))?;
+        match SevenZArchiveReader::new(&mut reader, SevenZPassword::empty()) {
+            Ok(mut sz) if !sevenz_archive_is_encrypted(sz.archive()) => {
+                return self.scan_sevenz_entries(&mut sz, &parent_archive_path, depth, false);
+            }
+            Ok(_) => {
+                // Unencrypted header, encrypted data block(s)
+            }
+            Err(err) if is_sevenz_password_error(&err) => {
+                // Encrypted header
+            }
+            Err(err) => {
+                return Err(DripError::Archive(format!(
+                    "failed to read 7z archive: {err}"
+                )));
+            }
+        }
+
+        let candidates = self.file_opts.password_candidates(
+            CredentialTarget::archive_member(self.outer_path, &parent_archive_path),
+        );
+        if candidates.is_empty() {
+            return Err(DripError::Encrypted(
+                "encrypted 7z archive requires a password (use --password, --password-file, or --try-default-passwords)"
+                    .to_owned(),
+            ));
+        }
+
+        for pw in candidates {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            reader.seek(SeekFrom::Start(0))?;
+            let mut sz = match SevenZArchiveReader::new(&mut reader, SevenZPassword::new(&pw)) {
+                Ok(sz) => sz,
+                Err(err) if is_sevenz_password_error(&err) => continue,
+                Err(err) => {
+                    return Err(DripError::Archive(format!(
+                        "failed to read 7z archive: {err}"
+                    )));
+                }
+            };
+
+            // Buffer events while probing the candidate password so failed attempts
+            // emit zero spurious warnings or duplicate Begin events.
+            let mut buffered: Vec<Vec<SearchEvent>> = Vec::new();
+            let probe_res = {
+                let mut probe_ctx = ArchiveContext {
+                    outer_path: self.outer_path,
+                    outer_kind: self.outer_kind,
+                    allow_compressed: self.allow_compressed,
+                    query: self.query,
+                    walk_opts: self.walk_opts,
+                    file_opts: self.file_opts,
+                    archive_opts: self.archive_opts,
+                    engine_budget: self.engine_budget,
+                    spill_budget: self.spill_budget,
+                    cancel: self.cancel,
+                    emit: &mut |ev| buffered.push(ev),
+                };
+                probe_ctx.scan_sevenz_entries(&mut sz, &parent_archive_path, depth, true)
+            };
+
+            match probe_res {
+                Ok(()) => {
+                    if let Some(store) = &self.file_opts.passwords {
+                        store.cache_archive_password(self.outer_path, &pw);
+                    }
+                    for batch in buffered {
+                        (self.emit)(batch);
+                    }
+                    return Ok(());
+                }
+                Err(DripError::Encrypted(_)) => {
+                    // Wrong password — discard buffered probe events and try the next candidate.
+                    continue;
+                }
+                Err(err) => {
+                    for batch in buffered {
+                        (self.emit)(batch);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(DripError::Encrypted(
+            "encrypted 7z archive could not be decrypted with the supplied password(s)".to_owned(),
+        ))
+    }
+
+    fn scan_sevenz_entries<R: Read + Seek>(
+        &mut self,
+        sz: &mut SevenZArchiveReader<R>,
+        parent_archive_path: &[String],
+        depth: usize,
+        probing_password: bool,
+    ) -> Result<(), DripError> {
+        let mut skipped_compressed = 0u64;
+        let max_member_size = self.archive_opts.max_member_size;
+        let max_depth = self.archive_opts.max_depth;
+        let allow_compressed = self.allow_compressed;
+
+        let res = sz.for_each_entries_with_decision(|entry, content_reader| {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(SevenZEntryDecision::Stop);
+            }
+            if entry.is_directory() || entry.is_anti_item() || is_sevenz_symlink(entry) {
+                return Ok(SevenZEntryDecision::Continue);
+            }
+
+            let Some(normalized_member) = normalize_archive_member(entry.name()) else {
+                return Ok(SevenZEntryDecision::Continue);
+            };
+
+            let mut child_path = parent_archive_path.to_vec();
+            child_path.push(normalized_member.clone());
+
+            // 1. Nested archive member
+            if let Some(nested_kind) = ArchiveKind::from_name(&normalized_member) {
+                if nested_kind.is_compressed_container() && !allow_compressed {
+                    skipped_compressed += 1;
+                    return Ok(SevenZEntryDecision::Continue);
+                }
+                if depth >= max_depth {
+                    (self.emit)(make_archive_warning(
+                        self.outer_path,
+                        child_path,
+                        Some(WarningCode::ArchiveDepthExceeded),
+                        format!("skipped nested archive exceeding max archive depth ({max_depth})"),
+                    ));
+                    return Ok(SevenZEntryDecision::Continue);
+                }
+                if max_member_size > 0 && entry.size() > max_member_size {
+                    (self.emit)(make_archive_warning(
+                        self.outer_path,
+                        child_path,
+                        Some(WarningCode::MemberTooLarge),
+                        format!(
+                            "archive member exceeded max size limit ({max_member_size} bytes)"
+                        ),
+                    ));
+                    return Ok(SevenZEntryDecision::SkipBlock);
+                }
+                let mut saw_read_err = false;
+                let nested_res = {
+                    let mut probe_reader = ProbeReader {
+                        inner: content_reader,
+                        saw_err: &mut saw_read_err,
+                    };
+                    self.open_nested_archive(
+                        nested_kind,
+                        child_path.clone(),
+                        depth + 1,
+                        None,
+                        &mut probe_reader,
+                    )
+                };
+                if probing_password && saw_read_err {
+                    return Err(SevenZError::PasswordRequired);
+                }
+                if let Err(err) = nested_res {
+                    (self.emit)(make_archive_warning(
+                        self.outer_path,
+                        child_path,
+                        err.warning_code().or(Some(WarningCode::Corrupt)),
+                        err.to_string(),
+                    ));
+                }
+                return Ok(SevenZEntryDecision::Continue);
+            }
+
+            // 2. Data member
+            let is_db = normalized_member.to_ascii_lowercase().ends_with(".db");
+            let known_fmt = Format::from_member_name(&normalized_member);
+            if !is_db {
+                let Some(fmt) = known_fmt else {
+                    return Ok(SevenZEntryDecision::Continue);
+                };
+                if !accept_member_format(fmt, self.walk_opts) {
+                    return Ok(SevenZEntryDecision::Continue);
+                }
+            } else if !might_accept_db_member(self.walk_opts) {
+                return Ok(SevenZEntryDecision::Continue);
+            }
+
+            if max_member_size > 0 && entry.size() > max_member_size {
+                let err = DripError::MemberTooLarge(format!(
+                    "archive member exceeded max size limit ({max_member_size} bytes)"
+                ));
+                if let Some(fmt) = known_fmt {
+                    emit_member_result(
+                        self.outer_path,
+                        child_path,
+                        fmt,
+                        Err(err),
+                        Vec::new(),
+                        max_member_size,
+                        self.emit,
+                    );
+                } else {
+                    (self.emit)(make_archive_warning(
+                        self.outer_path,
+                        child_path,
+                        Some(WarningCode::MemberTooLarge),
+                        err.to_string(),
+                    ));
+                }
+                return Ok(SevenZEntryDecision::SkipBlock);
+            }
+
+            let mut saw_read_err = false;
+            let member_res = {
+                let mut probe_reader = ProbeReader {
+                    inner: content_reader,
+                    saw_err: &mut saw_read_err,
+                };
+                self.search_stream_member(child_path.clone(), &normalized_member, &mut probe_reader)
+            };
+            if probing_password && saw_read_err {
+                return Err(SevenZError::PasswordRequired);
+            }
+            if let Err(err) = member_res {
+                if matches!(err, DripError::Encrypted(_)) {
+                    return Err(SevenZError::PasswordRequired);
+                }
+                if let Some(fmt) = known_fmt {
+                    emit_member_result(
+                        self.outer_path,
+                        child_path,
+                        fmt,
+                        Err(err),
+                        Vec::new(),
+                        max_member_size,
+                        self.emit,
+                    );
+                } else {
+                    (self.emit)(make_archive_warning(
+                        self.outer_path,
+                        child_path,
+                        err.warning_code().or(Some(WarningCode::Corrupt)),
+                        err.to_string(),
+                    ));
+                }
+            }
+
+            Ok(SevenZEntryDecision::Continue)
+        });
+
+        match res {
+            Ok(()) => {
+                if skipped_compressed > 0 && !self.cancel.load(Ordering::Relaxed) {
+                    (self.emit)(make_archive_warning(
+                        self.outer_path,
+                        parent_archive_path.to_vec(),
+                        Some(WarningCode::CompressedArchiveSkipped),
+                        format!(
+                            "skipped {skipped_compressed} compressed archive member(s); pass -z to search compressed archives"
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Err(err)
+                if is_sevenz_password_error(&err)
+                    || (probing_password
+                        && matches!(err, SevenZError::ChecksumVerificationFailed)) =>
+            {
+                Err(DripError::Encrypted(
+                    "encrypted 7z archive could not be decrypted with the supplied password(s)"
+                        .to_owned(),
+                ))
+            }
+            Err(err) => Err(DripError::Archive(format!(
+                "corrupt 7z archive entry: {err}"
+            ))),
+        }
+    }
+}
+
+struct ProbeReader<'r> {
+    inner: &'r mut dyn Read,
+    saw_err: &'r mut bool,
+}
+
+impl Read for ProbeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                *self.saw_err = true;
+                Err(err)
+            }
+        }
+    }
+}
+
+fn is_sevenz_password_error(err: &SevenZError) -> bool {
+    matches!(
+        err,
+        SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_)
+    )
+}
+
+fn sevenz_archive_is_encrypted(archive: &SevenZArchive) -> bool {
+    (0..archive.files.len()).any(|i| archive.is_file_encrypted(i))
+}
+
+fn is_sevenz_symlink(entry: &sevenz_rust2::ArchiveEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    let attrs = entry.windows_attributes;
+    // Unix st_mode stored in upper 16 bits flagged by 0x8000 (S_IFLNK = 0o120000).
+    let unix_symlink = (attrs & 0x8000) != 0 && ((attrs >> 16) & 0o170000) == 0o120000;
+    // Windows FILE_ATTRIBUTE_REPARSE_POINT (0x0400) for symlinks/junctions.
+    let win_reparse = (attrs & 0x0400) != 0;
+    unix_symlink || win_reparse
 }

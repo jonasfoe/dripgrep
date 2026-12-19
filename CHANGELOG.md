@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`.7z`, `.tar.bz2`, and `.tar.xz` archive support:** Added pure-Rust decompression (zero C dependencies) for `.7z` (including AES-256 encrypted headers and content via `--password`, `--password-file`, and `--try-default-passwords`), `.tar.bz2`/`.tbz2`/`.tbz`, and `.tar.xz`/`.txz` archives behind `-z` or explicit file paths.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

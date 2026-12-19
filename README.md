@@ -79,7 +79,7 @@ cargo run --release -- "email" ./testdata
 - **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), HDF5 (`.h5`/`.h5ad`/`.h5mu`/`.loom`/NetCDF-4 `.nc`), CSV / TSV / JSONL, and opt-in JSON (`-t json`), including `.gz` / `.zst` streams.
 - **Search targets:** Table/sheet names, schema column and nested field paths, file/container metadata, and text cell values (`--all-types` for scalars, `--binary-as-utf8` for raw binary/BLOB).
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
-- **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.xlsx`/`.duckdb`.
+- **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.7z`/`.xlsx`/`.duckdb`.
 - **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet row-group/column/Bloom/dictionary pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
 
 ## Usage
@@ -120,7 +120,7 @@ dripgrep -T csv "berlin" ./testdata
 # Streaming NDJSON output capped at 5 matches per file
 dripgrep --json -m 5 "gmail" ./testdata
 
-# Also explore compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst)
+# Also explore compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tar.bz2, .tar.xz, .7z)
 dripgrep -z "email" ./backups
 
 # Skip all archives (while keeping single-file .gz/.zst streams active)
@@ -188,7 +188,7 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 | `-t`, `--type <TYPE>` | Search only files matching `TYPE` (repeatable; e.g. `-t parquet`, `-t json`) |
 | `-T`, `--type-not <TYPE>` | Exclude files matching `TYPE` (repeatable; e.g. `-T csv`) |
 | `--type-list` | Print all supported format types and extensions (combine with `--json` for machine output) |
-| `-z`, `--search-zip` | Search inside compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`; uncompressed `.tar`/`Stored` `.zip`/`.mzpeak`/`.tacozip` and single-file `.gz`/`.zst` streams are searched by default) |
+| `-z`, `--search-zip` | Search inside compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, `.7z`; uncompressed `.tar`/`Stored` `.zip`/`.mzpeak`/`.tacozip` and single-file `.gz`/`.zst` streams are searched by default) |
 | `--no-archives` | Disable all archive container traversal (including default uncompressed `.tar`/`.zip`/`.mzpeak`/`.tacozip` and explicit archive paths; single-file `.gz`/`.zst` streams still run) |
 | `--max-archive-member-size <SIZE>` | Maximum decompressed/extracted bytes per archive member (`512M` default, `0` = unlimited; zero-copy `Stored` Parquet/Arrow/XLSX exempt) |
 | `--max-archive-depth <N>` | Maximum nested archive recursion depth (`1` default; inner `.gz`/`.zst` on a data file does not consume archive depth) |
