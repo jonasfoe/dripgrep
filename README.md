@@ -30,63 +30,40 @@
 
 ## Installation
 
-### Homebrew (macOS & Linux)
+| Method | Command |
+| :--- | :--- |
+| **Try instantly (`uvx`)** | `uvx dripgrep "email" ./testdata` |
+| **Homebrew** *(macOS & Linux)* | `brew install jonasfoe/tap/dripgrep` |
+| **Scoop** *(Windows)* | `scoop bucket add jonasfoe https://github.com/jonasfoe/scoop-bucket && scoop install dripgrep` |
+| **Python (`uv` / `pip`)** | `uv tool install dripgrep` *(or `pip install dripgrep`)* |
+| **Cargo** *(Rust)* | `cargo binstall dripgrep` *(or `cargo install dripgrep`)* |
+
+<details>
+<summary>Build from source, pure-Rust build (no DuckDB), or direct GitHub Releases binaries</summary>
+
+- **Prebuilt archives:** Download `dripgrep-*.tar.gz` / `.zip` directly from [GitHub Releases](https://github.com/jonasfoe/dripgrep/releases).
+- **Pure-Rust build (skips bundled `libduckdb` C++):**
 
 ```bash
-brew install jonasfoe/tap/dripgrep
-```
-
-### Scoop (Windows)
-
-```powershell
-scoop bucket add jonasfoe https://github.com/jonasfoe/scoop-bucket
-scoop install dripgrep
-```
-
-### Python (`uvx` / `pip`, no Rust toolchain required)
-
-```bash
-# Run directly without installing
-uvx dripgrep "email" ./testdata
-
-# Or install globally
-uv tool install dripgrep
-# or: pip install dripgrep
-```
-
-### Cargo / Rust
-
-```bash
-# Install from crates.io (includes bundled DuckDB, SQLite, Parquet, Arrow, Excel, CSV/JSONL)
-cargo install dripgrep
-
-# Or download a prebuilt binary from GitHub Releases via cargo-binstall
-cargo binstall dripgrep
-
-# Lightweight pure-Rust build (skips compiling bundled libduckdb C++)
 cargo install dripgrep --no-default-features
 ```
 
-### From GitHub / Local Source
-
-Requires a Rust toolchain (`rustup` / `cargo`, MSRV 1.93, edition 2024).
+- **From GitHub / local source** *(requires Rust MSRV 1.93, edition 2024)*:
 
 ```bash
-# Install directly from GitHub
+# Directly from GitHub
 cargo install --git https://github.com/jonasfoe/dripgrep
 
-# Or install from a local clone
+# Or from a local clone
 git clone https://github.com/jonasfoe/dripgrep.git
 cd dripgrep
 cargo install --path .
-```
 
-To try it out without installing:
-
-```bash
-cargo run --release -- --help
+# Try without installing
 cargo run --release -- "email" ./testdata
 ```
+
+</details>
 
 ## Current Scope
 
