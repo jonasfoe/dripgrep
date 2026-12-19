@@ -264,3 +264,209 @@ jobs:
           path: dist
 
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [github-release]
+    runs-on: ubuntu-latest
+
+    steps:
+      - id: gate
+        env:
+          TOKEN: ${{ secrets.TAP_PUBLISH_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dripgrep-*
+          merge-multiple: true
+          path: release-assets
+
+      - if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: jonasfoe/homebrew-tap
+          token: ${{ secrets.TAP_PUBLISH_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Homebrew formula
+        if: steps.gate.outputs.enabled == 'true'
+        shell: python
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          import hashlib, os
+
+          ver = os.environ["VERSION"].removeprefix("v")
+          assets = {
+              "darwin-arm64": "dripgrep-darwin-arm64.tar.gz",
+              "darwin-x64": "dripgrep-darwin-x64.tar.gz",
+              "linux-arm64": "dripgrep-linux-arm64.tar.gz",
+              "linux-x64": "dripgrep-linux-x64.tar.gz",
+          }
+          shas = {}
+          for key, fname in assets.items():
+              with open(os.path.join("release-assets", fname), "rb") as f:
+                  shas[key] = hashlib.sha256(f.read()).hexdigest()
+
+          formula = f'''class Dripgrep < Formula
+            desc "ripgrep-class search for structured data (Parquet, Arrow, DuckDB, SQLite, Excel, CSV/JSONL)"
+            homepage "https://github.com/jonasfoe/dripgrep"
+            version "{ver}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/jonasfoe/dripgrep/releases/download/v#{{version}}/dripgrep-darwin-arm64.tar.gz"
+                sha256 "{shas["darwin-arm64"]}"
+              else
+                url "https://github.com/jonasfoe/dripgrep/releases/download/v#{{version}}/dripgrep-darwin-x64.tar.gz"
+                sha256 "{shas["darwin-x64"]}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/jonasfoe/dripgrep/releases/download/v#{{version}}/dripgrep-linux-arm64.tar.gz"
+                sha256 "{shas["linux-arm64"]}"
+              else
+                url "https://github.com/jonasfoe/dripgrep/releases/download/v#{{version}}/dripgrep-linux-x64.tar.gz"
+                sha256 "{shas["linux-x64"]}"
+              end
+            end
+
+            def install
+              bin.install "dripgrep"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/dripgrep --version")
+            end
+          end
+          '''
+          out = os.path.join("homebrew-tap", "Formula", "dripgrep.rb")
+          os.makedirs(os.path.dirname(out), exist_ok=True)
+          with open(out, "w", encoding="utf-8") as f:
+              f.write(formula)
+
+      - name: Commit and push formula
+        if: steps.gate.outputs.enabled == 'true'
+        working-directory: homebrew-tap
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/dripgrep.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date"
+            exit 0
+          fi
+          git commit -m "chore(formula): update dripgrep to ${VERSION}"
+          git push origin main
+
+  publish-scoop:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [github-release]
+    runs-on: ubuntu-latest
+
+    steps:
+      - id: gate
+        env:
+          TOKEN: ${{ secrets.TAP_PUBLISH_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: dripgrep-win32-x64
+          path: release-assets
+
+      - if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: jonasfoe/scoop-bucket
+          token: ${{ secrets.TAP_PUBLISH_TOKEN }}
+          path: scoop-bucket
+
+      - name: Update Scoop manifest
+        if: steps.gate.outputs.enabled == 'true'
+        shell: python
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          import hashlib, json, os
+
+          ver = os.environ["VERSION"].removeprefix("v")
+          with open(os.path.join("release-assets", "dripgrep-win32-x64.zip"), "rb") as f:
+              sha = hashlib.sha256(f.read()).hexdigest()
+
+          manifest = {
+              "version": ver,
+              "description": "ripgrep-class search for structured data (Parquet, Arrow, DuckDB, SQLite, Excel, CSV/JSONL)",
+              "homepage": "https://github.com/jonasfoe/dripgrep",
+              "license": "MIT",
+              "architecture": {
+                  "64bit": {
+                      "url": f"https://github.com/jonasfoe/dripgrep/releases/download/v{ver}/dripgrep-win32-x64.zip",
+                      "hash": sha,
+                  }
+              },
+              "bin": "dripgrep.exe",
+              "checkver": "github",
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/jonasfoe/dripgrep/releases/download/v$version/dripgrep-win32-x64.zip"
+                      }
+                  }
+              },
+          }
+          out = os.path.join("scoop-bucket", "bucket", "dripgrep.json")
+          os.makedirs(os.path.dirname(out), exist_ok=True)
+          with open(out, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+      - name: Commit and push manifest
+        if: steps.gate.outputs.enabled == 'true'
+        working-directory: scoop-bucket
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/dripgrep.json
+          if git diff --cached --quiet; then
+            echo "Manifest already up to date"
+            exit 0
+          fi
+          git commit -m "chore(bucket): update dripgrep to ${VERSION}"
+          git push origin main
+
+  publish-winget:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [github-release]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Publish to winget-pkgs
+        if: env.WINGET_TOKEN != ''
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: jonasfoe.dripgrep
+          installers-regex: 'dripgrep-win32-x64\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}

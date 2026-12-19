@@ -30,6 +30,19 @@
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install jonasfoe/tap/dripgrep
+```
+
+### Scoop (Windows)
+
+```powershell
+scoop bucket add jonasfoe https://github.com/jonasfoe/scoop-bucket
+scoop install dripgrep
+```
+
 ### Python (`uvx` / `pip`, no Rust toolchain required)
 
 ```bash
