@@ -37,6 +37,7 @@
 | **Scoop** *(Windows)* | `scoop bucket add jonasfoe https://github.com/jonasfoe/scoop-bucket && scoop install dripgrep` |
 | **Python (`uv` / `pip`)** | `uv tool install dripgrep` *(or `pip install dripgrep`)* |
 | **Cargo** *(Rust)* | `cargo binstall dripgrep` *(or `cargo install dripgrep`)* |
+| **MCP Server** *(Claude / Cursor / VS Code)* | `uvx dripgrep --mcp` *([setup →](#ai-coding-agents-mcp--skill))* |
 
 <details>
 <summary>Build from source, pure-Rust build (no DuckDB), or direct GitHub Releases binaries</summary>
@@ -184,7 +185,7 @@ claude mcp add dripgrep -- uvx dripgrep --mcp --mcp-root .
 }
 ```
 
-If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args": ["dripgrep", ...]` with `"command": "dripgrep", "args": ["--mcp", "--mcp-root", "/path/to/workspace"]`.
+If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args": ["dripgrep", ...]` with `"command": "dripgrep", "args": ["--mcp", "--mcp-root", "/path/to/workspace"]`. Omit `--mcp-root` for clients that advertise MCP `roots/list` (e.g., VS Code / Agents window); `dripgrep` tracks them dynamically and falls back to the spawned process `cwd`.
 
 - **Tools exposed:** Three read-only, workspace-confined tools (`catalog`, `search`, `where`) with zero network access and canonicalized path checks. **DripGrep — Data Search** for VS Code registers its bundled `dripgrep` binary automatically.
 - **CLI Agent Skill:** Install [`skills/dripgrep/SKILL.md`](skills/dripgrep/SKILL.md) (e.g., `npx skills add jonasfoe/dripgrep`) when you prefer shell-based `dripgrep` / `uvx dripgrep` usage without MCP tool overhead.
