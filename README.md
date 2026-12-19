@@ -13,6 +13,7 @@
     <a href="#current-scope"><img src="https://img.shields.io/badge/CSV_%2F_TSV-475569?style=flat-square" alt="CSV / TSV" /></a>
     <a href="#current-scope"><img src="https://img.shields.io/badge/JSONL_%2F_JSON-334155?style=flat-square" alt="JSONL / JSON" /></a>
     <a href="#current-scope"><img src="https://img.shields.io/badge/.gz_Streams-64748B?style=flat-square" alt="Gzip Streams" /></a>
+    <a href="#ai-coding-agents-mcp--skill"><img src="https://img.shields.io/badge/MCP_Server_(Read--Only)-10B981?style=flat-square" alt="Built-in Read-Only MCP Server" /></a>
     <a href="#current-scope"><img src="https://img.shields.io/badge/%2B_more…-06B6D4?style=flat-square" alt="and many more" /></a>
   </p>
   <p>
@@ -55,7 +56,7 @@ cargo install dripgrep --no-default-features
 
 ### From GitHub / Local Source
 
-Requires a Rust toolchain (`rustup` / `cargo`, MSRV 1.89, edition 2024).
+Requires a Rust toolchain (`rustup` / `cargo`, MSRV 1.93, edition 2024).
 
 ```bash
 # Install directly from GitHub
@@ -81,6 +82,7 @@ cargo run --release -- "email" ./testdata
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
 - **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.7z`/`.xlsx`/`.duckdb`.
 - **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet row-group/column/Bloom/dictionary pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
+- **AI agents (MCP & Skill):** Built-in read-only stdio MCP server (`--mcp`, exposing `catalog`, `search`, `where`) plus an installable CLI agent skill.
 
 ## Usage
 
@@ -169,6 +171,34 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 {"type":"end","path":"data/users.parquet","stats":{"schema_matches":1,"value_matches":1,"rows_scanned":1000,"columns_scanned":2}}
 ```
 
+## AI Coding Agents (MCP & Skill)
+
+Give AI coding agents (Claude Code, Cursor, Codex, Copilot, Antigravity) fast, read-only access to structured data without ad-hoc Python scripts.
+
+**Claude Code (via `uvx`):**
+
+```bash
+claude mcp add dripgrep -- uvx dripgrep --mcp --mcp-root .
+```
+
+**Generic `mcp.json` (Cursor, VS Code, Windsurf, etc.):**
+
+```json
+{
+  "mcpServers": {
+    "dripgrep": {
+      "command": "uvx",
+      "args": ["dripgrep", "--mcp", "--mcp-root", "/path/to/workspace"]
+    }
+  }
+}
+```
+
+If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args": ["dripgrep", ...]` with `"command": "dripgrep", "args": ["--mcp", "--mcp-root", "/path/to/workspace"]`.
+
+- **Tools exposed:** Three read-only, workspace-confined tools (`catalog`, `search`, `where`) with zero network access and canonicalized path checks. **DripGrep — Data Search** for VS Code registers its bundled `dripgrep` binary automatically.
+- **CLI Agent Skill:** Install [`skills/dripgrep/SKILL.md`](skills/dripgrep/SKILL.md) (e.g., `npx skills add jonasfoe/dripgrep`) when you prefer shell-based `dripgrep` / `uvx dripgrep` usage without MCP tool overhead.
+
 ## Options & Exit Codes
 
 | Flag | Description |
@@ -212,13 +242,6 @@ Each file emits a `begin` frame, zero or more `match` frames (`kind: "schema"` o
 - `1`: No matches found
 - `2`: Invalid arguments/pattern or fatal I/O error
 
-## AI Coding Agents (MCP & Skill)
-
-Give AI coding agents (Claude Code, Cursor, Codex, Copilot, Antigravity) fast, read-only access to structured data without ad-hoc Python scripts:
-
-- **Stdio MCP server (zero dependencies):** Configure your MCP client to run `dripgrep --mcp --mcp-root /path/to/workspace` (or `uvx dripgrep --mcp --mcp-root /path/to/workspace`). Exposes three read-only, workspace-confined tools: `catalog`, `search`, and `where`. **DripGrep — Data Search** for VS Code registers its bundled `dripgrep` binary automatically.
-- **CLI Agent Skill:** Install [`skills/dripgrep/SKILL.md`](skills/dripgrep/SKILL.md) (e.g., `npx skills add jonasfoe/dripgrep`) when you prefer shell-based `dripgrep` / `uvx dripgrep` usage without MCP tool overhead.
-
 ## VS Code / VSCodium Extensions (Drip Ecosystem)
 
 Use `dripgrep` directly inside VS Code, VSCodium, or Cursor with the companion extensions (`code --install-extension dripgrep.drip-suite` for the all-in-one pack, or install individually):
@@ -249,12 +272,7 @@ Use `dripgrep` directly inside VS Code, VSCodium, or Cursor with the companion e
 | **DripGrep** | `Ctrl+Shift+F`-style Data Search sidebar powered by `dripgrep` (`dripgrep.dripgrep`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripgrep) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode) |
 | **DripView** | DuckDB, Parquet, Arrow, SQLite, Excel & CSV/TSV viewer + `/dripview` AI (`dripgrep.dripview`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripview) · [GitHub](https://github.com/jonasfoe/dripview) |
 | **DripDB** | Optional MySQL & PostgreSQL connection provider for DripGrep & DripView (`dripgrep.dripdb`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripdb) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode-db) |
-
-## Planned Backlog
-
-- Additional formats: data-lake/Hadoop containers (Apache ORC `.orc` via `orc-rust`, Apache Avro `.avro`) and bioinformatics/scientific containers (`noodles`/`oxbow`, `zarrs`, `hdf5`)
-- Opt-in `--binary-as-utf8` flag for raw `Binary` columns
-- Parquet micro-optimizations (row-group min/max stats pruning, dictionary-page scanning)
+| **DripDB MCP** | Optional MySQL, MariaDB & PostgreSQL MCP server (`dripgrep.dripdb-mcp`) | [GitHub](https://github.com/jonasfoe/dripdb-mcp) |
 
 ## AI-Native Development
 

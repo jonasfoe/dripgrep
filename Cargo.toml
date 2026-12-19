@@ -4,10 +4,10 @@ version = "0.5.0"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
-description = "ripgrep-class search for structured columnar data (Parquet, Arrow, DuckDB, SQLite, Excel, CSV/TSV, JSONL)"
+description = "ripgrep-class search & read-only MCP server for structured data (Parquet, Arrow, DuckDB, SQLite, Excel, HDF5, CSV/JSONL)"
 repository = "https://github.com/jonasfoe/dripgrep"
 readme = "README.md"
-keywords = ["search", "parquet", "arrow", "duckdb", "cli"]
+keywords = ["search", "parquet", "arrow", "duckdb", "mcp"]
 categories = ["command-line-utilities", "database"]
 exclude = [".github/*", "assets/*", "scripts/*", "pyproject.toml"]
 
