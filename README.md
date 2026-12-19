@@ -283,3 +283,5 @@ If you prefer software developed strictly without AI assistance, this probably i
 - **[calamine](https://github.com/tafia/calamine)** — Pure-Rust Excel `.xlsx` reader (`MIT`).
 
 Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream attributions and Apache Arrow `NOTICE` notices.
+
+<!-- mcp-name: io.github.jonasfoe/dripgrep -->

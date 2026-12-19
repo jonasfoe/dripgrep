@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jonasfoe/dripgrep",
+  "title": "DripGrep",
+  "description": "Read-only schema catalog & search across Parquet, Arrow, DuckDB, SQLite, Excel, HDF5 & CSV.",
+  "version": "0.5.0",
+  "repository": {
+    "url": "https://github.com/jonasfoe/dripgrep",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "dripgrep",
+      "version": "0.5.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--mcp",
+          "description": "Start dripgrep in read-only stdio MCP server mode"
+        }
+      ]
+    }
+  ]
+}
