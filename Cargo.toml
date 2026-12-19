@@ -30,10 +30,10 @@ arrow-ipc = "60"
 arrow-schema = "60"
 bytes = "1"
 bzip2 = "0.6"
-calamine = "0.39"
+calamine = "0.40"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-duckdb = { version = ">=1.20000, <1.20100", features = ["bundled"], optional = true }
+duckdb = { version = ">=1.20000, <1.20100", default-features = false, features = ["bundled"], optional = true }
 flate2 = "1"
 globset = "0.4"
 hdf5-pure = "0.48"
@@ -42,7 +42,7 @@ lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "x
 msoffice-crypto = { version = "0.1", features = ["crypto-ops"] }
 parquet = "60"
 regex = "1"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "bzip2", "deflate", "zstd"] }
