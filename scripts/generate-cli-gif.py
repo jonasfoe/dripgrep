@@ -265,9 +265,9 @@ def main() -> None:
         [str(dripgrep_bin), "-j", "1", "-m", "3", "Queen"], DEMO_DIR
     )
 
-    cmd2_display = 'dripgrep --schema-only "Name|Email"'
+    cmd2_display = 'dripgrep --catalog -m 3'
     cmd2_raw = run_pty_command(
-        [str(dripgrep_bin), "-j", "1", "--schema-only", "Name|Email"], DEMO_DIR
+        [str(dripgrep_bin), "-j", "1", "--catalog", "-m", "3"], DEMO_DIR
     )
 
     cmd3_display = 'dripgrep -z --where "ArtistId:51"'
@@ -343,10 +343,10 @@ def main() -> None:
     scene1_done = after_ls + [prompt_segments(cmd1_display)] + cmd1_lines
     add_pause_with_blink(scene1_done, 4.3, "1/3  Cross-format grep", preview_name="scene1-grep.png")
 
-    # Scene 2: instant schema discovery across SQLite, DuckDB, Parquet, Arrow, CSV, .tar
-    add_typing([], cmd2_display, "2/3  Instant schema map", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
+    # Scene 2: instant schema catalog across SQLite, DuckDB, Parquet, Arrow, CSV, .tar
+    add_typing([], cmd2_display, "2/3  Instant schema catalog", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
     scene2_done = [prompt_segments(cmd2_display)] + cmd2_lines
-    add_pause_with_blink(scene2_done, 4.9, "2/3  Instant schema map", preview_name="scene2-schema.png")
+    add_pause_with_blink(scene2_done, 4.9, "2/3  Instant schema catalog", preview_name="scene2-catalog.png")
 
     # Scene 3: typed --where trace + compressed .zip (-z)
     add_typing([], cmd3_display, "3/3  Typed --where + -z archive", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
