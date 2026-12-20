@@ -924,12 +924,159 @@ fn mcp_schema_clarifications_and_self_correcting_hints() {
         );
     }
 
-    // 5. virtual archive!/member path gives actionable error referencing outer archive path
+    // 5. virtual archive!/member path resolves cleanly (missing member -> warning, not rejection)
     assert_eq!(resps[4]["result"]["isError"], true);
     let err_text = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        err_text.contains("Virtual 'archive!/member' paths cannot be passed directly"),
+        err_text.contains("could not be resolved"),
         "unexpected error: {err_text}"
     );
-    assert!(err_text.contains("'archives/data.zip'"), "missing archive path: {err_text}");
+}
+
+#[test]
+fn mcp_virtual_archive_member_paths_and_confinement() {
+    let ws = tempdir().expect("workspace tempdir");
+    let outside = tempdir().expect("outside tempdir");
+
+    // Build Deflate .zip inside workspace with target + sibling
+    let zip_path = ws.path().join("bundle.zip");
+    {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("target.csv", deflated).unwrap();
+        zw.write_all(b"id,city\n1,Berlin\n").unwrap();
+        zw.start_file("sibling.csv", deflated).unwrap();
+        zw.write_all(b"id,city\n2,Berlin sibling\n").unwrap();
+        zw.finish().unwrap();
+        fs::write(&zip_path, cursor.into_inner()).unwrap();
+    }
+
+    // Build nested outer.tar!/inner.zip!/deep.csv
+    let inner_zip = build_stored_zip(&[
+        ("deep.csv", b"id,city\n9,Berlin deep\n"),
+        ("other.csv", b"id,city\n10,Berlin other\n"),
+    ]);
+    let outer_tar = ws.path().join("outer.tar");
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(&mut builder, "inner.zip", &inner_zip);
+        add_tar_bytes(&mut builder, "outer_skip.csv", b"id,city\n11,Berlin skip\n");
+        fs::write(&outer_tar, builder.into_inner().unwrap()).unwrap();
+    }
+
+    // Build outside archive + symlink escape inside workspace
+    let outside_zip = outside.path().join("secret.zip");
+    fs::write(&outside_zip, build_stored_zip(&[("secret.csv", b"k,v\nsecret,1\n")])).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_zip, ws.path().join("link_escape.zip")).unwrap();
+
+    let traversal_arch = format!(
+        "../{}/secret.zip!/secret.csv",
+        outside.path().file_name().unwrap().to_string_lossy()
+    );
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "paths": ["bundle.zip!/target.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "head", "arguments": { "paths": ["bundle.zip!/target.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "Berlin", "paths": ["bundle.zip!/target.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "where", "arguments": { "clauses": ["id:1"], "paths": ["bundle.zip!/target.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "Berlin", "paths": ["outer.tar!/inner.zip!/deep.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "Berlin", "paths": ["bundle.zip!/missing.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "secret", "paths": [format!("{}!/secret.csv", outside_zip.display())] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "secret", "paths": [traversal_arch] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "Berlin", "paths": ["bundle.zip!/../escape.csv"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "Berlin", "paths": ["bundle.zip!/"] } }
+        })
+        .to_string(),
+        #[cfg(unix)]
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "secret", "paths": ["link_escape.zip!/secret.csv"] } }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+
+    // 1-4. catalog, head, search, where on Deflate archive without search_zip: true, zero sibling leakage
+    for (idx, resp) in resps.iter().enumerate().take(4) {
+        assert_eq!(resp["result"]["isError"], false, "resp {idx}: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("bundle.zip!/target.csv"), "resp {idx}: {text}");
+        assert!(!text.contains("sibling.csv"), "resp {idx} leaked sibling: {text}");
+    }
+
+    // 5. nested outer.tar!/inner.zip!/deep.csv
+    assert_eq!(resps[4]["result"]["isError"], false);
+    let nested_txt = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(nested_txt.contains("outer.tar!/inner.zip!/deep.csv"));
+    assert!(!nested_txt.contains("other.csv"));
+    assert!(!nested_txt.contains("outer_skip.csv"));
+
+    // 6. missing member emits warning
+    assert_eq!(resps[5]["result"]["isError"], false);
+    let miss_txt = resps[5]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(miss_txt.contains("archive member not found"), "miss: {miss_txt}");
+
+    // 7-8. outside absolute and traversal archive paths rejected
+    for idx in [6, 7] {
+        assert_eq!(resps[idx]["result"]["isError"], true);
+        let t = resps[idx]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("outside allowed MCP workspace root"), "resp {idx}: {t}");
+    }
+
+    // 9-10. `..` and empty member segments rejected
+    for idx in [8, 9] {
+        assert_eq!(resps[idx]["result"]["isError"], true);
+        let t = resps[idx]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("invalid archive member path"), "resp {idx}: {t}");
+    }
+
+    // 11. symlink escape archive rejected
+    #[cfg(unix)]
+    {
+        assert_eq!(resps[10]["result"]["isError"], true);
+        let t = resps[10]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("outside allowed MCP workspace root"), "symlink: {t}");
+    }
 }

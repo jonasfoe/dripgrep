@@ -70,7 +70,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional real files or directories on disk (relative to workspace root or absolute inside allowed roots; defaults to all workspace roots). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
+                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') relative to workspace root or absolute inside allowed roots; defaults to all workspace roots. Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
                     },
                     "tables_only": {
                         "type": "boolean",
@@ -142,7 +142,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional real files or directories on disk within the allowed workspace root(s). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
+                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') within the allowed workspace root(s). Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
                     },
                     "tables": {
                         "type": "array",
@@ -220,7 +220,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional real files or directories on disk within the allowed workspace root(s). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
+                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') within the allowed workspace root(s). Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
                     },
                     "scope": {
                         "type": "array",
@@ -329,7 +329,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional real files or directories on disk within the allowed workspace root(s). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
+                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') within the allowed workspace root(s). Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
                     },
                     "ignore_case": {
                         "type": "boolean",

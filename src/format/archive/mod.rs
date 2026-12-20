@@ -562,6 +562,7 @@ pub(crate) fn search_archive_cancellable(
     path: &Path,
     kind: ArchiveKind,
     explicit_file: bool,
+    target_member: Option<&[String]>,
     query: &SearchQuery,
     walk_opts: &WalkOptions,
     file_opts: &FileSearchOptions,
@@ -595,7 +596,7 @@ pub(crate) fn search_archive_cancellable(
             emit,
         },
     };
-    run_archive_dispatch(&mut ctx, path, kind);
+    run_archive_dispatch(&mut ctx, path, kind, target_member);
 }
 
 /// Preview the first rows of data members inside an archive container at `path`.
@@ -604,6 +605,7 @@ pub(crate) fn head_archive_cancellable(
     path: &Path,
     kind: ArchiveKind,
     explicit_file: bool,
+    target_member: Option<&[String]>,
     walk_opts: &WalkOptions,
     head_opts: &HeadFileOptions,
     archive_opts: ArchiveOptions,
@@ -632,29 +634,34 @@ pub(crate) fn head_archive_cancellable(
         cancel,
         mode: ArchiveMode::Head { head_opts, emit },
     };
-    run_archive_dispatch(&mut ctx, path, kind);
+    run_archive_dispatch(&mut ctx, path, kind, target_member);
 }
 
-fn run_archive_dispatch(ctx: &mut ArchiveContext<'_>, path: &Path, kind: ArchiveKind) {
+fn run_archive_dispatch(
+    ctx: &mut ArchiveContext<'_>,
+    path: &Path,
+    kind: ArchiveKind,
+    target_member: Option<&[String]>,
+) {
     let res = match kind {
         ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => match File::open(path) {
-            Ok(file) => ctx.scan_zip_archive(file, true, Vec::new(), 0),
+            Ok(file) => ctx.scan_zip_archive(file, true, Vec::new(), 0, target_member),
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::Tar => match File::open(path) {
-            Ok(file) => ctx.scan_tar_archive(file, true, Vec::new(), 0),
+            Ok(file) => ctx.scan_tar_archive(file, true, Vec::new(), 0, target_member),
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::TarGz => match File::open(path) {
             Ok(file) => {
                 let decoder = MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, file));
-                ctx.scan_tar_archive(decoder, false, Vec::new(), 0)
+                ctx.scan_tar_archive(decoder, false, Vec::new(), 0, target_member)
             }
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::TarZst => match File::open(path) {
             Ok(file) => match zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, file)) {
-                Ok(decoder) => ctx.scan_tar_archive(decoder, false, Vec::new(), 0),
+                Ok(decoder) => ctx.scan_tar_archive(decoder, false, Vec::new(), 0, target_member),
                 Err(err) => Err(DripError::Io(err)),
             },
             Err(err) => Err(DripError::Io(err)),
@@ -662,19 +669,19 @@ fn run_archive_dispatch(ctx: &mut ArchiveContext<'_>, path: &Path, kind: Archive
         ArchiveKind::TarBz2 => match File::open(path) {
             Ok(file) => {
                 let decoder = MultiBzDecoder::new(BufReader::with_capacity(64 * 1024, file));
-                ctx.scan_tar_archive(decoder, false, Vec::new(), 0)
+                ctx.scan_tar_archive(decoder, false, Vec::new(), 0, target_member)
             }
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::TarXz => match File::open(path) {
             Ok(file) => {
                 let decoder = XzReader::new(BufReader::with_capacity(64 * 1024, file), true);
-                ctx.scan_tar_archive(decoder, false, Vec::new(), 0)
+                ctx.scan_tar_archive(decoder, false, Vec::new(), 0, target_member)
             }
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::SevenZ => match File::open(path) {
-            Ok(file) => ctx.scan_sevenz_archive(file, Vec::new(), 0),
+            Ok(file) => ctx.scan_sevenz_archive(file, Vec::new(), 0, target_member),
             Err(err) => Err(DripError::Io(err)),
         },
     };

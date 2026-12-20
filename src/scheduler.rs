@@ -757,7 +757,7 @@ pub(crate) fn run_parallel_search(
         let next_file_id_disp = &next_file_id;
         let disp_cancel = Arc::clone(cancel);
         scope.spawn(move || {
-            let mut seen_paths = HashSet::new();
+            let mut seen_paths: HashSet<(PathBuf, Option<Vec<String>>)> = HashSet::new();
             let mut stats = WorkloadStats::default();
             let mut pending_batch = Vec::with_capacity(64);
 
@@ -777,7 +777,11 @@ pub(crate) fn run_parallel_search(
                     if disp_cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    if !seen_paths.insert(file.path.clone()) {
+                    let dedup_key = (
+                        file.path.clone(),
+                        file.member_path().map(<[String]>::to_vec),
+                    );
+                    if !seen_paths.insert(dedup_key) {
                         continue;
                     }
                     if let TargetKind::Data(fmt) = file.kind {
@@ -832,6 +836,7 @@ pub(crate) fn run_parallel_search(
                             TargetKind::Archive {
                                 kind,
                                 explicit_file,
+                                member_path,
                             } if matches!(
                                 kind,
                                 ArchiveKind::Zip
@@ -845,6 +850,7 @@ pub(crate) fn run_parallel_search(
                                     &file.path,
                                     kind,
                                     explicit_file,
+                                    member_path.as_deref(),
                                     query,
                                     &config.walk,
                                     file_opts,
@@ -887,11 +893,13 @@ pub(crate) fn run_parallel_search(
                             TargetKind::Archive {
                                 kind,
                                 explicit_file,
+                                member_path,
                             } => {
                                 search_archive_cancellable(
                                     &file.path,
                                     kind,
                                     explicit_file,
+                                    member_path.as_deref(),
                                     query,
                                     &config.walk,
                                     file_opts,
@@ -1100,6 +1108,7 @@ mod tests {
                 kind: TargetKind::Archive {
                     kind: ArchiveKind::Zip,
                     explicit_file: false,
+                    member_path: None,
                 },
                 size_bytes,
             },

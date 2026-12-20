@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Direct `archive!/member` path targeting (CLI & MCP):** Pass virtual `archive!/member` (and nested `outer!/inner!/member`) paths directly in CLI `<PATHS>...` and MCP `paths` across `search`, `--where`, `--catalog`, and `--head` to inspect a single member without scanning sibling entries or passing `-z`. Checks real paths on disk first before splitting right-to-left on `!/`, rejects empty or `..` traversal segments, and verifies outer archive confinement against MCP workspace roots.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

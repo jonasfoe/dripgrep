@@ -360,6 +360,7 @@ pub fn head_paths_cancellable(
     cancel: Arc<AtomicBool>,
     sink: &mut dyn FnMut(HeadEvent) -> ControlFlow<()>,
 ) -> Result<HeadSummary, DripError> {
+    crate::walk::validate_virtual_paths(&config.paths)?;
     let col_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
     let table_filter = TableFilter::new(&config.tables)?;
     let passwords = if config.passwords.rules.is_empty()
@@ -402,12 +403,16 @@ pub fn head_paths_cancellable(
             discover_targets_streaming(&paths, &walk, 2, &walk_cancel, tx);
         });
 
-        let mut seen_paths = HashSet::new();
+        let mut seen_paths: HashSet<(PathBuf, Option<Vec<String>>)> = HashSet::new();
         for target in rx {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if !seen_paths.insert(target.path.clone()) {
+            let dedup_key = (
+                target.path.clone(),
+                target.member_path().map(<[String]>::to_vec),
+            );
+            if !seen_paths.insert(dedup_key) {
                 continue;
             }
             match target.kind {
@@ -449,12 +454,14 @@ pub fn head_paths_cancellable(
                 TargetKind::Archive {
                     kind,
                     explicit_file,
+                    member_path,
                 } => {
                     let mut stopped = false;
                     head_archive_cancellable(
                         &target.path,
                         kind,
                         explicit_file,
+                        member_path.as_deref(),
                         &config.walk,
                         &file_opts,
                         archive_opts,

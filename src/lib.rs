@@ -230,6 +230,7 @@ pub(crate) fn search_paths_internal(
             .collect::<Result<Vec<_>, _>>()?;
         SearchQuery::Where(preds)
     };
+    crate::walk::validate_virtual_paths(&config.paths)?;
     let compiled_column_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
     let compiled_table_filter = TableFilter::new(&config.tables)?;
     let password_store = Arc::new(PasswordStore::from_config(&config.passwords)?);
@@ -288,11 +289,13 @@ pub(crate) fn search_paths_internal(
                 TargetKind::Archive {
                     kind,
                     explicit_file,
+                    member_path,
                 } => {
                     search_archive_cancellable(
                         &target.path,
                         kind,
                         explicit_file,
+                        member_path.as_deref(),
                         &query,
                         &config.walk,
                         &file_opts,

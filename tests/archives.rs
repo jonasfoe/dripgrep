@@ -953,3 +953,261 @@ fn archive_sevenz_encrypted_passwords() {
     );
 }
 
+#[test]
+fn virtual_archive_member_path_targets_single_member_without_scanning_siblings() {
+    use std::io::Write;
+    let dir = tempdir().unwrap();
+
+    // 1. Deflate ZIP with target + encrypted sibling + corrupt sibling (neither sibling should warn or match)
+    let zip_path = dir.path().join("mixed.zip");
+    {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        zw.start_file("target.csv", deflated).unwrap();
+        zw.write_all(b"id,city\n1,Berlin\n").unwrap();
+        zw.start_file("sibling.csv", deflated).unwrap();
+        zw.write_all(b"id,city\n2,Berlin sibling\n").unwrap();
+        zw.start_file("bad.parquet", stored).unwrap();
+        zw.write_all(b"not valid parquet bytes").unwrap();
+        zw.start_file(
+            "secret.csv",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .with_aes_encryption(zip::AesMode::Aes256, "pw"),
+        )
+        .unwrap();
+        zw.write_all(b"id,city\n3,Berlin secret\n").unwrap();
+        zw.finish().unwrap();
+        fs::write(&zip_path, cursor.into_inner()).unwrap();
+    }
+
+    // 2. Uncompressed .tar with nested Stored .zip containing two members
+    let inner_zip_bytes = build_stored_zip(&[
+        ("inner_target.csv", b"id,city\n10,Berlin nested\n"),
+        ("inner_sibling.csv", b"id,city\n11,Berlin other\n"),
+    ]);
+    let outer_tar = dir.path().join("outer.tar");
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(&mut builder, "inner.zip", &inner_zip_bytes);
+        add_tar_bytes(&mut builder, "outer_sibling.csv", b"id,city\n12,Berlin outer\n");
+        fs::write(&outer_tar, builder.into_inner().unwrap()).unwrap();
+    }
+
+    // 3. Compressed .tar.gz
+    let tar_gz = dir.path().join("pack.tar.gz");
+    {
+        let mut builder = tar::Builder::new(Vec::new());
+        add_tar_bytes(&mut builder, "a.csv", b"id,city\n20,Berlin a\n");
+        add_tar_bytes(&mut builder, "b.csv", b"id,city\n21,Berlin b\n");
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_bytes).unwrap();
+        fs::write(&tar_gz, gz.finish().unwrap()).unwrap();
+    }
+
+    // 4. Multi-member .7z
+    let sz_path = dir.path().join("pack.7z");
+    fs::write(
+        &sz_path,
+        build_sevenz_bytes(
+            &[
+                ("keep.csv", b"id,city\n30,Berlin keep\n"),
+                ("skip.csv", b"id,city\n31,Berlin skip\n"),
+            ],
+            vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::LZMA2,
+            )],
+            false,
+        ),
+    )
+    .unwrap();
+
+    // 5. .mzpeak container
+    let mzpeak_path = dir.path().join("run.mzpeak");
+    let pq_bytes = build_two_rg_parquet_bytes();
+    fs::write(
+        &mzpeak_path,
+        build_stored_zip(&[
+            ("mzpeak_index.json", br#"{"city":"Berlin manifest"}"#),
+            ("spectra/peaks.parquet", &pq_bytes),
+        ]),
+    )
+    .unwrap();
+
+    // Verify Deflate .zip targeted member without -z: only target.csv matched, zero warnings!
+    let target_zip = PathBuf::from(format!("{}!/target.csv", zip_path.display()));
+    for threads in [1, 4] {
+        let mut cfg = SearchConfig::new("Berlin", vec![target_zip.clone()]);
+        cfg.threads = threads;
+        let evs = collect_events(&cfg);
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+            "unexpected sibling warning (threads={threads}): {evs:?}"
+        );
+        let hits: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hits, vec![vec!["target.csv".to_owned()]], "threads={threads}");
+    }
+
+    // Verify multiple virtual paths into the same archive are both searched without deduplicating each other
+    let sibling_zip = PathBuf::from(format!("{}!/sibling.csv", zip_path.display()));
+    for threads in [1, 4] {
+        let mut cfg = SearchConfig::new("Berlin", vec![target_zip.clone(), sibling_zip.clone()]);
+        cfg.threads = threads;
+        let evs = collect_events(&cfg);
+        let mut hits: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+                _ => None,
+            })
+            .collect();
+        hits.sort();
+        assert_eq!(
+            hits,
+            vec![vec!["sibling.csv".to_owned()], vec!["target.csv".to_owned()]],
+            "threads={threads}"
+        );
+    }
+
+    // Verify nested outer.tar!/inner.zip!/inner_target.csv (only inner_target.csv matched)
+    let nested_target = PathBuf::from(format!("{}!/inner.zip!/inner_target.csv", outer_tar.display()));
+    for threads in [1, 4] {
+        let mut cfg = SearchConfig::new("Berlin", vec![nested_target.clone()]);
+        cfg.threads = threads;
+        let evs = collect_events(&cfg);
+        let hits: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            vec![vec!["inner.zip".to_owned(), "inner_target.csv".to_owned()]],
+            "threads={threads}"
+        );
+    }
+
+    // Verify targeting nested archive itself outer.tar!/inner.zip scans all inner.zip members (not outer_sibling.csv)
+    let nested_arch = PathBuf::from(format!("{}!/inner.zip", outer_tar.display()));
+    let mut cfg_na = SearchConfig::new("Berlin", vec![nested_arch]);
+    cfg_na.threads = 1;
+    let na_evs = collect_events(&cfg_na);
+    let mut na_hits: Vec<_> = na_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+            _ => None,
+        })
+        .collect();
+    na_hits.sort();
+    assert_eq!(
+        na_hits,
+        vec![
+            vec!["inner.zip".to_owned(), "inner_sibling.csv".to_owned()],
+            vec!["inner.zip".to_owned(), "inner_target.csv".to_owned()],
+        ]
+    );
+
+    // Verify .tar.gz, .7z, and .mzpeak virtual paths without -z
+    let gz_target = PathBuf::from(format!("{}!/b.csv", tar_gz.display()));
+    let gz_evs = collect_events(&SearchConfig::new("Berlin", vec![gz_target]));
+    let gz_hits: Vec<_> = gz_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gz_hits, vec![vec!["b.csv".to_owned()]]);
+
+    let sz_target = PathBuf::from(format!("{}!/keep.csv", sz_path.display()));
+    let sz_evs = collect_events(&SearchConfig::new("Berlin", vec![sz_target]));
+    let sz_hits: Vec<_> = sz_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sz_hits, vec![vec!["keep.csv".to_owned()]]);
+
+    let mz_target = PathBuf::from(format!("{}!/mzpeak_index.json", mzpeak_path.display()));
+    let mz_evs = collect_events(&SearchConfig::new("Berlin", vec![mz_target]));
+    let mz_hits: Vec<_> = mz_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { archive_path, .. } => Some(archive_path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mz_hits, vec![vec!["mzpeak_index.json".to_owned()]]);
+
+    // Verify --where, --catalog, and --head work with virtual archive paths
+    let where_evs = collect_events(&SearchConfig::new_where(
+        vec!["id:1".to_owned()],
+        vec![target_zip.clone()],
+    ));
+    assert!(where_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Match { archive_path, .. } if archive_path == &vec!["target.csv".to_owned()]
+    )));
+
+    let mut cat_entries = Vec::new();
+    dripgrep::catalog::catalog_paths(
+        &SearchConfig::new("", vec![target_zip.clone()]),
+        &mut |ev| {
+            if let dripgrep::catalog::CatalogEvent::Catalog(e) = ev {
+                cat_entries.push(e);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(cat_entries.len(), 1);
+    assert_eq!(cat_entries[0].archive_path, vec!["target.csv".to_owned()]);
+
+    let mut head_entries = Vec::new();
+    dripgrep::head::head_paths(
+        &dripgrep::head::HeadConfig::new(vec![target_zip.clone()]),
+        &mut |ev| {
+            if let dripgrep::head::HeadEvent::Head(e) = ev {
+                head_entries.push(e);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(head_entries.len(), 1);
+    assert_eq!(head_entries[0].archive_path, vec!["target.csv".to_owned()]);
+
+    // Verify missing member emits a warning with archive member not found (code: None)
+    let missing_zip = PathBuf::from(format!("{}!/does_not_exist.csv", zip_path.display()));
+    let miss_evs = collect_events(&SearchConfig::new("Berlin", vec![missing_zip]));
+    assert!(miss_evs.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning { archive_path, code: None, message, .. }
+            if archive_path == &vec!["does_not_exist.csv".to_owned()]
+                && message.contains("archive member not found")
+    )), "expected missing member warning: {miss_evs:?}");
+
+    // Verify traversal segment fails CLI with exit code 2
+    let bin = env!("CARGO_BIN_EXE_dripgrep");
+    let bad_out = Command::new(bin)
+        .args(["Berlin", &format!("{}!/../escape.csv", zip_path.display())])
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+}
+

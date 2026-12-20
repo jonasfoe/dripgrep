@@ -71,7 +71,7 @@ cargo run --release -- "email" ./testdata
 - **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), HDF5 (`.h5`/`.h5ad`/`.h5mu`/`.loom`/NetCDF-4 `.nc`), CSV / TSV / JSONL, and opt-in JSON (`-t json`), including `.gz` / `.zst` streams.
 - **Search targets:** Table/sheet names, schema column and nested field paths, file/container metadata, and text cell values (`--all-types` for scalars, `--binary-as-utf8` for raw binary/BLOB).
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
-- **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.7z`/`.xlsx`/`.duckdb`.
+- **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), direct `archive!/member` targeting, and password support for encrypted `.zip`/`.7z`/`.xlsx`/`.duckdb`.
 - **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet row-group/column/Bloom/dictionary pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
 - **AI agents (MCP & Skill):** Built-in read-only stdio MCP server (`--mcp`, exposing `catalog`, `head`, `search`, `where`) plus an installable CLI agent skill.
 
@@ -125,6 +125,10 @@ dripgrep --json -m 5 "gmail" ./testdata
 
 # Also explore compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tar.bz2, .tar.xz, .7z)
 dripgrep -z "email" ./backups
+
+# Target a single archive member (including nested archives) without scanning siblings or passing -z
+dripgrep --head "./backups/q4.zip!/analytics/users.parquet"
+dripgrep "berlin" "./backups/outer.tar!/inner.zip!/events.csv"
 
 # Skip all archives (while keeping single-file .gz/.zst streams active)
 dripgrep --no-archives "email" ./backups

@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::error::DripError;
+use crate::format::container::normalize_archive_member;
+use crate::model::ArchiveKind;
 use tools::{MCP_INSTRUCTIONS, handle_tools_call, tool_definitions};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -423,6 +425,39 @@ pub(super) fn tool_error(message: impl Into<String>) -> Value {
 }
 
 
+enum PathResolveError {
+    OutsideRoot,
+    NotFound(io::Error),
+}
+
+fn resolve_single_real_path(roots: &[PathBuf], raw: &str) -> Result<PathBuf, PathResolveError> {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        let canon = std::fs::canonicalize(path).map_err(PathResolveError::NotFound)?;
+        if roots.iter().any(|r| canon.starts_with(r)) {
+            return Ok(canon);
+        }
+        return Err(PathResolveError::OutsideRoot);
+    }
+
+    let mut last_err = None;
+    for root in roots {
+        let joined = root.join(path);
+        match std::fs::canonicalize(&joined) {
+            Ok(canon) => {
+                if roots.iter().any(|r| canon.starts_with(r)) {
+                    return Ok(canon);
+                }
+                return Err(PathResolveError::OutsideRoot);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(PathResolveError::NotFound(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "path not found")
+    })))
+}
+
 pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
     if raw_paths.is_empty() {
         return Ok(roots.to_vec());
@@ -432,43 +467,74 @@ pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) ->
         if raw.trim().is_empty() {
             return Err("paths entries must not be empty".to_owned());
         }
-        let path = Path::new(raw);
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            // Check each workspace root for an existing confined match; otherwise fall back to roots[0].
-            let mut found = None;
-            for root in roots {
-                let joined = root.join(path);
-                if let Ok(canon) = std::fs::canonicalize(&joined)
-                    && roots.iter().any(|r| canon.starts_with(r))
-                {
-                    found = Some(canon);
-                    break;
-                }
-            }
-            if let Some(canon) = found {
+        match resolve_single_real_path(roots, raw) {
+            Ok(canon) => {
                 resolved.push(canon);
                 continue;
             }
-            roots[0].join(path)
-        };
-
-        let canon = std::fs::canonicalize(&candidate).map_err(|e| {
-            if let Some((archive_part, _)) = raw.split_once("!/") {
-                format!(
-                    "path '{raw}' could not be resolved: {e}. Virtual 'archive!/member' paths cannot be passed directly — pass the archive file path ('{archive_part}') with search_zip: true instead."
-                )
-            } else {
-                format!("path '{raw}' could not be resolved: {e}")
+            Err(PathResolveError::OutsideRoot) => {
+                return Err(format!(
+                    "path '{raw}' is outside allowed MCP workspace root(s)"
+                ));
             }
-        })?;
-        if !roots.iter().any(|r| canon.starts_with(r)) {
-            return Err(format!(
-                "path '{raw}' is outside allowed MCP workspace root(s)"
-            ));
+            Err(PathResolveError::NotFound(orig_err)) => {
+                if !raw.contains("!/") {
+                    return Err(format!("path '{raw}' could not be resolved: {orig_err}"));
+                }
+                let mut matched_virtual = false;
+                let split_indices: Vec<usize> =
+                    raw.match_indices("!/").map(|(idx, _)| idx).collect();
+                for idx in split_indices.into_iter().rev() {
+                    let outer_raw = &raw[..idx];
+                    let rest = &raw[idx + 2..];
+                    match resolve_single_real_path(roots, outer_raw) {
+                        Err(PathResolveError::OutsideRoot) => {
+                            return Err(format!(
+                                "path '{raw}' is outside allowed MCP workspace root(s)"
+                            ));
+                        }
+                        Err(PathResolveError::NotFound(_)) => continue,
+                        Ok(canon_outer) => {
+                            if !canon_outer.is_file() {
+                                continue;
+                            }
+                            if ArchiveKind::from_path(&canon_outer).is_none() {
+                                return Err(format!(
+                                    "path '{raw}' could not be resolved: '{}' is not a supported archive file",
+                                    outer_raw
+                                ));
+                            }
+                            let mut norm_segments = Vec::new();
+                            for seg in rest.split("!/") {
+                                match normalize_archive_member(seg) {
+                                    Some(norm) => norm_segments.push(norm),
+                                    None => {
+                                        return Err(format!(
+                                            "invalid archive member path in '{raw}' (empty segment or '..' traversal is not allowed)"
+                                        ));
+                                    }
+                                }
+                            }
+                            if norm_segments.is_empty() {
+                                return Err(format!(
+                                    "invalid archive member path in '{raw}' (empty segment or '..' traversal is not allowed)"
+                                ));
+                            }
+                            resolved.push(PathBuf::from(format!(
+                                "{}!/{}",
+                                canon_outer.display(),
+                                norm_segments.join("!/")
+                            )));
+                            matched_virtual = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched_virtual {
+                    return Err(format!("path '{raw}' could not be resolved: {orig_err}"));
+                }
+            }
         }
-        resolved.push(canon);
     }
     Ok(resolved)
 }

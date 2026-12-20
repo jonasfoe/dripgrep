@@ -33,12 +33,14 @@ pub(crate) enum ArchiveTask {
         child_path: Vec<String>,
         kind: ArchiveKind,
         range: ByteRange,
+        target_member: Option<Vec<String>>,
     },
     ZipEntry {
         index: usize,
         child_path: Vec<String>,
         member_name: String,
         nested_kind: Option<ArchiveKind>,
+        target_member: Option<Vec<String>>,
         encrypted: bool,
         known_fmt: Option<Format>,
         size_hint: u64,
@@ -136,6 +138,7 @@ pub(crate) fn index_random_access_archive(
     path: &Path,
     kind: ArchiveKind,
     explicit_file: bool,
+    target_member: Option<&[String]>,
     query: &SearchQuery,
     walk_opts: &WalkOptions,
     file_opts: &FileSearchOptions,
@@ -191,8 +194,25 @@ pub(crate) fn index_random_access_archive(
             };
 
             let mut skipped_compressed = 0u64;
+            let target_split = target_member.and_then(|chain| chain.split_first());
+            let mut found_target = false;
             let len = archive.len();
-            for i in 0..len {
+
+            let fast_hit = target_split.and_then(|(want, _)| {
+                let idx = archive.index_for_name(want)?;
+                let entry = archive.by_index_data(idx).ok()?;
+                if entry.is_dir() || entry.is_symlink() {
+                    return None;
+                }
+                let raw_name = entry.name().ok()?;
+                (normalize_archive_member(&raw_name).as_deref() == Some(want.as_str())).then_some(idx)
+            });
+            let indices: Vec<usize> = match fast_hit {
+                Some(idx) => vec![idx],
+                None => (0..len).collect(),
+            };
+
+            for i in indices {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
@@ -214,6 +234,19 @@ pub(crate) fn index_random_access_archive(
                     (norm, entry.compression(), entry.encrypted(), entry.size())
                 };
 
+                let nested_target = if let Some((want, rest)) = target_split {
+                    if normalized_member != *want {
+                        continue;
+                    }
+                    if !rest.is_empty() && ArchiveKind::from_name(&normalized_member).is_none() {
+                        break;
+                    }
+                    found_target = true;
+                    (!rest.is_empty()).then(|| rest.to_vec())
+                } else {
+                    None
+                };
+
                 let child_path = vec![normalized_member.clone()];
                 let is_stored = compression == zip::CompressionMethod::Stored;
 
@@ -221,6 +254,9 @@ pub(crate) fn index_random_access_archive(
                 if let Some(nested_kind) = ArchiveKind::from_name(&normalized_member) {
                     if (nested_kind.is_compressed_container() || !is_stored) && !allow_compressed {
                         skipped_compressed += 1;
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     if archive_opts.max_depth == 0 {
@@ -233,6 +269,9 @@ pub(crate) fn index_random_access_archive(
                                 archive_opts.max_depth
                             ),
                         ));
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     if !encrypted && is_stored
@@ -246,7 +285,11 @@ pub(crate) fn index_random_access_archive(
                                 offset,
                                 len: uncompressed_size,
                             },
+                            target_member: nested_target,
                         });
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     tasks.push(ArchiveTask::ZipEntry {
@@ -254,10 +297,14 @@ pub(crate) fn index_random_access_archive(
                         child_path,
                         member_name: normalized_member,
                         nested_kind: Some(nested_kind),
+                        target_member: nested_target,
                         encrypted,
                         known_fmt: None,
                         size_hint: uncompressed_size,
                     });
+                    if target_split.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
@@ -265,6 +312,9 @@ pub(crate) fn index_random_access_archive(
                 if is_container_json_manifest(kind, &normalized_member) {
                     if !is_stored && !allow_compressed {
                         skipped_compressed += 1;
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     if !encrypted && let Ok(mut zf) = archive.by_index(i) {
@@ -285,6 +335,9 @@ pub(crate) fn index_random_access_archive(
                         };
                         let _ =
                             ctx.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored);
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -294,17 +347,29 @@ pub(crate) fn index_random_access_archive(
                 let known_fmt = Format::from_member_name(&normalized_member);
                 if !is_db {
                     let Some(fmt) = known_fmt else {
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     };
                     if !accept_member_format(fmt, walk_opts) {
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                 } else if !might_accept_db_member(walk_opts) {
+                    if target_split.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
                 if !is_stored && !allow_compressed {
                     skipped_compressed += 1;
+                    if target_split.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
@@ -320,6 +385,9 @@ pub(crate) fn index_random_access_archive(
                             len: uncompressed_size,
                         },
                     });
+                    if target_split.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
@@ -328,13 +396,28 @@ pub(crate) fn index_random_access_archive(
                     child_path,
                     member_name: normalized_member,
                     nested_kind: None,
+                    target_member: None,
                     encrypted,
                     known_fmt,
                     size_hint: uncompressed_size,
                 });
+                if target_split.is_some() {
+                    break;
+                }
             }
 
-            if skipped_compressed > 0 && !cancel.load(Ordering::Relaxed) {
+            if let Some(chain) = target_member
+                && !chain.is_empty()
+                && !found_target
+                && !cancel.load(Ordering::Relaxed)
+            {
+                immediate_events.push(make_archive_warning(
+                    path,
+                    chain.to_vec(),
+                    None,
+                    "archive member not found".to_owned(),
+                ));
+            } else if skipped_compressed > 0 && !cancel.load(Ordering::Relaxed) {
                 immediate_events.push(make_archive_warning(
                     path,
                     Vec::new(),
@@ -384,6 +467,8 @@ pub(crate) fn index_random_access_archive(
             };
 
             let mut skipped_compressed = 0u64;
+            let target_split = target_member.and_then(|chain| chain.split_first());
+            let mut found_target = false;
             for entry_res in entries {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -422,6 +507,19 @@ pub(crate) fn index_random_access_archive(
                     continue;
                 };
 
+                let nested_target = if let Some((want, rest)) = target_split {
+                    if normalized_member != *want {
+                        continue;
+                    }
+                    if !rest.is_empty() && ArchiveKind::from_name(&normalized_member).is_none() {
+                        break;
+                    }
+                    found_target = true;
+                    (!rest.is_empty()).then(|| rest.to_vec())
+                } else {
+                    None
+                };
+
                 let child_path = vec![normalized_member.clone()];
                 let raw_offset = entry.raw_file_position();
                 let entry_size = entry.size();
@@ -433,6 +531,9 @@ pub(crate) fn index_random_access_archive(
                 if let Some(nested_kind) = ArchiveKind::from_name(&normalized_member) {
                     if nested_kind.is_compressed_container() && !allow_compressed {
                         skipped_compressed += 1;
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     if archive_opts.max_depth == 0 {
@@ -445,25 +546,41 @@ pub(crate) fn index_random_access_archive(
                                 archive_opts.max_depth
                             ),
                         ));
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     tasks.push(ArchiveTask::ZeroCopyNestedArchive {
                         child_path,
                         kind: nested_kind,
                         range,
+                        target_member: nested_target,
                     });
+                    if target_split.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
                 let is_db = normalized_member.to_ascii_lowercase().ends_with(".db");
                 if !is_db {
                     let Some(fmt) = Format::from_member_name(&normalized_member) else {
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     };
                     if !accept_member_format(fmt, walk_opts) {
+                        if target_split.is_some() {
+                            break;
+                        }
                         continue;
                     }
                 } else if !might_accept_db_member(walk_opts) {
+                    if target_split.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
@@ -472,9 +589,23 @@ pub(crate) fn index_random_access_archive(
                     member_name: normalized_member,
                     range,
                 });
+                if target_split.is_some() {
+                    break;
+                }
             }
 
-            if skipped_compressed > 0 && !cancel.load(Ordering::Relaxed) {
+            if let Some(chain) = target_member
+                && !chain.is_empty()
+                && !found_target
+                && !cancel.load(Ordering::Relaxed)
+            {
+                immediate_events.push(make_archive_warning(
+                    path,
+                    chain.to_vec(),
+                    None,
+                    "archive member not found".to_owned(),
+                ));
+            } else if skipped_compressed > 0 && !cancel.load(Ordering::Relaxed) {
                 immediate_events.push(make_archive_warning(
                     path,
                     Vec::new(),
@@ -642,6 +773,7 @@ pub(crate) fn execute_archive_task(
             child_path,
             kind,
             range,
+            target_member,
         } => {
             let mut batches = Vec::new();
             let mut ctx = ArchiveContext {
@@ -665,6 +797,7 @@ pub(crate) fn execute_archive_task(
                 1,
                 Some(*range),
                 &mut io::empty(),
+                target_member.as_deref(),
             ) && !cancel.load(Ordering::Relaxed)
             {
                 batches.push(make_archive_warning(
@@ -681,6 +814,7 @@ pub(crate) fn execute_archive_task(
             child_path,
             member_name,
             nested_kind,
+            target_member,
             encrypted,
             known_fmt,
             ..
@@ -724,6 +858,7 @@ pub(crate) fn execute_archive_task(
                             &[],
                             child_path.clone(),
                             1,
+                            target_member.as_deref(),
                         );
                     }
                     (Some(nested), false) => match archive.by_index(*index) {
@@ -734,6 +869,7 @@ pub(crate) fn execute_archive_task(
                                 1,
                                 None,
                                 &mut zf,
+                                target_member.as_deref(),
                             ) && !cancel.load(Ordering::Relaxed)
                             {
                                 ctx.emit_warning(

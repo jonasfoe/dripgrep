@@ -12,6 +12,8 @@ use std::sync::mpsc;
 
 use ignore::{WalkBuilder, WalkState};
 
+use crate::error::DripError;
+use crate::format::container::normalize_archive_member;
 use crate::model::{ArchiveKind, Format};
 
 /// Options controlling recursive file discovery.
@@ -45,12 +47,13 @@ fn accepted_format(path: &Path, opts: &WalkOptions) -> Option<Format> {
     Some(fmt)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TargetKind {
     Data(Format),
     Archive {
         kind: ArchiveKind,
         explicit_file: bool,
+        member_path: Option<Vec<String>>,
     },
 }
 
@@ -59,6 +62,101 @@ pub(crate) struct DiscoveredTarget {
     pub path: PathBuf,
     pub kind: TargetKind,
     pub size_bytes: u64,
+}
+
+impl DiscoveredTarget {
+    pub(crate) fn member_path(&self) -> Option<&[String]> {
+        match &self.kind {
+            TargetKind::Archive { member_path, .. } => member_path.as_deref(),
+            TargetKind::Data(_) => None,
+        }
+    }
+
+    pub(crate) fn dedup_key(&self) -> (&Path, Option<&[String]>) {
+        (&self.path, self.member_path())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedVirtualPath {
+    ArchiveMember {
+        outer_path: PathBuf,
+        kind: ArchiveKind,
+        member_path: Vec<String>,
+    },
+    InvalidMember {
+        outer_path: PathBuf,
+        raw_path: String,
+    },
+    NotVirtual,
+}
+
+/// Resolve a path that may contain virtual `archive!/member` segments.
+///
+/// Checks disk existence first before splitting right-to-left on `!/` so real
+/// files or directories containing `!` are never misinterpreted as archive links.
+pub(crate) fn resolve_virtual_archive_path(path: &Path) -> ResolvedVirtualPath {
+    if path.exists() {
+        return ResolvedVirtualPath::NotVirtual;
+    }
+    let Some(raw) = path.to_str() else {
+        return ResolvedVirtualPath::NotVirtual;
+    };
+    if !raw.contains("!/") {
+        return ResolvedVirtualPath::NotVirtual;
+    }
+
+    let split_indices: Vec<usize> = raw.match_indices("!/").map(|(idx, _)| idx).collect();
+    for idx in split_indices.into_iter().rev() {
+        let outer_str = &raw[..idx];
+        let rest = &raw[idx + 2..];
+        let outer_path = PathBuf::from(outer_str);
+        if !outer_path.is_file() {
+            continue;
+        }
+        let Some(kind) = ArchiveKind::from_path(&outer_path) else {
+            return ResolvedVirtualPath::NotVirtual;
+        };
+        let mut member_path = Vec::new();
+        for seg in rest.split("!/") {
+            match normalize_archive_member(seg) {
+                Some(norm) => member_path.push(norm),
+                None => {
+                    return ResolvedVirtualPath::InvalidMember {
+                        outer_path,
+                        raw_path: raw.to_owned(),
+                    };
+                }
+            }
+        }
+        if member_path.is_empty() {
+            return ResolvedVirtualPath::InvalidMember {
+                outer_path,
+                raw_path: raw.to_owned(),
+            };
+        }
+        return ResolvedVirtualPath::ArchiveMember {
+            outer_path,
+            kind,
+            member_path,
+        };
+    }
+
+    ResolvedVirtualPath::NotVirtual
+}
+
+/// Validate that any virtual `archive!/member` paths in `paths` have safe, non-empty member segments.
+pub(crate) fn validate_virtual_paths(paths: &[PathBuf]) -> Result<(), DripError> {
+    for path in paths {
+        if let ResolvedVirtualPath::InvalidMember { raw_path, .. } =
+            resolve_virtual_archive_path(path)
+        {
+            return Err(DripError::InvalidArgument(format!(
+                "invalid archive member path in '{raw_path}' (empty segment or '..' traversal is not allowed)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn accepted_target(path: &Path, opts: &WalkOptions, explicit_file: bool) -> Option<TargetKind> {
@@ -72,6 +170,7 @@ fn accepted_target(path: &Path, opts: &WalkOptions, explicit_file: bool) -> Opti
         return Some(TargetKind::Archive {
             kind,
             explicit_file,
+            member_path: None,
         });
     }
     None
@@ -221,6 +320,29 @@ pub(crate) fn discover_targets(paths: &[PathBuf], opts: &WalkOptions) -> Vec<Dis
             }
             continue;
         }
+        match resolve_virtual_archive_path(root) {
+            ResolvedVirtualPath::ArchiveMember {
+                outer_path,
+                kind,
+                member_path,
+            } => {
+                if !opts.no_archives {
+                    let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
+                    results.push(DiscoveredTarget {
+                        path: outer_path,
+                        kind: TargetKind::Archive {
+                            kind,
+                            explicit_file: true,
+                            member_path: Some(member_path),
+                        },
+                        size_bytes,
+                    });
+                }
+                continue;
+            }
+            ResolvedVirtualPath::InvalidMember { .. } => continue,
+            ResolvedVirtualPath::NotVirtual => {}
+        }
 
         let mut builder = WalkBuilder::new(root);
         configure_walk_builder(&mut builder, opts);
@@ -239,8 +361,8 @@ pub(crate) fn discover_targets(paths: &[PathBuf], opts: &WalkOptions) -> Vec<Dis
         }
     }
 
-    results.sort_by(|a, b| a.path.cmp(&b.path));
-    results.dedup_by(|a, b| a.path == b.path);
+    results.sort_by(|a, b| a.dedup_key().cmp(&b.dedup_key()));
+    results.dedup_by(|a, b| a.dedup_key() == b.dedup_key());
     results
 }
 
@@ -276,7 +398,35 @@ pub(crate) fn discover_targets_streaming(
                 }
             }
         } else {
-            dirs.push(root);
+            match resolve_virtual_archive_path(root) {
+                ResolvedVirtualPath::ArchiveMember {
+                    outer_path,
+                    kind,
+                    member_path,
+                } => {
+                    if !opts.no_archives {
+                        let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
+                        if tx
+                            .send(DiscoveredTarget {
+                                path: outer_path,
+                                kind: TargetKind::Archive {
+                                    kind,
+                                    explicit_file: true,
+                                    member_path: Some(member_path),
+                                },
+                                size_bytes,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                ResolvedVirtualPath::InvalidMember { .. } => {}
+                ResolvedVirtualPath::NotVirtual => {
+                    dirs.push(root);
+                }
+            }
         }
     }
 
@@ -321,4 +471,80 @@ pub(crate) fn discover_targets_streaming(
             WalkState::Continue
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_virtual_archive_paths_with_disk_first_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Real directory named `dir!` containing a real file `data.csv` and an archive `bundle.zip`
+        let bang_dir = dir.path().join("dir!");
+        fs::create_dir(&bang_dir).unwrap();
+        let real_csv = bang_dir.join("data.csv");
+        fs::write(&real_csv, "a,b\n1,2\n").unwrap();
+        let real_zip = bang_dir.join("bundle.zip");
+        fs::write(&real_zip, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        let plain_file = dir.path().join("notes.txt");
+        fs::write(&plain_file, "hello").unwrap();
+
+        // Disk-first: existing real file with `!/` in its path is NOT virtual
+        assert_eq!(
+            resolve_virtual_archive_path(&real_csv),
+            ResolvedVirtualPath::NotVirtual
+        );
+
+        // Existing directory `dir!` containing `bundle.zip` with virtual member
+        let nested_in_bang = PathBuf::from(format!("{}/bundle.zip!/sub/a.csv", bang_dir.display()));
+        assert_eq!(
+            resolve_virtual_archive_path(&nested_in_bang),
+            ResolvedVirtualPath::ArchiveMember {
+                outer_path: real_zip.clone(),
+                kind: ArchiveKind::Zip,
+                member_path: vec!["sub/a.csv".to_owned()],
+            }
+        );
+
+        // Nested archive chain + backslash & ./ normalization
+        let nested_chain = PathBuf::from(format!(
+            "{}!/./inner.zip!/dir\\table.parquet",
+            real_zip.display()
+        ));
+        assert_eq!(
+            resolve_virtual_archive_path(&nested_chain),
+            ResolvedVirtualPath::ArchiveMember {
+                outer_path: real_zip.clone(),
+                kind: ArchiveKind::Zip,
+                member_path: vec!["inner.zip".to_owned(), "dir/table.parquet".to_owned()],
+            }
+        );
+
+        // Non-archive outer file stays NotVirtual
+        let not_archive = PathBuf::from(format!("{}!/inner.csv", plain_file.display()));
+        assert_eq!(
+            resolve_virtual_archive_path(&not_archive),
+            ResolvedVirtualPath::NotVirtual
+        );
+
+        // Invalid empty or `..` traversal member segments are rejected
+        for bad in [
+            format!("{}!/", real_zip.display()),
+            format!("{}!/../escape.csv", real_zip.display()),
+            format!("{}!/inner.zip!/../escape.csv", real_zip.display()),
+            format!("{}!/inner.zip!/", real_zip.display()),
+        ] {
+            let p = PathBuf::from(&bad);
+            assert!(
+                matches!(
+                    resolve_virtual_archive_path(&p),
+                    ResolvedVirtualPath::InvalidMember { .. }
+                ),
+                "expected InvalidMember for {bad}"
+            );
+            assert!(validate_virtual_paths(&[p]).is_err());
+        }
+    }
 }

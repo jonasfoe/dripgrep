@@ -154,6 +154,14 @@ Archive and intra-file container adapters (such as `.zip`/`.tar`/`mzPeak`, `QPX`
 - **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `datapackage.json`, SDRF/JSON sidecars) emit `MatchKind::Metadata` (with `archive_path` identifying the manifest member when inside an archive, and `table: null`), while intra-file schema/metadata/value matches set `table` to the inner table/sheet/group when applicable.
 - **Directory-based bundles (`QPX` folders):** Multi-file directory datasets remain file-centric by default (each `.parquet`/`.h5ad` file keeps its own `path`), preserving `--json` `path` compatibility.
 
+### Direct Virtual `archive!/member` Path Targeting
+CLI `<PATHS>...` and MCP `paths` accept virtual `archive!/member` paths (and nested `outer!/inner!/member` chains) as emitted by `--catalog`, `--head`, `search`, and `--where` to inspect a single archive member without scanning sibling members:
+
+- **Resolution precedence:** Disk existence is checked **first** — if a path exists on disk, it is treated as a real file or directory without splitting on `!/`. Otherwise, the path is split right-to-left on `!/` to find the longest existing archive file prefix (so real directories named `dir!` still resolve `dir!/archive.zip!/member.csv`).
+- **Normalization & safety:** Every member segment is normalized with `normalize_archive_member` (`\` → `/`, strip leading/trailing `/` and `.`). Empty segments or `..` traversal segments fail upfront (CLI exit code `2` / MCP tool error). In MCP mode, the outer archive path is canonicalized and verified against allowed workspace roots before dispatching.
+- **Implicit compressed access:** Virtual archive paths implicitly enable compressed-archive traversal (matching explicit archive paths) without requiring `-z`; `--no-archives` still skips them.
+- **Targeted semantics & missing members:** Sibling members are neither read nor warned about (including `compressed_archive_skipped`). Targeting a nested archive itself (`outer.tar!/inner.zip`) inspects all members of `inner.zip`. A missing member emits a non-fatal `warning` (`"archive member not found"`), with no `code`.
+
 ---
 
 ## 10. Catalog Mode (`--catalog`)
