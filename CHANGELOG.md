@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 - **First-N-rows preview (`--head` & MCP `head`) and universal `--table <GLOB>`:** Preview the first rows (default `5`; override with `-m <N>` or MCP `limit`) across all supported formats and archives — including Parquet projection/`with_limit`, Arrow IPC, DuckDB, SQLite, Excel (`.xlsx`), HDF5 tabular datasets (skipping dense 2D+ matrices), CSV/TSV, JSONL, and opt-in JSON — rendered as aligned tables on a TTY, single-line TSV when piped or via MCP, and lossless NDJSON (`type: "head"`, preserving JSON `null` vs `""`) with `--json`. Also added repeatable case-insensitive `--table <GLOB>` (and MCP `tables`) filtering across `search`, `--where`, `--catalog`, and `--head`.
 - **Read-only stdio MCP server (`--mcp` / `--mcp-root`) & Agent Skill:** Added a zero-dependency stdio JSON-RPC 2.0 MCP server exposing workspace-confined `catalog`, `head`, `search`, and `where` tools (with `readOnlyHint: true`, path canonicalization, dynamic MCP `roots/list` tracking when `--mcp-root` is omitted, grouped/sorted row-merged output for token efficiency, and output/match caps), plus an installable CLI agent skill at `skills/dripgrep/SKILL.md`.
