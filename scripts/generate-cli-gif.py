@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate a crisp, deterministic emulated terminal hero GIF for dripgrep.
+"""Generate crisp, deterministic emulated terminal hero assets for dripgrep.
 
 Runs the real `dripgrep` binary inside a PTY against assets/demo-cli,
 parses its real ANSI SGR escape sequences, renders vector SVG frames via rsvg-convert,
-and encodes a 2-pass palette-optimized GIF via ffmpeg.
+and encodes a 2-pass palette-optimized GIF and H.264 MP4 into assets/.
 """
 
 import concurrent.futures
@@ -27,7 +27,7 @@ def pick_dripgrep_bin() -> Path:
         return max(candidates, key=lambda p: p.stat().st_mtime)
     raise SystemExit(f"Missing dripgrep binary at {RELEASE_BIN} or {DEBUG_BIN}")
 OUT_GIF = REPO_ROOT / "assets" / "demo-cli.gif"
-OUT_MP4 = REPO_ROOT / "target" / "demo-cli.mp4"
+OUT_MP4 = REPO_ROOT / "assets" / "demo-cli.mp4"
 OUT_PREVIEW_DIR = REPO_ROOT / "target" / "cli-gif-previews"
 
 # Canvas geometry (crisp 1:1 pixels, 29 terminal rows x ~105 cols)
