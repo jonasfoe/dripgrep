@@ -22,10 +22,9 @@ DEBUG_BIN = REPO_ROOT / "target" / "debug" / "dripgrep"
 
 
 def pick_dripgrep_bin() -> Path:
-    if RELEASE_BIN.exists():
-        return RELEASE_BIN
-    if DEBUG_BIN.exists():
-        return DEBUG_BIN
+    candidates = [p for p in (RELEASE_BIN, DEBUG_BIN) if p.exists()]
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_mtime)
     raise SystemExit(f"Missing dripgrep binary at {RELEASE_BIN} or {DEBUG_BIN}")
 OUT_GIF = REPO_ROOT / "assets" / "demo-cli.gif"
 OUT_MP4 = REPO_ROOT / "target" / "demo-cli.mp4"
@@ -270,18 +269,35 @@ def main() -> None:
         [str(dripgrep_bin), "-j", "1", "--catalog", "-m", "3"], DEMO_DIR
     )
 
-    cmd3_display = 'dripgrep -z --where "ArtistId:51"'
+    cmd3_display = 'dripgrep --head -m 3 albums.parquet catalog.duckdb playlists.csv'
     cmd3_raw = run_pty_command(
+        [
+            str(dripgrep_bin),
+            "-j",
+            "1",
+            "--head",
+            "-m",
+            "3",
+            "albums.parquet",
+            "catalog.duckdb",
+            "playlists.csv",
+        ],
+        DEMO_DIR,
+    )
+
+    cmd4_display = 'dripgrep -z --where "ArtistId:51"'
+    cmd4_raw = run_pty_command(
         [str(dripgrep_bin), "-j", "1", "-z", "--where", "ArtistId:51"], DEMO_DIR
     )
 
     cmd1_lines = [parse_ansi_line(l) for l in order_warning_last(cmd1_raw)]
     cmd2_lines = [parse_ansi_line(l) for l in order_warning_last(cmd2_raw)]
     cmd3_lines = [parse_ansi_line(l) for l in order_warning_last(cmd3_raw)]
+    cmd4_lines = [parse_ansi_line(l) for l in order_warning_last(cmd4_raw)]
 
     print(
         f"Captured real output line counts: cmd1={len(cmd1_lines)}, "
-        f"cmd2={len(cmd2_lines)}, cmd3={len(cmd3_lines)}"
+        f"cmd2={len(cmd2_lines)}, cmd3={len(cmd3_lines)}, cmd4={len(cmd4_lines)}"
     )
 
     # Build timeline of (svg_str, duration_seconds, preview_name_or_None)
@@ -335,23 +351,28 @@ def main() -> None:
 
     # Scene 1: ls + cross-format search on the same screen
     ls_out = build_ls_lines()
-    add_typing([], "ls", "1/3  Cross-format grep", char_dt=0.07, pre_pause=0.45, post_pause=0.2)
+    add_typing([], "ls", "1/4  Cross-format grep", char_dt=0.07, pre_pause=0.45, post_pause=0.2)
     after_ls = [prompt_segments("ls")] + ls_out + [[]]
-    add_pause_with_blink(after_ls[:-1], 1.1, "1/3  Cross-format grep")
+    add_pause_with_blink(after_ls[:-1], 1.1, "1/4  Cross-format grep")
 
-    add_typing(after_ls, cmd1_display, "1/3  Cross-format grep", char_dt=0.048, pre_pause=0.15, post_pause=0.22)
+    add_typing(after_ls, cmd1_display, "1/4  Cross-format grep", char_dt=0.048, pre_pause=0.15, post_pause=0.22)
     scene1_done = after_ls + [prompt_segments(cmd1_display)] + cmd1_lines
-    add_pause_with_blink(scene1_done, 4.3, "1/3  Cross-format grep", preview_name="scene1-grep.png")
+    add_pause_with_blink(scene1_done, 4.0, "1/4  Cross-format grep", preview_name="scene1-grep.png")
 
     # Scene 2: instant schema catalog across SQLite, DuckDB, Parquet, Arrow, CSV, .tar
-    add_typing([], cmd2_display, "2/3  Instant schema catalog", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
+    add_typing([], cmd2_display, "2/4  Instant schema catalog", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
     scene2_done = [prompt_segments(cmd2_display)] + cmd2_lines
-    add_pause_with_blink(scene2_done, 4.9, "2/3  Instant schema catalog", preview_name="scene2-catalog.png")
+    add_pause_with_blink(scene2_done, 4.5, "2/4  Instant schema catalog", preview_name="scene2-catalog.png")
 
-    # Scene 3: typed --where trace + compressed .zip (-z)
-    add_typing([], cmd3_display, "3/3  Typed --where + -z archive", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
+    # Scene 3: quick multi-format table preview (--head)
+    add_typing([], cmd3_display, "3/4  Table preview (--head)", char_dt=0.036, pre_pause=0.35, post_pause=0.22)
     scene3_done = [prompt_segments(cmd3_display)] + cmd3_lines
-    add_pause_with_blink(scene3_done, 4.9, "3/3  Typed --where + -z archive", preview_name="scene3-where-zip.png")
+    add_pause_with_blink(scene3_done, 4.5, "3/4  Table preview (--head)", preview_name="scene3-head.png")
+
+    # Scene 4: typed --where trace + compressed .zip (-z)
+    add_typing([], cmd4_display, "4/4  Typed --where + -z archive", char_dt=0.042, pre_pause=0.35, post_pause=0.22)
+    scene4_done = [prompt_segments(cmd4_display)] + cmd4_lines
+    add_pause_with_blink(scene4_done, 4.5, "4/4  Typed --where + -z archive", preview_name="scene4-where-zip.png")
 
     OUT_GIF.parent.mkdir(parents=True, exist_ok=True)
     OUT_PREVIEW_DIR.mkdir(parents=True, exist_ok=True)

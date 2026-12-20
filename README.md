@@ -23,9 +23,9 @@
 </div>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/demo-cli.gif" alt="dripgrep CLI demo — cross-format search, instant schema discovery, and typed --where tracing inside archives" width="860" />
+  <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep/main/assets/demo-cli.gif" alt="dripgrep CLI demo — cross-format search, instant schema discovery, --head table preview, and typed --where tracing inside archives" width="860" />
   <br />
-  <sub><em>Searching Parquet, Arrow/Feather, DuckDB, SQLite, Excel, CSV, <code>.zst</code> streams, and <code>.tar</code>/<code>.zip</code> archives in one pass — cross-format grep, <code>--catalog</code> schema mapping, and typed <code>--where</code> tracing.</em></sub>
+  <sub><em>Searching Parquet, Arrow/Feather, DuckDB, SQLite, Excel, CSV, <code>.zst</code> streams, and <code>.tar</code>/<code>.zip</code> archives in one pass — cross-format grep, <code>--catalog</code> schema mapping, <code>--head</code> table preview, and typed <code>--where</code> tracing.</em></sub>
 </p>
 
 ## Installation
