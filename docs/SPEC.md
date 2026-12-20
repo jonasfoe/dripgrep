@@ -1,13 +1,15 @@
 # `dripgrep` Output, Coordinate & Nesting Specification
 
-Canonical specification for `dripgrep`'s `--json` NDJSON event stream, human output formatting, coordinate model (`table`, `column`, `field_path`, `spans`), column filtering (`-c` / `--icolumn`), `--where` predicates, and `--max-field-depth` bounds.
+Canonical specification for `dripgrep`'s `--json` NDJSON event streams, human output formatting, exit codes, coordinate and nesting model (`archive_path`, `table`, `column`, `field_path`, `spans`), filtering/scoping (`--scope`, `-c`/`--icolumn`, `--table`, `--where`, `--max-field-depth`), archives and virtual `archive!/member` paths, and `--catalog` / `--head` / `-l` / `--count` / `--type-list` modes.
 
 ---
 
-## 1. Machine vs. Human Output Stability Boundary
+## 1. Machine vs. Human Output Stability Boundary & Exit Codes
 
 - **`--json` (NDJSON)** is the machine-parseable contract. One JSON object is emitted per line; optional fields marked `skip_serializing_if` are omitted rather than emitted as `null` (except `table`, which is always present on `match` frames as `string | null`).
 - **Human output** (`--heading` / `--no-heading`) is optimized for terminal readability and ad-hoc Unix piping (`grep`, `awk`, `cut`, `wc -l`), mirroring `ripgrep`. Archive targets render using the `!/` separator (`backups/q4.zip!/analytics/app.sqlite`, or `outer.tar!/inner.zip!/data.parquet` when nested), keeping `:` field splitting clean in `--no-heading` output. Embedded newlines (`\n`, `\r`) in values/metadata keys are escaped as `\n`/`\r` so every match stays on one line, while colons (`:`) or dots (`.`) inside paths, table names, or field names are **not** escaped into a formal grammar.
+- **Exit codes** (matching `ripgrep`): `0` = matches/files found (or clean `BrokenPipe`), `1` = no matches/files found, `2` = invalid arguments/pattern/flag conflicts or fatal I/O error.
+- **Format registry (`--type-list --json`):** Emits the canonical JSON array of `FormatSpec` objects (`id`, `label`, `aliases`, `extensions`, `hasPlainText`, `defaultEnabled`).
 
 ---
 
@@ -24,15 +26,15 @@ If opening or parsing a file fails fatally, `begin` is followed directly by a `w
 
 ### Machine-Readable Warning Codes (`warning.code`)
 
-| `code` | Status | Meaning |
-| --- | --- | --- |
-| `"depth_truncated"` | Active | Nested fields exceeded the default `--max-field-depth` (`64`) safety cap |
-| `"locked"` | Active | Database file is locked or busy (e.g., open writer lock on `.duckdb` / `.sqlite`) |
-| `"corrupt"` | Active | File or archive is unreadable, truncated, or corrupt |
-| `"encrypted"` | Active | File or archive is encrypted and requires a password (or supplied passwords failed) |
-| `"compressed_archive_skipped"` | Active | Archive contained supported compressed data members skipped in default uncompressed mode |
-| `"member_too_large"` | Active | Archive member exceeded the configured member-size safety cap (`--max-archive-member-size`) |
-| `"archive_depth_exceeded"` | Active | Nested archive exceeded the configured archive recursion depth cap (`--max-archive-depth`) |
+| `code` | Meaning |
+| --- | --- |
+| `"depth_truncated"` | Nested fields exceeded the default `--max-field-depth` (`64`) safety cap |
+| `"locked"` | Database file is locked or busy (e.g., open writer lock on `.duckdb` / `.sqlite`) |
+| `"corrupt"` | File or archive is unreadable, truncated, or corrupt |
+| `"encrypted"` | File or archive is encrypted and requires a password (or supplied passwords failed) |
+| `"compressed_archive_skipped"` | Archive contained supported compressed data members skipped in default uncompressed mode |
+| `"member_too_large"` | Archive member exceeded the configured member-size safety cap (`--max-archive-member-size`) |
+| `"archive_depth_exceeded"` | Nested archive exceeded the configured archive recursion depth cap (`--max-archive-depth`) |
 
 ---
 
@@ -40,9 +42,10 @@ If opening or parsing a file fails fatally, `begin` is followed directly by a `w
 
 ### `MatchKind::Table` (`kind: "table"`)
 - `table: string` — top-level frame field carrying the table, sheet, or dataset container name.
-- `object_type: string` — container entry kind (e.g., `"table"` for SQLite/DuckDB or `"sheet"` for Excel).
+- `object_type: string` — container entry kind (e.g., `"table"` for SQLite/DuckDB, `"sheet"` for Excel, or `"group"` / `"dataset"` for HDF5).
 - `spans: [{start, end}]` — UTF-8 byte offsets into `table`.
-- In multi-table formats (`sqlite`, `duckdb`, `xlsx`), table/sheet matches are emitted in Pass 1 before scanning per-table columns and cell values, ensuring later tables/sheets remain discoverable under `-m` / `--max-count` caps. Excluded when `-c` / `--icolumn` filters are active.
+- `rows?: u64` — optional zero-scan row count (omitted when unavailable).
+- In multi-table formats (`sqlite`, `duckdb`, `xlsx`, `hdf5`), table/sheet/group matches are emitted in Pass 1 before scanning per-table columns and cell values, ensuring later entries remain discoverable under `-m` / `--max-count` caps. Excluded when `-c` / `--icolumn` filters are active.
 
 ### `MatchKind::Schema` (`kind: "schema"`)
 - `column: string` — top-level column name (for non-object JSON/JSONL root values, synthesized as `"value"`).
@@ -56,7 +59,7 @@ If opening or parsing a file fails fatally, `begin` is followed directly by a `w
 - `row: u64` — 0-based row index within the file or `table`.
 - `column: string` — top-level column name.
 - `field_path?: string` — omitted at depth `0`; relative nested path inside `column`.
-- `value: string` — matched cell/leaf text (or formatted scalar under `--all-types`).
+- `value: string` — matched cell/leaf text (or formatted scalar under `--all-types`, or decoded UTF-8 bytes under `--binary-as-utf8`).
 - `spans: [{start, end}]` — UTF-8 byte offsets into `value`.
 
 ### `MatchKind::Metadata` (`kind: "metadata"`)
@@ -97,14 +100,17 @@ Across all nested-capable formats (Parquet, Arrow IPC, DuckDB, JSONL, JSON), `fi
 | Single-table files (Parquet, Arrow IPC, CSV/TSV, JSONL/JSON) | `null` | `null` |
 | Flat multi-table (SQLite, Excel `.xlsx`, DuckDB `main` schema) | Bare table or sheet name | `"Artist"`, `"Sheet1"` |
 | Namespaced SQL (DuckDB non-`main` schemas) | `schema.table` | `"analytics.events"` |
-| Intra-file hierarchical containers (reserved for HDF5, Zarr) | Normalized POSIX `/` path, **no leading or trailing `/`** (`\` normalized to `/`) | `"obs"`, `"mod/rna/obs"` |
+| Intra-file hierarchical containers (HDF5; reserved for Zarr) | Normalized POSIX `/` path, **no leading or trailing `/`** (`\` normalized to `/`) | `"obs"`, `"mod/rna/obs"` |
 
 Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({type})`, `  {table}:{row}:{col}: {val}`, and `  {table}:[metadata] {k}: {v}` under `--heading` (and `{display_path}:[{object_type}]:{table}`, `{display_path}:{table}:...` under `--no-heading`, where `{display_path}` is `path` or `path!/member1!/member2`).
 
 ---
 
-## 6. Column Filtering (`-c` / `--column`, `--icolumn`) & `--where`
+## 6. Filtering, Scoping & `--where`
 
+- **`--scope <SCOPE>`** narrows search targets (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated). `--schema-only` (`schema`), `--values-only` (`values`), and `--metadata-only` (`metadata`) are shorthands.
+- **`--all-types`** additionally searches non-text scalar values (numbers, booleans, dates, scalar `VARIANT`).
+- **`--binary-as-utf8`** searches raw binary/BLOB columns as strict UTF-8 text (skipping invalid UTF-8 payloads).
 - **`-c <GLOB>` / `--column <GLOB>`** (case-sensitive) and **`--icolumn <GLOB>`** (case-insensitive) match against `format_column_path(column, field_path)` using `globset` syntax, with **subtree inheritance**:
   - `-c address` matches top-level `address` **and** every nested descendant (`address.city`, `address.zip`, …).
   - `-c address.city` matches only `address.city` (and its subtree if nested), pruning sibling leaves such as `address.raw_html` (using Parquet `ProjectionMask::leaves` and Arrow/DuckDB/JSON pruning).
@@ -138,20 +144,20 @@ Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({ty
 | `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` and `.zst` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
 | `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` and `.zst` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
 | `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); supports `.gz` and `.zst` streams; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
-| *Upcoming (`hdf5`, `zarr`)* | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`) | Format-dependent | Attributes / group metadata | Reserved intra-file hierarchy conventions per §5 and §9 |
+| `hdf5` | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`, `"dataset"`) | No (AnnData/MuData DataFrames, Compound & 1D datasets) | HDF5 attributes (`--metadata-only`) | Pure-Rust reader (`.h5`, `.hdf5`, `.h5ad`, `.h5mu`, `.loom`, NetCDF-4 `.nc`); handles Deflate/LZF chunks and AnnData categorical columns; dense 2D+ matrices skipped by default unless `--all-types` |
 
-Note: `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only.
+*Note:* Future hierarchical formats (e.g., `zarr`) are reserved under the same normalized POSIX `/` `table` convention per §5. `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only.
 
 ---
 
-## 9. Container & Slice Architecture
+## 9. Containers, Archives & Virtual Paths
 
-Archive and intra-file container adapters (such as `.zip`/`.tar`/`mzPeak`, `QPX` bundles, HDF5 `.h5ad`/`.h5mu`, and Zarr) build on the shared container slice and normalization primitives in `src/format/container.rs` and `src/format/parquet.rs`:
+Archive and container handling keeps archive member paths in `SearchEvent.archive_path` (normalized POSIX `/`) and intra-file hierarchy in `Match.table` per §5:
 
-- **Path normalization (`normalize_archive_member` / `normalize_container_table`):** Converts `\` to `/`, strips leading/trailing `/` and `.` segments, and rejects any path containing `..` traversal segments (returning `None`). Normalized archive member names populate `SearchEvent.archive_path` per §2, while intra-file hierarchical dataset/group paths populate `Match.table` per §5.
-- **Zero-extraction `ChunkReader` slices (`ByteRange` + `FileSlice`):** Uncompressed (`Stored`) archive members (e.g., Parquet tables inside `.tar` or `mzPeak`/`.zip` archives) are opened as bounded `[offset, offset + len)` `FileSlice` windows implementing `parquet::file::reader::ChunkReader` and routed through `prepare_parquet_source` / `scan_parquet_row_group` / `search_parquet_reader` (emitting `archive_path: ["spectra_metadata.parquet"]`, `format: "parquet"`, `table: null`). This reuses the full Parquet schema/metadata fast path, `ProjectionMask::leaves` I/O pruning, `--where` evaluation, and multi-row-group parallel fan-out without extracting files to disk.
-- **Compressed (`Deflate` / `Zstd`) member policy:** Compressed archive members cannot be randomly sought in place; archive adapters use bounded streaming or size-capped temp extraction with non-fatal `SearchEvent::Warning` codes (`compressed_archive_skipped` / `member_too_large`) to protect against zip bombs and unbounded memory growth.
-- **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `datapackage.json`, SDRF/JSON sidecars) emit `MatchKind::Metadata` (with `archive_path` identifying the manifest member when inside an archive, and `table: null`), while intra-file schema/metadata/value matches set `table` to the inner table/sheet/group when applicable.
+- **Default uncompressed containers:** `.tar`, `Stored` `.zip`, `.mzpeak` (`mzpeak_index.json` manifest metadata), and `.tacozip` (`COLLECTION.json` manifest metadata) are traversed by default using zero-extraction random-access reads where supported (emitting the inner `format`, e.g. `"parquet"`, and `archive_path`).
+- **Compressed & encrypted archives (`-z` / explicit path):** `Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, and `.7z` (including AES-256 encrypted headers and content) are traversed when `-z` is passed or when targeted directly via an explicit archive path or virtual `archive!/member` path. Extraction is bounded by `--max-archive-member-size` (default `512M`; `0` = unlimited) and `--max-archive-depth` (default `1`), emitting `compressed_archive_skipped`, `member_too_large`, or `archive_depth_exceeded` warnings as applicable.
+- **Member path normalization & safety:** Converts `\` to `/`, strips leading/trailing `/` and `.` segments, rejects any path containing `..` traversal segments, and skips symlinks and non-data ZIP disguises (`.jar`, `.whl`, `.vsix`, `.docx`, `.pptx`, `.apk`, `.epub`, `.xlsx`).
+- **Container metadata conventions:** Container-level manifests (`mzpeak_index.json`, `COLLECTION.json`) emit `MatchKind::Metadata` with `archive_path` identifying the manifest member and `table: null`, while intra-file schema/metadata/value matches set `table` when applicable.
 - **Directory-based bundles (`QPX` folders):** Multi-file directory datasets remain file-centric by default (each `.parquet`/`.h5ad` file keeps its own `path`), preserving `--json` `path` compatibility.
 
 ### Direct Virtual `archive!/member` Path Targeting
@@ -195,4 +201,4 @@ CLI `<PATHS>...` and MCP `paths` accept virtual `archive!/member` paths (and nes
 - **`--count`:**
   - **Human output** (identical under `--heading` and `--no-heading`, no blank lines): `{display_path}:{count}\n` for each target with `stats.total_matches() > 0` (zero-match targets and fatal errors without `end` frames are omitted). Respects `-m <N>` per-file caps.
   - **NDJSON (`--json`):** One `{"type":"count","path":"...","archive_path":[...],"format":"...","count":N,"stats":{"schema_matches":...,"value_matches":...,"metadata_matches":...,"rows_scanned":...,"columns_scanned":...}}` frame per matching target (`archive_path` omitted when empty; `count == stats.total_matches() >= 1`), plus standard `{"type":"warning",...}` frames.
-- **Exit codes:** `0` if any target matched (or `BrokenPipe`), `1` if zero matches, `2` on invalid flags/conflicts or fatal error.
+- **Exit codes:** Follow §1 (`0` if any target matched or clean `BrokenPipe`, `1` if zero matches, `2` on invalid flags/conflicts or fatal error).
