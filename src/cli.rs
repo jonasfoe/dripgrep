@@ -19,7 +19,7 @@ use crate::head::{DEFAULT_HEAD_ROWS, HeadConfig, HeadPrinter, head_paths_cancell
 use crate::matcher::MatcherOptions;
 use crate::mcp::{McpRootPolicy, run_stdio_server_with_policy};
 use crate::model::Format;
-use crate::output::{OutputFormat, Printer};
+use crate::output::{OutputFormat, PrintMode, Printer};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
 
@@ -168,6 +168,23 @@ pub struct Cli {
     /// Emit streaming NDJSON events instead of human-readable output.
     #[arg(long, help_heading = "Output")]
     pub json: bool,
+
+    /// Print only paths of files/archive members with at least one match.
+    #[arg(
+        short = 'l',
+        long = "files-with-matches",
+        help_heading = "Output",
+        conflicts_with_all = ["count", "catalog", "head", "mcp", "type_list"]
+    )]
+    pub files_with_matches: bool,
+
+    /// Print the match count for each matching file/archive member (`<path>:<count>`).
+    #[arg(
+        long = "count",
+        help_heading = "Output",
+        conflicts_with_all = ["files_with_matches", "catalog", "head", "mcp", "type_list"]
+    )]
+    pub count: bool,
 
     /// Print file paths above grouped matches (default when stdout is a terminal).
     #[arg(long, help_heading = "Output", overrides_with = "no_heading")]
@@ -496,6 +513,13 @@ pub fn run() -> ExitCode {
     let color_err = !cli.json && resolve_color(cli.color, stderr.is_terminal());
     let is_catalog = cli.catalog;
     let is_head = cli.head;
+    let print_mode = if cli.files_with_matches {
+        PrintMode::FilesWithMatches
+    } else if cli.count {
+        PrintMode::Count
+    } else {
+        PrintMode::Matches
+    };
 
     if is_head {
         let head_config = match cli.try_into_head_config() {
@@ -548,13 +572,19 @@ pub fn run() -> ExitCode {
         };
     }
 
-    let config = match cli.try_into_config() {
+    let mut config = match cli.try_into_config() {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("dripgrep: {err}");
             return ExitCode::from(2);
         }
     };
+    if print_mode == PrintMode::FilesWithMatches {
+        config.max_count = match config.max_count {
+            Some(0) => Some(0),
+            _ => Some(1),
+        };
+    }
 
     if is_catalog {
         let mut printer =
@@ -601,6 +631,7 @@ pub fn run() -> ExitCode {
     }
 
     let mut printer = Printer::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())
+        .with_mode(print_mode)
         .with_heading(heading)
         .with_color_streams(color_out, color_err);
 

@@ -123,6 +123,10 @@ dripgrep -T csv "berlin" ./testdata
 # Streaming NDJSON output capped at 5 matches per file
 dripgrep --json -m 5 "gmail" ./testdata
 
+# Pipeline summary output: matching paths only (-l) or per-file match counts (--count)
+dripgrep -l "email" ./testdata
+dripgrep --count --where "status:failed" ./testdata
+
 # Also explore compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tar.bz2, .tar.xz, .7z)
 dripgrep -z "email" ./backups
 
@@ -222,6 +226,8 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `--no-heading` | Prefix every match line with its file path (default when piped) |
 | `--color <WHEN>` | Controls ANSI color output (`auto`, `always`/`ansi`, `never`; defaults to `auto` on TTY, honors `NO_COLOR` and `TERM=dumb`, ignored with `--json`) |
 | `--json` | Emit streaming NDJSON events |
+| `-l`, `--files-with-matches` | Print only paths of matching files or archive members (mutually exclusive with `--count`, `--catalog`, `--head`, `--mcp`, `--type-list`; NDJSON emits `type: "file"`) |
+| `--count` | Print `<path>:<count>` for each matching file or archive member (long-only, `-c` stays `--column`; NDJSON emits `type: "count"`) |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
 | `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only |
 | `--all-types` | Also pattern-search non-text scalar values (numbers, booleans, dates, scalar `VARIANT`) |

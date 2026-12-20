@@ -182,3 +182,17 @@ CLI `<PATHS>...` and MCP `paths` accept virtual `archive!/member` paths (and nes
 - **Piped default (`--no-heading`):** Comment header `# {display_path} [{format}, {row_summary}]` (or `# {display_path}:{table} [{obj}, {format}, {row_summary}]`), followed by header + data rows in single-line TSV (`\t`, `\n`, `\r` escaped; `NULL` for nulls; no 60-character truncation).
 - **NDJSON (`--json`):** Emits one `{"type":"head","path":"...","archive_path":[...],"format":"...","tables":[{"name":...,"object_type":...,"total_rows":N,"columns":[...],"columns_truncated":K,"rows":[[...]],"has_more_rows":true|false}]}` line per file (plus standard `{"type":"warning",...}` frames). Optional `archive_path`, `name`, `object_type`, `total_rows`, and `columns_truncated` fields are omitted when absent. SQL/Arrow/JSON nulls serialize as JSON `null`, distinct from `""`.
 - **Format behavior:** Nested values (Parquet/Arrow `Struct`/`List`/`Map`, DuckDB nested types via `CAST(... AS VARCHAR)`, JSONL/JSON objects/arrays) render as compact single-line strings inside their top-level column. Binary/BLOB cells render as `<binary N B>` (or UTF-8 text under `--binary-as-utf8` when valid). HDF5 previews AnnData/MuData DataFrame groups, 1D Compound datasets, and 1D scalar datasets, skipping dense 2D+ matrices.
+
+---
+
+## 12. Pipeline Output Modes (`-l` / `--files-with-matches` & `--count`)
+
+`-l` / `--files-with-matches` and `--count` (long-only; `-c` remains `--column`) provide `ripgrep`-style summary output across `<PATTERN>` and `--where` searches, composing with `--scope`, `--table`, `-c`/`--icolumn`, `-m`/`--max-count`, `-t`/`-T`, `--no-text`, `-z`, `--no-archives`, `archive!/member`, `--color`, `--json`, and `-j`. Both are mutually exclusive with each other and with `--catalog`, `--head`, `--mcp`, and `--type-list`.
+
+- **`-l` / `--files-with-matches`:**
+  - **Human output** (identical under `--heading` and `--no-heading`, no blank lines): `{display_path}\n` for each target with ≥ 1 match. Stops scanning each target after its first match (unless `-m 0` is explicitly set).
+  - **NDJSON (`--json`):** One `{"type":"file","path":"...","archive_path":[...],"format":"..."}` frame per matching target (`archive_path` omitted when empty; `format` omitted if absent), plus standard `{"type":"warning",...}` frames.
+- **`--count`:**
+  - **Human output** (identical under `--heading` and `--no-heading`, no blank lines): `{display_path}:{count}\n` for each target with `stats.total_matches() > 0` (zero-match targets and fatal errors without `end` frames are omitted). Respects `-m <N>` per-file caps.
+  - **NDJSON (`--json`):** One `{"type":"count","path":"...","archive_path":[...],"format":"...","count":N,"stats":{"schema_matches":...,"value_matches":...,"metadata_matches":...,"rows_scanned":...,"columns_scanned":...}}` frame per matching target (`archive_path` omitted when empty; `count == stats.total_matches() >= 1`), plus standard `{"type":"warning",...}` frames.
+- **Exit codes:** `0` if any target matched (or `BrokenPipe`), `1` if zero matches, `2` on invalid flags/conflicts or fatal error.

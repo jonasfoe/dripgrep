@@ -4,7 +4,9 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::model::{MatchKind, MatchSpan, SearchEvent, format_event_path};
+use serde::Serialize;
+
+use crate::model::{FileStats, Format, MatchKind, MatchSpan, SearchEvent, format_event_path};
 
 pub(crate) const ANSI_RESET: &str = "\x1b[0m";
 pub(crate) const ANSI_PATH: &str = "\x1b[35m";
@@ -24,15 +26,53 @@ pub enum OutputFormat {
     Json,
 }
 
+/// Output granularity for [`Printer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrintMode {
+    /// Emit individual match lines or NDJSON match events (default).
+    #[default]
+    Matches,
+    /// Emit only paths of targets with at least one match (`-l` / `--files-with-matches`).
+    FilesWithMatches,
+    /// Emit per-target match counts for targets with at least one match (`--count`).
+    Count,
+}
+
+#[derive(Serialize)]
+struct FileMatchEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    path: &'a Path,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    archive_path: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<Format>,
+}
+
+#[derive(Serialize)]
+struct CountMatchEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    path: &'a Path,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    archive_path: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<Format>,
+    count: u64,
+    stats: FileStats,
+}
+
 /// Formats [`SearchEvent`]s to an output stream (`out`) and optional warning stream (`err`).
 pub struct Printer<W: Write, E: Write> {
     format: OutputFormat,
+    mode: PrintMode,
     out: W,
     err: E,
     heading: bool,
     color_out: bool,
     color_err: bool,
     current_target: Option<(PathBuf, Vec<String>)>,
+    current_format: Option<Format>,
     printed_header: bool,
     any_file_printed: bool,
 }
@@ -41,20 +81,28 @@ impl<W: Write, E: Write> Printer<W, E> {
     /// Create a new printer writing matches to `out` and warnings (in human mode) to `err`.
     ///
     /// Human output defaults to grouped file headings (`heading = true`) without ANSI colors;
-    /// use [`Printer::with_heading`] and [`Printer::with_color`] / [`Printer::with_color_streams`]
-    /// to configure layout and terminal styling.
+    /// use [`Printer::with_heading`], [`Printer::with_mode`], and [`Printer::with_color`] /
+    /// [`Printer::with_color_streams`] to configure layout and terminal styling.
     pub fn new(format: OutputFormat, out: W, err: E) -> Self {
         Self {
             format,
+            mode: PrintMode::Matches,
             out,
             err,
             heading: true,
             color_out: false,
             color_err: false,
             current_target: None,
+            current_format: None,
             printed_header: false,
             any_file_printed: false,
         }
+    }
+
+    /// Set output granularity ([`PrintMode::Matches`], [`PrintMode::FilesWithMatches`], or [`PrintMode::Count`]).
+    pub fn with_mode(mut self, mode: PrintMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// Control whether human output groups matches under a file-path heading (`true`)
@@ -85,12 +133,147 @@ impl<W: Write, E: Write> Printer<W, E> {
 
     /// Emit a single [`SearchEvent`].
     pub fn write_event(&mut self, event: &SearchEvent) -> io::Result<()> {
+        match self.mode {
+            PrintMode::Matches => match self.format {
+                OutputFormat::Json => {
+                    serde_json::to_writer(&mut self.out, event).map_err(io::Error::other)?;
+                    self.out.write_all(b"\n")
+                }
+                OutputFormat::Human => self.write_human(event),
+            },
+            PrintMode::FilesWithMatches => self.write_files_with_matches(event),
+            PrintMode::Count => self.write_count(event),
+        }
+    }
+
+    fn write_warning(&mut self, path: &Path, archive_path: &[String], message: &str, event: &SearchEvent) -> io::Result<()> {
         match self.format {
             OutputFormat::Json => {
                 serde_json::to_writer(&mut self.out, event).map_err(io::Error::other)?;
                 self.out.write_all(b"\n")
             }
-            OutputFormat::Human => self.write_human(event),
+            OutputFormat::Human => {
+                let display_path = format_event_path(path, archive_path);
+                write_styled(&mut self.err, "warning:", ANSI_WARN, self.color_err)?;
+                writeln!(self.err, " {display_path}: {message}")
+            }
+        }
+    }
+
+    fn write_files_with_matches(&mut self, event: &SearchEvent) -> io::Result<()> {
+        match event {
+            SearchEvent::Begin {
+                path,
+                archive_path,
+                format,
+            } => {
+                self.current_target = Some((path.clone(), archive_path.clone()));
+                self.current_format = Some(*format);
+                self.printed_header = false;
+                Ok(())
+            }
+            SearchEvent::Match {
+                path, archive_path, ..
+            } => {
+                let already_printed =
+                    self.printed_header && self.is_current_target(path, archive_path);
+                if already_printed {
+                    return Ok(());
+                }
+                let fmt = if self.is_current_target(path, archive_path) {
+                    self.current_format
+                } else {
+                    None
+                };
+                self.current_target = Some((path.clone(), archive_path.clone()));
+                self.printed_header = true;
+                match self.format {
+                    OutputFormat::Json => {
+                        let ev = FileMatchEvent {
+                            event_type: "file",
+                            path,
+                            archive_path,
+                            format: fmt,
+                        };
+                        serde_json::to_writer(&mut self.out, &ev).map_err(io::Error::other)?;
+                        self.out.write_all(b"\n")
+                    }
+                    OutputFormat::Human => {
+                        let display_path = format_event_path(path, archive_path);
+                        write_styled(&mut self.out, &display_path, ANSI_PATH, self.color_out)?;
+                        writeln!(self.out)
+                    }
+                }
+            }
+            SearchEvent::Warning {
+                path,
+                archive_path,
+                message,
+                ..
+            } => self.write_warning(path, archive_path, message, event),
+            SearchEvent::End { .. } => {
+                self.current_format = None;
+                self.printed_header = false;
+                Ok(())
+            }
+        }
+    }
+
+    fn write_count(&mut self, event: &SearchEvent) -> io::Result<()> {
+        match event {
+            SearchEvent::Begin {
+                path,
+                archive_path,
+                format,
+            } => {
+                self.current_target = Some((path.clone(), archive_path.clone()));
+                self.current_format = Some(*format);
+                self.printed_header = false;
+                Ok(())
+            }
+            SearchEvent::Match { .. } => Ok(()),
+            SearchEvent::Warning {
+                path,
+                archive_path,
+                message,
+                ..
+            } => self.write_warning(path, archive_path, message, event),
+            SearchEvent::End {
+                path,
+                archive_path,
+                stats,
+            } => {
+                let count = stats.total_matches();
+                let fmt = if self.is_current_target(path, archive_path) {
+                    self.current_format
+                } else {
+                    None
+                };
+                self.current_format = None;
+                self.printed_header = false;
+                if count == 0 {
+                    return Ok(());
+                }
+                match self.format {
+                    OutputFormat::Json => {
+                        let ev = CountMatchEvent {
+                            event_type: "count",
+                            path,
+                            archive_path,
+                            format: fmt,
+                            count,
+                            stats: *stats,
+                        };
+                        serde_json::to_writer(&mut self.out, &ev).map_err(io::Error::other)?;
+                        self.out.write_all(b"\n")
+                    }
+                    OutputFormat::Human => {
+                        let display_path = format_event_path(path, archive_path);
+                        write_styled(&mut self.out, &display_path, ANSI_PATH, self.color_out)?;
+                        writeln!(self.out, ":{count}")
+                    }
+                }
+            }
         }
     }
 
@@ -696,5 +879,206 @@ mod tests {
         for line in json_s.lines() {
             let _: serde_json::Value = serde_json::from_str(line).unwrap();
         }
+    }
+
+    #[test]
+    fn files_with_matches_and_count_modes_human_and_json() {
+        let events = vec![
+            SearchEvent::Begin {
+                path: PathBuf::from("empty.csv"),
+                archive_path: Vec::new(),
+                format: Format::Csv,
+            },
+            SearchEvent::End {
+                path: PathBuf::from("empty.csv"),
+                archive_path: Vec::new(),
+                stats: FileStats::default(),
+            },
+            SearchEvent::Begin {
+                path: PathBuf::from("a.zip"),
+                archive_path: vec!["users.parquet".to_owned()],
+                format: Format::Parquet,
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("a.zip"),
+                archive_path: vec!["users.parquet".to_owned()],
+                table: None,
+                kind: MatchKind::Schema {
+                    column: "email".to_owned(),
+                    field_path: None,
+                    data_type: "Utf8".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 5 }],
+                },
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("a.zip"),
+                archive_path: vec!["users.parquet".to_owned()],
+                table: None,
+                kind: MatchKind::Value {
+                    row: 1,
+                    column: "email".to_owned(),
+                    field_path: None,
+                    value: "a@example.com".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 1 }],
+                },
+            },
+            SearchEvent::End {
+                path: PathBuf::from("a.zip"),
+                archive_path: vec!["users.parquet".to_owned()],
+                stats: FileStats {
+                    schema_matches: 1,
+                    value_matches: 1,
+                    metadata_matches: 0,
+                    rows_scanned: 10,
+                    columns_scanned: 2,
+                    rows_total: None,
+                },
+            },
+            SearchEvent::Begin {
+                path: PathBuf::from("broken.parquet"),
+                archive_path: Vec::new(),
+                format: Format::Parquet,
+            },
+            SearchEvent::Warning {
+                path: PathBuf::from("broken.parquet"),
+                archive_path: Vec::new(),
+                code: Some(WarningCode::Corrupt),
+                message: "bad file".to_owned(),
+            },
+            SearchEvent::Begin {
+                path: PathBuf::from("notes.csv"),
+                archive_path: Vec::new(),
+                format: Format::Csv,
+            },
+            SearchEvent::Match {
+                path: PathBuf::from("notes.csv"),
+                archive_path: Vec::new(),
+                table: None,
+                kind: MatchKind::Value {
+                    row: 0,
+                    column: "body".to_owned(),
+                    field_path: None,
+                    value: "hi".to_owned(),
+                    spans: vec![MatchSpan { start: 0, end: 2 }],
+                },
+            },
+            SearchEvent::End {
+                path: PathBuf::from("notes.csv"),
+                archive_path: Vec::new(),
+                stats: FileStats {
+                    schema_matches: 0,
+                    value_matches: 1,
+                    metadata_matches: 0,
+                    rows_scanned: 1,
+                    columns_scanned: 1,
+                    rows_total: None,
+                },
+            },
+        ];
+
+        // -l human (heading=true and heading=false produce identical lines)
+        for heading in [true, false] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut printer = Printer::new(OutputFormat::Human, &mut out, &mut err)
+                .with_mode(PrintMode::FilesWithMatches)
+                .with_heading(heading);
+            for ev in &events {
+                printer.write_event(ev).unwrap();
+            }
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "a.zip!/users.parquet\nnotes.csv\n"
+            );
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                "warning: broken.parquet: bad file\n"
+            );
+        }
+
+        // -l human with color
+        let mut l_col_out = Vec::new();
+        let mut l_col_err = Vec::new();
+        let mut l_col = Printer::new(OutputFormat::Human, &mut l_col_out, &mut l_col_err)
+            .with_mode(PrintMode::FilesWithMatches)
+            .with_color(true);
+        for ev in &events {
+            l_col.write_event(ev).unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(l_col_out).unwrap(),
+            format!("{ANSI_PATH}a.zip!/users.parquet{ANSI_RESET}\n{ANSI_PATH}notes.csv{ANSI_RESET}\n")
+        );
+
+        // -l json (omits empty archive_path, ignores color)
+        let mut l_json_out = Vec::new();
+        let mut l_json_err = Vec::new();
+        let mut l_json = Printer::new(OutputFormat::Json, &mut l_json_out, &mut l_json_err)
+            .with_mode(PrintMode::FilesWithMatches)
+            .with_color(true);
+        for ev in &events {
+            l_json.write_event(ev).unwrap();
+        }
+        let l_json_s = String::from_utf8(l_json_out).unwrap();
+        assert!(!l_json_s.contains('\x1b'));
+        let l_lines: Vec<serde_json::Value> = l_json_s
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(l_lines.len(), 3);
+        assert_eq!(l_lines[0]["type"], "file");
+        assert_eq!(l_lines[0]["archive_path"], serde_json::json!(["users.parquet"]));
+        assert_eq!(l_lines[0]["format"], "parquet");
+        assert_eq!(l_lines[1]["type"], "warning");
+        assert_eq!(l_lines[2]["type"], "file");
+        assert!(l_lines[2].get("archive_path").is_none());
+        assert_eq!(l_lines[2]["format"], "csv");
+
+        // --count human (heading=true and heading=false produce identical lines)
+        for heading in [true, false] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut printer = Printer::new(OutputFormat::Human, &mut out, &mut err)
+                .with_mode(PrintMode::Count)
+                .with_heading(heading);
+            for ev in &events {
+                printer.write_event(ev).unwrap();
+            }
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "a.zip!/users.parquet:2\nnotes.csv:1\n"
+            );
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                "warning: broken.parquet: bad file\n"
+            );
+        }
+
+        // --count json
+        let mut c_json_out = Vec::new();
+        let mut c_json_err = Vec::new();
+        let mut c_json = Printer::new(OutputFormat::Json, &mut c_json_out, &mut c_json_err)
+            .with_mode(PrintMode::Count)
+            .with_color(true);
+        for ev in &events {
+            c_json.write_event(ev).unwrap();
+        }
+        let c_json_s = String::from_utf8(c_json_out).unwrap();
+        assert!(!c_json_s.contains('\x1b'));
+        let c_lines: Vec<serde_json::Value> = c_json_s
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(c_lines.len(), 3);
+        assert_eq!(c_lines[0]["type"], "count");
+        assert_eq!(c_lines[0]["count"], 2);
+        assert_eq!(c_lines[0]["stats"]["schema_matches"], 1);
+        assert_eq!(c_lines[0]["stats"]["value_matches"], 1);
+        assert_eq!(c_lines[0]["format"], "parquet");
+        assert_eq!(c_lines[1]["type"], "warning");
+        assert_eq!(c_lines[2]["type"], "count");
+        assert_eq!(c_lines[2]["count"], 1);
+        assert!(c_lines[2].get("archive_path").is_none());
+        assert_eq!(c_lines[2]["format"], "csv");
     }
 }

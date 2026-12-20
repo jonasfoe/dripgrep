@@ -1074,3 +1074,176 @@ fn two_pass_table_first_schema_ordering_under_max_count_and_scope_flag() {
     assert_eq!(conflict_cli.status.code(), Some(2));
 }
 
+#[test]
+fn cli_files_with_matches_and_count_modes_and_conflicts() {
+    let dir = tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_dripgrep");
+
+    let csv_hit = dir.path().join("alpha.csv");
+    fs::write(&csv_hit, "status,msg\nfailed,err1\nfailed,err2\nok,fine\n").unwrap();
+    let csv_miss = dir.path().join("beta.csv");
+    fs::write(&csv_miss, "status,msg\nok,good\n").unwrap();
+    let zip_path = dir.path().join("bundle.zip");
+    fs::write(
+        &zip_path,
+        build_stored_zip(&[("inner.csv", b"status,msg\nfailed,z1\nfailed,z2\n")]),
+    )
+    .unwrap();
+    let corrupt_pq = dir.path().join("broken.parquet");
+    fs::write(&corrupt_pq, b"not parquet").unwrap();
+
+    // 1. -l / --files-with-matches (heading & no-heading invariant, exit 0)
+    for flag in ["-l", "--files-with-matches"] {
+        for layout in ["--heading", "--no-heading"] {
+            let out = Command::new(bin)
+                .args([flag, layout, "--color", "never", "failed", dir.path().to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0));
+            let mut lines: Vec<String> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            assert_eq!(
+                lines,
+                vec![
+                    csv_hit.display().to_string(),
+                    format!("{}!/inner.csv", zip_path.display()),
+                ]
+            );
+        }
+    }
+
+    // -l with --color always emits ANSI, --color never does not
+    let l_color = Command::new(bin)
+        .args(["-l", "--color", "always", "failed", csv_hit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(l_color.stdout).unwrap().contains("\x1b["));
+
+    // -l with no match exits 1, and -l -m 0 exits 1
+    let l_miss = Command::new(bin)
+        .args(["-l", "definitely_absent_token", csv_hit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(l_miss.status.code(), Some(1));
+    assert!(l_miss.stdout.is_empty());
+
+    let l_zero = Command::new(bin)
+        .args(["-l", "-m", "0", "failed", csv_hit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(l_zero.status.code(), Some(1));
+
+    // -l --json emits type: "file" and warnings, no ANSI
+    let l_json = Command::new(bin)
+        .args(["-l", "--json", "--color", "always", "failed", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(l_json.status.code(), Some(0));
+    let l_json_str = String::from_utf8(l_json.stdout).unwrap();
+    assert!(!l_json_str.contains('\x1b'));
+    let l_events: Vec<Value> = l_json_str
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        l_events.iter().filter(|e| e["type"] == "file").count(),
+        2
+    );
+    assert!(l_events.iter().any(|e| e["type"] == "warning"));
+
+    // 2. --count across pattern, --where, -m cap, --heading/--no-heading, and archives
+    for layout in ["--heading", "--no-heading"] {
+        let out = Command::new(bin)
+            .args(["--count", layout, "--color", "never", "failed", dir.path().to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let mut lines: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                format!("{}:2", csv_hit.display()),
+                format!("{}!/inner.csv:2", zip_path.display()),
+            ]
+        );
+    }
+
+    // --count respects -m cap and composes with --where and --scope
+    let c_cap = Command::new(bin)
+        .args(["--count", "-m", "1", "failed", csv_hit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(c_cap.stdout).unwrap(),
+        format!("{}:1\n", csv_hit.display())
+    );
+
+    let c_where = Command::new(bin)
+        .args(["--count", "--where", "status:failed", csv_hit.to_str().unwrap(), csv_miss.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(c_where.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(c_where.stdout).unwrap(),
+        format!("{}:2\n", csv_hit.display())
+    );
+
+    let c_scope = Command::new(bin)
+        .args(["--count", "--scope", "schema", "status", csv_hit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(c_scope.stdout).unwrap(),
+        format!("{}:1\n", csv_hit.display())
+    );
+
+    // --count --json emits type: "count" with stats and warning
+    let c_json = Command::new(bin)
+        .args(["--count", "--json", "failed", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(c_json.status.code(), Some(0));
+    let c_events: Vec<Value> = String::from_utf8(c_json.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let count_evs: Vec<&Value> = c_events.iter().filter(|e| e["type"] == "count").collect();
+    assert_eq!(count_evs.len(), 2);
+    for ev in count_evs {
+        assert_eq!(ev["count"], 2);
+        assert_eq!(ev["stats"]["value_matches"], 2);
+    }
+    assert!(c_events.iter().any(|e| e["type"] == "warning"));
+
+    // --count with no matches exits 1
+    let c_miss = Command::new(bin)
+        .args(["--count", "definitely_absent_token", csv_hit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(c_miss.status.code(), Some(1));
+
+    // 3. Conflicting flag combinations exit 2
+    for args in [
+        vec!["-l", "--count", "failed", "."],
+        vec!["-l", "--catalog", "."],
+        vec!["-l", "--head", "."],
+        vec!["--count", "--catalog", "."],
+        vec!["--count", "--head", "."],
+        vec!["-l", "--mcp"],
+        vec!["--count", "--mcp"],
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+    }
+}
+
