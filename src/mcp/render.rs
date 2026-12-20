@@ -490,6 +490,124 @@ pub(super) fn render_search_response(
     out.trim_end().to_owned()
 }
 
+pub(super) fn render_files_response(
+    mut files: Vec<String>,
+    max_total: usize,
+    truncated_by_count: bool,
+    max_bytes: usize,
+    warnings: &[String],
+    total_warnings: usize,
+    has_table_filter: bool,
+) -> String {
+    files.sort();
+    files.dedup();
+
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut truncated_reason: Option<String> = None;
+
+    for path in files {
+        let mut line = path;
+        line.push('\n');
+        if !out.is_empty() && out.len() + line.len() > max_bytes {
+            truncated_reason = Some(format!(
+                "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
+            ));
+            break;
+        }
+        if out.is_empty() && line.len() > max_bytes {
+            out.push_str(&truncate_bytes_utf8(&line, max_bytes, false));
+            emitted = 1;
+            truncated_reason = Some(format!(
+                "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
+            ));
+            break;
+        }
+        out.push_str(&line);
+        emitted += 1;
+    }
+
+    if truncated_reason.is_none() && truncated_by_count {
+        truncated_reason = Some(format!(
+            "[truncated at {max_total} files; narrow with paths, columns, or types]"
+        ));
+    }
+
+    if emitted == 0 {
+        out.push_str("No matches found.");
+        if has_table_filter {
+            out.push_str(TABLE_FILTER_EMPTY_HINT);
+        }
+    }
+    if let Some(reason) = truncated_reason {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&reason);
+        out.push('\n');
+    }
+    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.trim_end().to_owned()
+}
+
+pub(super) fn render_count_response(
+    mut counts: Vec<(String, u64)>,
+    max_total: usize,
+    truncated_by_count: bool,
+    max_bytes: usize,
+    warnings: &[String],
+    total_warnings: usize,
+    has_table_filter: bool,
+) -> String {
+    counts.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut truncated_reason: Option<String> = None;
+
+    for (path, count) in counts {
+        let line = format!("{path}: {count}\n");
+        if !out.is_empty() && out.len() + line.len() > max_bytes {
+            truncated_reason = Some(format!(
+                "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
+            ));
+            break;
+        }
+        if out.is_empty() && line.len() > max_bytes {
+            out.push_str(&truncate_bytes_utf8(&line, max_bytes, false));
+            emitted = 1;
+            truncated_reason = Some(format!(
+                "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
+            ));
+            break;
+        }
+        out.push_str(&line);
+        emitted += 1;
+    }
+
+    if truncated_reason.is_none() && truncated_by_count {
+        truncated_reason = Some(format!(
+            "[truncated at {max_total} files; narrow with paths, columns, or types]"
+        ));
+    }
+
+    if emitted == 0 {
+        out.push_str("No matches found.");
+        if has_table_filter {
+            out.push_str(TABLE_FILTER_EMPTY_HINT);
+        }
+    }
+    if let Some(reason) = truncated_reason {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&reason);
+        out.push('\n');
+    }
+    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.trim_end().to_owned()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -810,5 +928,65 @@ z.csv (first 2+ rows; +2 more cols)
         let search_hint = render_search_response(vec![], 200, false, 64 * 1024, &[], 0, true);
         assert!(search_hint.starts_with("No matches found."));
         assert!(search_hint.contains("multi-table containers"));
+    }
+
+    #[test]
+    fn render_files_and_count_sort_truncate_and_warn() {
+        use super::{render_count_response, render_files_response};
+
+        let files = vec![
+            "z.csv".to_owned(),
+            "a.zip!/inner.parquet".to_owned(),
+            "z.csv".to_owned(),
+        ];
+        let rendered_files = render_files_response(
+            files.clone(),
+            10,
+            false,
+            64 * 1024,
+            &["bad.parquet: corrupt".to_owned()],
+            1,
+            false,
+        );
+        assert_eq!(
+            rendered_files,
+            "a.zip!/inner.parquet\nz.csv\n\nWarnings:\n- bad.parquet: corrupt"
+        );
+
+        let files_trunc = render_files_response(files, 10, false, 22, &[], 0, false);
+        assert!(files_trunc.starts_with("a.zip!/inner.parquet\n"));
+        assert!(!files_trunc.contains("z.csv"));
+        assert!(files_trunc.contains("[truncated at 22 bytes after 1 files;"));
+
+        let files_empty_hint = render_files_response(vec![], 10, false, 64 * 1024, &[], 0, true);
+        assert!(files_empty_hint.starts_with("No matches found."));
+        assert!(files_empty_hint.contains("multi-table containers"));
+
+        let counts = vec![
+            ("z.csv".to_owned(), 3),
+            ("a.zip!/inner.parquet".to_owned(), 42),
+        ];
+        let rendered_counts = render_count_response(
+            counts.clone(),
+            10,
+            false,
+            64 * 1024,
+            &["bad.parquet: corrupt".to_owned()],
+            1,
+            false,
+        );
+        assert_eq!(
+            rendered_counts,
+            "a.zip!/inner.parquet: 42\nz.csv: 3\n\nWarnings:\n- bad.parquet: corrupt"
+        );
+
+        let counts_trunc = render_count_response(counts, 10, false, 26, &[], 0, false);
+        assert!(counts_trunc.starts_with("a.zip!/inner.parquet: 42\n"));
+        assert!(!counts_trunc.contains("z.csv"));
+        assert!(counts_trunc.contains("[truncated at 26 bytes after 1 files;"));
+
+        let counts_empty_hint = render_count_response(vec![], 10, false, 64 * 1024, &[], 0, true);
+        assert!(counts_empty_hint.starts_with("No matches found."));
+        assert!(counts_empty_hint.contains("multi-table containers"));
     }
 }

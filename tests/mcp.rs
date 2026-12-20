@@ -1080,3 +1080,122 @@ fn mcp_virtual_archive_member_paths_and_confinement() {
         assert!(t.contains("outside allowed MCP workspace root"), "symlink: {t}");
     }
 }
+
+#[test]
+fn mcp_output_mode_files_and_count_and_instructions() {
+    let ws = tempdir().expect("workspace tempdir");
+
+    // Create a CSV with > 25 matches (30 rows) so we verify count mode ignores the default 25-per-file cap.
+    let mut big_csv = String::from("status,id\n");
+    for i in 0..30 {
+        big_csv.push_str(&format!("failed,{i}\n"));
+    }
+    fs::write(ws.path().join("many.csv"), big_csv).unwrap();
+    fs::write(ws.path().join("miss.csv"), "status,id\nok,1\n").unwrap();
+    fs::write(ws.path().join("broken.parquet"), b"not parquet").unwrap();
+    fs::write(
+        ws.path().join("pack.zip"),
+        build_stored_zip(&[("inner.csv", b"status,id\nfailed,1\nfailed,2\n")]),
+    )
+    .unwrap();
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+        })
+        .to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": { "pattern": "failed", "output_mode": "files" }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "where",
+                "arguments": { "clauses": ["status:failed"], "output_mode": "files", "max_total_matches": 1 }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": { "pattern": "failed", "output_mode": "count" }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "where",
+                "arguments": {
+                    "clauses": ["status:failed"],
+                    "output_mode": "count",
+                    "max_matches_per_file": 10
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": { "pattern": "failed", "output_mode": "bogus" }
+            }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+
+    // 1. initialize instructions mention archive!/member and output_mode
+    let instr = resps[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains("archive!/member"), "instructions missing archive!/member: {instr}");
+    assert!(instr.contains("output_mode"), "instructions missing output_mode: {instr}");
+
+    // 2. tools/list exposes output_mode enum on search and where
+    let tools = resps[1]["result"]["tools"].as_array().unwrap();
+    for name in ["search", "where"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let mode_enum = tool["inputSchema"]["properties"]["output_mode"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(mode_enum, &vec![json!("matches"), json!("files"), json!("count")]);
+    }
+
+    // 3. search output_mode: "files" returns sorted relative paths + archive!/member, omits miss.csv, includes warning
+    assert_eq!(resps[2]["result"]["isError"], false);
+    let files_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(files_txt.starts_with("many.csv\npack.zip!/inner.csv\n"));
+    assert!(!files_txt.contains("miss.csv"));
+    assert!(files_txt.contains("Warnings:"));
+    assert!(files_txt.contains("broken.parquet"));
+
+    // 4. where output_mode: "files" honors max_total_matches
+    assert_eq!(resps[3]["result"]["isError"], false);
+    let files_trunc = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(files_trunc.contains("[truncated at 1 files;"), "trunc: {files_trunc}");
+
+    // 5. search output_mode: "count" reports full uncapped count (30 > 25) and archive count (2)
+    assert_eq!(resps[4]["result"]["isError"], false);
+    let count_txt = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(count_txt.starts_with("many.csv: 30\npack.zip!/inner.csv: 2\n"), "count: {count_txt}");
+    assert!(!count_txt.contains("miss.csv"));
+    assert!(count_txt.contains("broken.parquet"));
+
+    // 6. where output_mode: "count" honors explicit max_matches_per_file cap
+    assert_eq!(resps[5]["result"]["isError"], false);
+    let count_cap = resps[5]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(count_cap.starts_with("many.csv: 10\npack.zip!/inner.csv: 2\n"), "cap: {count_cap}");
+
+    // 7. invalid output_mode returns clear tool error
+    assert_eq!(resps[6]["result"]["isError"], true);
+    let err_txt = resps[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_txt.contains("invalid output_mode"), "err: {err_txt}");
+}

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Pipeline output flags (`-l` / `--files-with-matches` & `--count`):** Added `ripgrep`-style matching-file listing (`-l` / `--files-with-matches`, stopping after each file's first match) and per-file match counts (`--count`, long-only since `-c` remains `--column`) across human output (heading-invariant), streaming NDJSON (`type: "file"` and `type: "count"`), archives, and `--where` searches.
+- **Pipeline output flags (`-l` / `--files-with-matches` & `--count`) & MCP `output_mode`:** Added `ripgrep`-style matching-file listing (`-l` / `--files-with-matches`, stopping after each file's first match) and per-file match counts (`--count`, long-only since `-c` remains `--column`) across human output (heading-invariant), streaming NDJSON (`type: "file"` and `type: "count"`), archives, and `--where` searches, plus `output_mode: "matches" | "files" | "count"` on the MCP `search` and `where` tools.
 - **Direct `archive!/member` path targeting (CLI & MCP):** Pass virtual `archive!/member` (and nested `outer!/inner!/member`) paths directly in CLI `<PATHS>...` and MCP `paths` across `search`, `--where`, `--catalog`, and `--head` to inspect a single member without scanning sibling entries or passing `-z`. Checks real paths on disk first before splitting right-to-left on `!/`, rejects empty or `..` traversal segments, and verifies outer archive confinement against MCP workspace roots.
 
 ## [0.6.0] - 2026-12-20

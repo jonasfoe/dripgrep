@@ -1,5 +1,6 @@
 //! MCP tool definitions, argument parsing, and confined execution handlers.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use crate::walk::WalkOptions;
 
 use super::render::{
     CollectedMatch, MAX_CELL_CHARS, MAX_OUTPUT_BYTES, MAX_WARNINGS_COLLECTED,
-    estimate_catalog_entry_bytes, render_catalog_response, render_head_response,
-    render_search_response, truncate_chars,
+    estimate_catalog_entry_bytes, render_catalog_response, render_count_response,
+    render_files_response, render_head_response, render_search_response, truncate_chars,
 };
 use super::{json_error, json_result, relativize_path, resolve_confined_paths, tool_error};
 
@@ -43,8 +44,8 @@ Reach for these tools the same way you use `rg`/grep in a codebase — before wr
 Workflow:\n\
 1. Start with `catalog` to map files, tables/sheets, sizes, cheap row counts, and column names/types without scanning row data.\n\
 2. Use `head` to preview the first few rows (TSV, default 5) of a file or table to inspect value formats, prefixes, and sample data.\n\
-3. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits.\n\
-Defaults: `.gitignore` is NOT respected by default; plain `.json` is off by default (pass `types: [\"json\"]`); compressed archives require `search_zip: true`; numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`.\n\
+3. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits. On large folders, use `output_mode: \"files\"` (matching paths only, stops after first hit) or `output_mode: \"count\"` (per-file match counts).\n\
+Defaults: `.gitignore` is NOT respected by default; plain `.json` is off by default (pass `types: [\"json\"]`); compressed archives require `search_zip: true` unless you pass a virtual `archive!/member` (or `outer!/inner!/member`) path directly in `paths` (which targets only that member without scanning siblings); numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`.\n\
 Keep outputs focused with `paths`, `tables`, `columns`, `types`, `tables_only`, and small limits.";
 
 
@@ -302,6 +303,11 @@ pub(super) fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "description": "Maximum nested field depth (0 = top-level only; default 64)."
+                    },
+                    "output_mode": {
+                        "type": "string",
+                        "enum": ["matches", "files", "count"],
+                        "description": "Output mode: 'matches' (default, grouped row-merged hits), 'files' (matching paths only, stops after first hit per file), or 'count' (per-file match counts)."
                     }
                 },
                 "required": ["pattern"]
@@ -381,6 +387,11 @@ pub(super) fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "description": "Maximum nested field depth (0 = top-level only; default 64)."
+                    },
+                    "output_mode": {
+                        "type": "string",
+                        "enum": ["matches", "files", "count"],
+                        "description": "Output mode: 'matches' (default, grouped row-merged hits), 'files' (matching paths only, stops after first hit per file), or 'count' (per-file match counts)."
                     }
                 },
                 "required": ["clauses"]
@@ -691,6 +702,28 @@ fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
 }
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpSearchOutputMode {
+    Matches,
+    Files,
+    Count,
+}
+
+fn parse_output_mode(args: &Value) -> Result<McpSearchOutputMode, String> {
+    match args.get("output_mode") {
+        None | Some(Value::Null) => Ok(McpSearchOutputMode::Matches),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "matches" => Ok(McpSearchOutputMode::Matches),
+            "files" => Ok(McpSearchOutputMode::Files),
+            "count" => Ok(McpSearchOutputMode::Count),
+            other => Err(format!(
+                "invalid output_mode '{other}' (expected 'matches', 'files', or 'count')"
+            )),
+        },
+        Some(_) => Err("'output_mode' must be a string ('matches', 'files', or 'count')".to_owned()),
+    }
+}
+
 fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let pattern = args
         .get("pattern")
@@ -703,9 +736,16 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let walk = build_walk_options(args)?;
     let tables = get_string_array(args, "tables")?;
     let icolumns = get_string_array(args, "columns")?;
-    let max_per_file = get_u64(args, "max_matches_per_file")?
-        .map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT))
-        .unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE);
+    let output_mode = parse_output_mode(args)?;
+    let explicit_max_per_file =
+        get_u64(args, "max_matches_per_file")?.map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT));
+    let max_count = match output_mode {
+        McpSearchOutputMode::Matches => {
+            Some(explicit_max_per_file.unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE))
+        }
+        McpSearchOutputMode::Files => Some(1),
+        McpSearchOutputMode::Count => explicit_max_per_file,
+    };
     let max_total = get_u64(args, "max_total_matches")?
         .map(|n| (n as usize).clamp(1, MAX_TOTAL_MATCHES_LIMIT))
         .unwrap_or(DEFAULT_MAX_TOTAL_MATCHES);
@@ -727,7 +767,7 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         tables,
         all_types: get_bool(args, "all_types")?,
         binary_as_utf8: get_bool(args, "binary_as_utf8")?,
-        max_count: Some(max_per_file),
+        max_count,
         max_field_depth,
         max_archive_member_size: None,
         max_archive_depth: None,
@@ -735,7 +775,7 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         passwords: no_env_passwords(),
     };
 
-    run_search_tool(roots, &cfg, max_total)
+    run_search_tool(roots, &cfg, max_total, output_mode)
 }
 
 fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
@@ -747,9 +787,16 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let paths = resolve_confined_paths(roots, &raw_paths)?;
     let walk = build_walk_options(args)?;
     let tables = get_string_array(args, "tables")?;
-    let max_per_file = get_u64(args, "max_matches_per_file")?
-        .map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT))
-        .unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE);
+    let output_mode = parse_output_mode(args)?;
+    let explicit_max_per_file =
+        get_u64(args, "max_matches_per_file")?.map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT));
+    let max_count = match output_mode {
+        McpSearchOutputMode::Matches => {
+            Some(explicit_max_per_file.unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE))
+        }
+        McpSearchOutputMode::Files => Some(1),
+        McpSearchOutputMode::Count => explicit_max_per_file,
+    };
     let max_total = get_u64(args, "max_total_matches")?
         .map(|n| (n as usize).clamp(1, MAX_TOTAL_MATCHES_LIMIT))
         .unwrap_or(DEFAULT_MAX_TOTAL_MATCHES);
@@ -771,7 +818,7 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         tables,
         all_types: false,
         binary_as_utf8: get_bool(args, "binary_as_utf8")?,
-        max_count: Some(max_per_file),
+        max_count,
         max_field_depth,
         max_archive_member_size: None,
         max_archive_depth: None,
@@ -779,14 +826,22 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         passwords: no_env_passwords(),
     };
 
-    run_search_tool(roots, &cfg, max_total)
+    run_search_tool(roots, &cfg, max_total, output_mode)
 }
 
 
-fn run_search_tool(roots: &[PathBuf], cfg: &SearchConfig, max_total: usize) -> Result<String, String> {
+fn run_search_tool(
+    roots: &[PathBuf],
+    cfg: &SearchConfig,
+    max_total: usize,
+    output_mode: McpSearchOutputMode,
+) -> Result<String, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut matches = Vec::new();
     let mut next_seq = 0usize;
+    let mut seen_files = HashSet::new();
+    let mut files = Vec::new();
+    let mut counts = Vec::new();
     let mut warnings = Vec::new();
     let mut total_warnings = 0usize;
     let mut truncated_by_count = false;
@@ -798,22 +853,38 @@ fn run_search_tool(roots: &[PathBuf], cfg: &SearchConfig, max_total: usize) -> R
             table,
             mut kind,
         } => {
-            if matches.len() >= max_total {
-                truncated_by_count = true;
-                return ControlFlow::Break(());
+            match output_mode {
+                McpSearchOutputMode::Matches => {
+                    if matches.len() >= max_total {
+                        truncated_by_count = true;
+                        return ControlFlow::Break(());
+                    }
+                    if let MatchKind::Value { value, .. } = &mut kind {
+                        *value = truncate_chars(value, MAX_CELL_CHARS);
+                    }
+                    let rel = relativize_path(roots, &path);
+                    let display_path = format_event_path(&rel, &archive_path);
+                    matches.push(CollectedMatch {
+                        seq: next_seq,
+                        display_path,
+                        table,
+                        kind,
+                    });
+                    next_seq += 1;
+                }
+                McpSearchOutputMode::Files => {
+                    let rel = relativize_path(roots, &path);
+                    let display_path = format_event_path(&rel, &archive_path);
+                    if seen_files.insert(display_path.clone()) {
+                        if files.len() >= max_total {
+                            truncated_by_count = true;
+                            return ControlFlow::Break(());
+                        }
+                        files.push(display_path);
+                    }
+                }
+                McpSearchOutputMode::Count => {}
             }
-            if let MatchKind::Value { value, .. } = &mut kind {
-                *value = truncate_chars(value, MAX_CELL_CHARS);
-            }
-            let rel = relativize_path(roots, &path);
-            let display_path = format_event_path(&rel, &archive_path);
-            matches.push(CollectedMatch {
-                seq: next_seq,
-                display_path,
-                table,
-                kind,
-            });
-            next_seq += 1;
             ControlFlow::Continue(())
         }
         SearchEvent::Warning {
@@ -832,18 +903,56 @@ fn run_search_tool(roots: &[PathBuf], cfg: &SearchConfig, max_total: usize) -> R
             }
             ControlFlow::Continue(())
         }
-        SearchEvent::Begin { .. } | SearchEvent::End { .. } => ControlFlow::Continue(()),
+        SearchEvent::End {
+            path,
+            archive_path,
+            stats,
+        } => {
+            if output_mode == McpSearchOutputMode::Count {
+                let c = stats.total_matches();
+                if c > 0 {
+                    if counts.len() >= max_total {
+                        truncated_by_count = true;
+                        return ControlFlow::Break(());
+                    }
+                    let rel = relativize_path(roots, &path);
+                    counts.push((format_event_path(&rel, &archive_path), c));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        SearchEvent::Begin { .. } => ControlFlow::Continue(()),
     })
     .map_err(|e| e.to_string())?;
 
-    Ok(render_search_response(
-        matches,
-        max_total,
-        truncated_by_count,
-        MAX_OUTPUT_BYTES,
-        &warnings,
-        total_warnings,
-        !cfg.tables.is_empty(),
-    ))
+    Ok(match output_mode {
+        McpSearchOutputMode::Matches => render_search_response(
+            matches,
+            max_total,
+            truncated_by_count,
+            MAX_OUTPUT_BYTES,
+            &warnings,
+            total_warnings,
+            !cfg.tables.is_empty(),
+        ),
+        McpSearchOutputMode::Files => render_files_response(
+            files,
+            max_total,
+            truncated_by_count,
+            MAX_OUTPUT_BYTES,
+            &warnings,
+            total_warnings,
+            !cfg.tables.is_empty(),
+        ),
+        McpSearchOutputMode::Count => render_count_response(
+            counts,
+            max_total,
+            truncated_by_count,
+            MAX_OUTPUT_BYTES,
+            &warnings,
+            total_warnings,
+            !cfg.tables.is_empty(),
+        ),
+    })
 }
 
