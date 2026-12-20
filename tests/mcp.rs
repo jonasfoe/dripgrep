@@ -200,10 +200,13 @@ fn mcp_catalog_search_where_and_confinement() {
     // 1. catalog
     assert_eq!(resps[0]["result"]["isError"], false);
     let cat_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(cat_text.contains("users.parquet:[parquet,"));
-    assert!(cat_text.contains("4 rows]:"));
+    let notes_pos = cat_text.find("notes.csv [csv,").unwrap();
+    let sqlite_pos = cat_text.find("store.sqlite [sqlite,").unwrap();
+    let parquet_pos = cat_text.find("users.parquet [parquet,").unwrap();
+    assert!(notes_pos < sqlite_pos && sqlite_pos < parquet_pos);
+    assert!(cat_text.contains("4 rows]"));
     assert!(cat_text.contains("... (+4 more)"));
-    assert!(cat_text.contains("store.sqlite:orders:[table, sqlite,"));
+    assert!(cat_text.contains("  [table] orders:"));
     assert!(cat_text.contains("Warnings:"));
     assert!(cat_text.contains("broken.parquet"));
     // Relative paths only (no absolute tempdir path leaked in normal entries)
@@ -212,15 +215,16 @@ fn mcp_catalog_search_where_and_confinement() {
     // 2. search truncates long cell values
     assert_eq!(resps[1]["result"]["isError"], false);
     let search_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(search_text.contains("notes.csv:1:body: findme"));
+    assert!(search_text.contains("notes.csv\n  row 1: body=findme"));
     assert!(search_text.contains('…'));
     assert!(search_text.len() < 600);
 
     // 3. where
     assert_eq!(resps[2]["result"]["isError"], false);
     let where_text = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(where_text.contains("store.sqlite:orders:0:user_id: 101"));
-    assert!(where_text.contains("store.sqlite:orders:0:status: failed"));
+    assert!(where_text.starts_with(
+        "store.sqlite\n  orders:\n    row 0: user_id=101 | status=failed"
+    ));
 
     // 4. absolute outside path rejected
     assert_eq!(resps[3]["result"]["isError"], true);
@@ -302,8 +306,98 @@ fn mcp_cli_subprocess_smoke_test() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "dripgrep");
     let text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("users.parquet:[parquet,"));
+    assert!(text.contains("users.parquet [parquet,"));
     assert!(!text.contains("email (Utf8)"));
+}
+
+#[test]
+fn mcp_output_is_sorted_grouped_and_row_merged() {
+    let ws = tempdir().expect("workspace tempdir");
+
+    fs::write(
+        ws.path().join("z_events.csv"),
+        "event,status\nlogin,ok\ncheckout,failed\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("a_alerts.csv"),
+        "code,msg\nE1,status check failed\n",
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(ws.path().join("m_app.sqlite")).expect("open sqlite");
+    conn.execute_batch(
+        "CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, status TEXT, note TEXT);
+         INSERT INTO payments VALUES (1, 'failed', 'status failed on retry');
+         CREATE TABLE refunds (refund_id INTEGER PRIMARY KEY, status TEXT, note TEXT);
+         INSERT INTO refunds VALUES (9, 'failed', 'ok');",
+    )
+    .expect("seed sqlite");
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "status|failed|payments" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "where", "arguments": { "clauses": ["status:failed", "note:*retry*"] } }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+
+    // catalog is sorted by path and groups multi-table sqlite under one header
+    let cat = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let a_pos = cat.find("a_alerts.csv [csv,").unwrap();
+    let m_pos = cat.find("m_app.sqlite [sqlite,").unwrap();
+    let z_pos = cat.find("z_events.csv [csv,").unwrap();
+    assert!(a_pos < m_pos && m_pos < z_pos);
+    assert_eq!(cat.matches("m_app.sqlite [sqlite,").count(), 1);
+    assert!(cat.contains("  [table] payments:"));
+    assert!(cat.contains("  [table] refunds:"));
+
+    // search is sorted, grouped by file/table, places [table] and [schema] before values, and merges same-row hits
+    let search = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        search,
+        "\
+a_alerts.csv
+  row 0: msg=status check failed
+
+m_app.sqlite
+  [table] payments
+  payments:
+    [schema] status (TEXT)
+    row 0: status=failed | note=status failed on retry
+  refunds:
+    [schema] status (TEXT)
+    row 0: status=failed
+
+z_events.csv
+  [schema] status (Utf8)
+  row 1: status=failed"
+    );
+
+    // where merges matching columns on the same row
+    let where_out = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        where_out,
+        "m_app.sqlite\n  payments:\n    row 0: status=failed | note=status failed on retry"
+    );
 }
 
 fn path_to_file_uri(path: &std::path::Path) -> String {

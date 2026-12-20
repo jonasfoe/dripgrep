@@ -288,7 +288,7 @@ pub(crate) fn format_column_path<'a>(column: &'a str, field_path: Option<&str>) 
     }
 }
 
-fn single_line(s: &str) -> Cow<'_, str> {
+pub(crate) fn single_line(s: &str) -> Cow<'_, str> {
     if !s.contains(['\n', '\r']) {
         return Cow::Borrowed(s);
     }
