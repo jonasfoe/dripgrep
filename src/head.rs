@@ -1,11 +1,12 @@
 //! Bounded row-preview (`dripgrep --head`) discovery, extraction helpers, and formatting.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
@@ -28,7 +29,7 @@ use crate::output::{
     ANSI_PATH, ANSI_RESET, ANSI_TABLE, ANSI_TAG, ANSI_TYPE, ANSI_WARN, OutputFormat, write_styled,
 };
 use crate::scheduler::{EngineBudget, effective_threads};
-use crate::walk::{TargetKind, WalkOptions, discover_targets};
+use crate::walk::{TargetKind, WalkOptions, discover_targets_streaming};
 
 /// Default number of preview rows returned per table when `-m` / `limit` is omitted.
 pub const DEFAULT_HEAD_ROWS: usize = 5;
@@ -423,84 +424,98 @@ pub fn head_paths_cancellable(
     let engine_budget = EngineBudget::new(effective_threads(0));
     let spill_budget = TempSpillBudget::new(DEFAULT_MAX_CONCURRENT_TEMP_BYTES);
 
-    let targets = discover_targets(&config.paths, &config.walk);
     let mut summary = HeadSummary::default();
+    let (tx, rx) = mpsc::sync_channel(64);
+    let paths = config.paths.clone();
+    let walk = config.walk.clone();
+    let walk_cancel = Arc::clone(&cancel);
 
-    for target in targets {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        match target.kind {
-            TargetKind::Data(format) => {
-                match head_file_cancellable(&target.path, format, &file_opts, &cancel) {
-                    Ok(tables) => {
-                        if tables.is_empty() {
-                            continue;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            discover_targets_streaming(&paths, &walk, 2, &walk_cancel, tx);
+        });
+
+        let mut seen_paths = HashSet::new();
+        for target in rx {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if !seen_paths.insert(target.path.clone()) {
+                continue;
+            }
+            match target.kind {
+                TargetKind::Data(format) => {
+                    match head_file_cancellable(&target.path, format, &file_opts, &cancel) {
+                        Ok(tables) => {
+                            if tables.is_empty() {
+                                continue;
+                            }
+                            summary.files_sampled += 1;
+                            if sink(HeadEvent::Head(HeadEntry {
+                                path: target.path,
+                                archive_path: Vec::new(),
+                                format,
+                                tables,
+                            }))
+                            .is_break()
+                            {
+                                cancel.store(true, Ordering::Release);
+                                break;
+                            }
                         }
-                        summary.files_sampled += 1;
-                        if sink(HeadEvent::Head(HeadEntry {
-                            path: target.path,
-                            archive_path: Vec::new(),
-                            format,
-                            tables,
-                        }))
-                        .is_break()
-                        {
-                            cancel.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        summary.warnings += 1;
-                        if sink(HeadEvent::Warning {
-                            path: target.path,
-                            archive_path: Vec::new(),
-                            code: err.warning_code(),
-                            message: err.to_string(),
-                        })
-                        .is_break()
-                        {
-                            cancel.store(true, Ordering::Release);
-                            break;
+                        Err(err) => {
+                            summary.warnings += 1;
+                            if sink(HeadEvent::Warning {
+                                path: target.path,
+                                archive_path: Vec::new(),
+                                code: err.warning_code(),
+                                message: err.to_string(),
+                            })
+                            .is_break()
+                            {
+                                cancel.store(true, Ordering::Release);
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            TargetKind::Archive {
-                kind,
-                explicit_file,
-            } => {
-                let mut stopped = false;
-                head_archive_cancellable(
-                    &target.path,
+                TargetKind::Archive {
                     kind,
                     explicit_file,
-                    &config.walk,
-                    &file_opts,
-                    archive_opts,
-                    &engine_budget,
-                    &spill_budget,
-                    &cancel,
-                    &mut |ev| {
-                        if stopped || cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        match &ev {
-                            HeadEvent::Head(_) => summary.files_sampled += 1,
-                            HeadEvent::Warning { .. } => summary.warnings += 1,
-                        }
-                        if sink(ev).is_break() {
-                            stopped = true;
-                            cancel.store(true, Ordering::Release);
-                        }
-                    },
-                );
-                if stopped || cancel.load(Ordering::Relaxed) {
-                    break;
+                } => {
+                    let mut stopped = false;
+                    head_archive_cancellable(
+                        &target.path,
+                        kind,
+                        explicit_file,
+                        &config.walk,
+                        &file_opts,
+                        archive_opts,
+                        &engine_budget,
+                        &spill_budget,
+                        &cancel,
+                        &mut |ev| {
+                            if stopped || cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            match &ev {
+                                HeadEvent::Head(_) => summary.files_sampled += 1,
+                                HeadEvent::Warning { .. } => summary.warnings += 1,
+                            }
+                            if sink(ev).is_break() {
+                                stopped = true;
+                                cancel.store(true, Ordering::Release);
+                            }
+                        },
+                    );
+                    if stopped || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
             }
         }
-    }
+        // `rx` drops here before the scope joins the walker thread, unblocking any pending send.
+    });
 
     Ok(summary)
 }

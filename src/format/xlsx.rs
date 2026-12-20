@@ -89,30 +89,6 @@ enum OpenedXlsx<R: Read + Seek> {
     Decrypted(Xlsx<Cursor<Vec<u8>>>),
 }
 
-impl<R: Read + Seek> OpenedXlsx<R> {
-    fn visit<T>(&mut self, f: impl FnOnce(&mut dyn WorkbookLike) -> T) -> T {
-        match self {
-            Self::Plain(wb) => f(wb),
-            Self::Decrypted(wb) => f(wb),
-        }
-    }
-}
-
-trait WorkbookLike {
-    fn wb_sheet_names(&self) -> Vec<String>;
-    fn wb_worksheet_range(&mut self, name: &str) -> Result<calamine::Range<Data>, DripError>;
-}
-
-impl<RS: Read + Seek> WorkbookLike for Xlsx<RS> {
-    fn wb_sheet_names(&self) -> Vec<String> {
-        Reader::sheet_names(self)
-    }
-
-    fn wb_worksheet_range(&mut self, name: &str) -> Result<calamine::Range<Data>, DripError> {
-        Reader::worksheet_range(self, name).map_err(|e| DripError::Xlsx(e.to_string()))
-    }
-}
-
 fn open_xlsx_workbook<R: Read + Seek>(
     mut reader: R,
     candidates: impl FnOnce() -> Vec<String>,
@@ -243,68 +219,79 @@ pub(crate) fn head_xlsx_reader<R: Read + Seek>(
         return Ok(Vec::new());
     };
 
-    opened.visit(|wb| {
-        let mut out = Vec::new();
-        for sheet_name in wb.wb_sheet_names() {
+    match &mut opened {
+        OpenedXlsx::Plain(wb) => head_xlsx_workbook(wb, opts, cancel),
+        OpenedXlsx::Decrypted(wb) => head_xlsx_workbook(wb, opts, cancel),
+    }
+}
+
+fn head_xlsx_workbook<RS: Read + Seek>(
+    wb: &mut Xlsx<RS>,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    let mut out = Vec::new();
+    for sheet_name in wb.sheet_names() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !opts.table_filter.matches_named(&sheet_name) {
+            continue;
+        }
+        let range = wb
+            .worksheet_range(&sheet_name)
+            .map_err(|e| DripError::Xlsx(e.to_string()))?;
+        let total_rows = Some(range.height().saturating_sub(1) as u64);
+        let mut rows_iter = range.rows();
+        let Some(header_row) = rows_iter.next() else {
+            continue;
+        };
+        let headers: Vec<String> = header_row
+            .iter()
+            .enumerate()
+            .map(|(idx, cell)| cell_header_name(cell, idx))
+            .collect();
+        let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let (selected, columns_truncated) = crate::head::select_head_columns(
+            &header_refs,
+            None,
+            &opts.col_filter,
+            opts.max_columns,
+        );
+        if selected.is_empty() && columns_truncated.is_none() {
+            continue;
+        }
+
+        let columns: Vec<String> = selected.iter().map(|&i| headers[i].clone()).collect();
+        let mut rows = Vec::with_capacity(opts.rows.min(64));
+        let mut has_more_rows = false;
+
+        for row in rows_iter {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if !opts.table_filter.matches_named(&sheet_name) {
-                continue;
+            if rows.len() >= opts.rows {
+                has_more_rows = true;
+                break;
             }
-            let range = wb.wb_worksheet_range(&sheet_name)?;
-            let total_rows = Some(range.height().saturating_sub(1) as u64);
-            let mut rows_iter = range.rows();
-            let Some(header_row) = rows_iter.next() else {
-                continue;
-            };
-            let headers: Vec<String> = header_row
+            let cells = selected
                 .iter()
-                .enumerate()
-                .map(|(idx, cell)| cell_header_name(cell, idx))
+                .map(|&col_idx| row.get(col_idx).and_then(format_xlsx_head_cell))
                 .collect();
-            let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-            let (selected, columns_truncated) = crate::head::select_head_columns(
-                &header_refs,
-                None,
-                &opts.col_filter,
-                opts.max_columns,
-            );
-            if selected.is_empty() && columns_truncated.is_none() {
-                continue;
-            }
-
-            let columns: Vec<String> = selected.iter().map(|&i| headers[i].clone()).collect();
-            let mut rows = Vec::with_capacity(opts.rows.min(64));
-            let mut has_more_rows = false;
-
-            for row in rows_iter {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                if rows.len() >= opts.rows {
-                    has_more_rows = true;
-                    break;
-                }
-                let cells = selected
-                    .iter()
-                    .map(|&col_idx| row.get(col_idx).and_then(format_xlsx_head_cell))
-                    .collect();
-                rows.push(cells);
-            }
-
-            out.push(crate::head::HeadTable {
-                name: Some(sheet_name),
-                object_type: Some("sheet".to_owned()),
-                total_rows,
-                columns,
-                columns_truncated,
-                rows,
-                has_more_rows,
-            });
+            rows.push(cells);
         }
-        Ok(out)
-    })
+
+        out.push(crate::head::HeadTable {
+            name: Some(sheet_name),
+            object_type: Some("sheet".to_owned()),
+            total_rows,
+            columns,
+            columns_truncated,
+            rows,
+            has_more_rows,
+        });
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

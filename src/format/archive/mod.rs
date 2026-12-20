@@ -6,6 +6,7 @@
 //! single-file archive arguments) stream in bounded memory or spill to a concurrency-capped
 //! temporary file.
 
+mod member;
 mod pool;
 mod scan;
 

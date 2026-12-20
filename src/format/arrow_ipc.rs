@@ -291,7 +291,7 @@ pub(crate) fn head_arrow_ipc_reader<R: Read + Seek>(
     }
 
     let columns: Vec<String> = selected.iter().map(|&i| names[i].to_owned()).collect();
-    if opts.rows == 0 || selected.is_empty() {
+    if selected.is_empty() {
         return Ok(vec![crate::head::HeadTable {
             name: None,
             object_type: None,

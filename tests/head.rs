@@ -469,4 +469,30 @@ fn head_cli_modes_and_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(out_bad.status.code(), Some(2));
+
+    // 6. --table without --head is rejected by clap -> exit 2
+    let out_table_only = Command::new(bin)
+        .args(["--table", "t", "foo"])
+        .arg(&sqlite_path)
+        .output()
+        .unwrap();
+    assert_eq!(out_table_only.status.code(), Some(2));
+
+    // 7. -m 0 on 1-line JSONL and Arrow IPC reports rows=[] and has_more_rows=true
+    let one_jsonl = dir.path().join("one.jsonl");
+    fs::write(&one_jsonl, "{\"id\":1}\n").unwrap();
+    let one_arrow = dir.path().join("one.arrow");
+    write_arrow_file(&one_arrow, &build_fixture_batch());
+
+    for path in [&one_jsonl, &one_arrow] {
+        let out_zero = Command::new(bin)
+            .args(["--head", "--json", "-m", "0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(out_zero.status.code(), Some(0));
+        let v: Value = serde_json::from_slice(&out_zero.stdout).unwrap();
+        assert_eq!(v["tables"][0]["rows"], Value::Array(vec![]));
+        assert_eq!(v["tables"][0]["has_more_rows"], true);
+    }
 }

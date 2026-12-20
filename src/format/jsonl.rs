@@ -947,7 +947,12 @@ pub(crate) fn head_jsonl_reader<R: BufRead>(
         records.push(record);
     }
 
-    Ok(build_json_head_table(&records, None, has_more_rows, opts))
+    Ok(build_json_head_table(
+        &records,
+        None,
+        has_more_rows || records.len() > opts.rows,
+        opts,
+    ))
 }
 
 /// Preview the first rows of a standalone `.json` / `.json.gz` / `.json.zst` file.

@@ -91,7 +91,7 @@ pub struct Cli {
     pub head: bool,
 
     /// Restrict --head preview to tables/sheets/groups matching GLOB (case-insensitive; repeatable).
-    #[arg(long = "table", value_name = "GLOB")]
+    #[arg(long = "table", value_name = "GLOB", requires = "head")]
     pub tables: Vec<String>,
 
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
