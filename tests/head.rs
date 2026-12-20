@@ -470,13 +470,57 @@ fn head_cli_modes_and_exit_codes() {
         .unwrap();
     assert_eq!(out_bad.status.code(), Some(2));
 
-    // 6. --table without --head is rejected by clap -> exit 2
-    let out_table_only = Command::new(bin)
-        .args(["--table", "t", "foo"])
+    // 6. --table works universally across search, where, and --catalog (skipping flat files)
+    let out_search_tbl = Command::new(bin)
+        .args(["--table", "t", "--json", ".*"])
+        .arg(&csv_path)
         .arg(&sqlite_path)
         .output()
         .unwrap();
-    assert_eq!(out_table_only.status.code(), Some(2));
+    assert_eq!(out_search_tbl.status.code(), Some(0));
+    let search_matches: Vec<Value> = String::from_utf8(out_search_tbl.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["type"] == "match")
+        .collect();
+    assert!(!search_matches.is_empty());
+    assert!(search_matches.iter().all(|v| {
+        v["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("nulls.sqlite"))
+    }));
+
+    let out_cat_tbl = Command::new(bin)
+        .args(["--catalog", "--table", "t", "--json"])
+        .arg(&csv_path)
+        .arg(&sqlite_path)
+        .output()
+        .unwrap();
+    assert_eq!(out_cat_tbl.status.code(), Some(0));
+    let cat_out = String::from_utf8(out_cat_tbl.stdout).unwrap();
+    assert!(cat_out.contains("nulls.sqlite"));
+    assert!(!cat_out.contains("sample.csv"));
+
+    let out_where_tbl = Command::new(bin)
+        .args(["--where", "a:", "--table", "t", "--json"])
+        .arg(&csv_path)
+        .arg(&sqlite_path)
+        .output()
+        .unwrap();
+    assert_eq!(out_where_tbl.status.code(), Some(0));
+    let where_matches: Vec<Value> = String::from_utf8(out_where_tbl.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["type"] == "match")
+        .collect();
+    assert!(!where_matches.is_empty());
+    assert!(where_matches.iter().all(|v| {
+        v["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("nulls.sqlite"))
+    }));
 
     // 7. -m 0 on 1-line JSONL and Arrow IPC reports rows=[] and has_more_rows=true
     let one_jsonl = dir.path().join("one.jsonl");

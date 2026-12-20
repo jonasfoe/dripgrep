@@ -90,8 +90,8 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["catalog", "mcp", "where_clauses", "schema_only", "values_only", "metadata_only", "scopes", "type_list"])]
     pub head: bool,
 
-    /// Restrict --head preview to tables/sheets/groups matching GLOB (case-insensitive; repeatable).
-    #[arg(long = "table", value_name = "GLOB", requires = "head")]
+    /// Restrict search, where, catalog, or head to tables/sheets/groups matching GLOB (case-insensitive; repeatable).
+    #[arg(long = "table", value_name = "GLOB")]
     pub tables: Vec<String>,
 
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
@@ -317,6 +317,7 @@ impl Cli {
             scope,
             columns: self.columns,
             icolumns: self.icolumns,
+            tables: self.tables,
             all_types: self.all_types,
             binary_as_utf8: self.binary_as_utf8,
             max_count: self.max_count,

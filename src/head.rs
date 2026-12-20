@@ -12,7 +12,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{ArrowError, DataType};
-use globset::{GlobBuilder, GlobMatcher};
 use serde::Serialize;
 
 use crate::catalog::{format_bytes, format_with_commas};
@@ -23,7 +22,7 @@ use crate::format::archive::{
     DEFAULT_MAX_CONCURRENT_TEMP_BYTES, TempSpillBudget, head_archive_cancellable,
 };
 use crate::format::head_file_cancellable;
-use crate::matcher::ColumnFilter;
+use crate::matcher::{ColumnFilter, TableFilter};
 use crate::model::{Format, WarningCode, format_event_path};
 use crate::output::{
     ANSI_PATH, ANSI_RESET, ANSI_TABLE, ANSI_TAG, ANSI_TYPE, ANSI_WARN, OutputFormat, write_styled,
@@ -128,38 +127,6 @@ pub enum HeadEvent {
 pub struct HeadSummary {
     pub files_sampled: u64,
     pub warnings: u64,
-}
-
-/// Compiled case-insensitive glob filter for intra-file tables, sheets, and dataset groups.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TableFilter {
-    matchers: Vec<GlobMatcher>,
-}
-
-impl TableFilter {
-    pub(crate) fn new(patterns: &[String]) -> Result<Self, DripError> {
-        let mut matchers = Vec::with_capacity(patterns.len());
-        for pat in patterns {
-            let trimmed = pat.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let glob = GlobBuilder::new(trimmed)
-                .case_insensitive(true)
-                .build()?
-                .compile_matcher();
-            matchers.push(glob);
-        }
-        Ok(Self { matchers })
-    }
-
-    pub(crate) fn matches_named(&self, name: &str) -> bool {
-        self.matchers.is_empty() || self.matchers.iter().any(|m| m.is_match(name))
-    }
-
-    pub(crate) fn allows_unnamed(&self) -> bool {
-        self.matchers.is_empty()
-    }
 }
 
 /// Compiled per-file options passed to format-specific `head_*` adapters.

@@ -111,6 +111,7 @@ Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({ty
   - `-c "*.city"` or `-c "tags[].name"` matches nested paths across containers.
   - Invalid glob syntax fails upfront with exit code `2`.
   - When any `-c`/`--icolumn` filter is active, file/table `metadata` matches are skipped.
+- **`--table <GLOB>`** restricts `search`, `--where`, `--catalog`, and `--head` to named tables, sheets, or dataset groups matching `GLOB` case-insensitively (repeatable; skips unnamed single-table files when set).
 - **`--where <COLUMN_GLOB:VALUE>`** matches `COLUMN_GLOB` **case-insensitively** against `format_column_path(column, field_path)` with same-row `AND` semantics across multiple `--where` flags.
 
 ---
@@ -157,7 +158,7 @@ Archive and intra-file container adapters (such as `.zip`/`.tar`/`mzPeak`, `QPX`
 
 ## 10. Catalog Mode (`--catalog`)
 
-`dripgrep --catalog [PATHS...]` produces a metadata-fast directory/schema map without scanning row values. It takes no `<PATTERN>` (all positional arguments are paths), composes with `-t`/`-T`, `--no-text`, `-z`, `--no-archives`, `--respect-gitignore`, `-c`/`--icolumn`, `--max-field-depth`, and password options, treats `--scope tables` as table-only, and treats `-m <N>` as a per-table displayed column cap (lossless by default).
+`dripgrep --catalog [PATHS...]` produces a metadata-fast directory/schema map without scanning row values. It takes no `<PATTERN>` (all positional arguments are paths), composes with `-t`/`-T`, `--no-text`, `-z`, `--no-archives`, `--respect-gitignore`, `--table`, `-c`/`--icolumn`, `--max-field-depth`, and password options, treats `--scope tables` as table-only, and treats `-m <N>` as a per-table displayed column cap (lossless by default).
 
 - **TTY default (`--heading`):** File heading `{display_path} [{format}, {size}, {rows}]` followed by indented inline columns (`col1 (Type), col2 (Type)`), or `[table] {name} ({rows}): col1 (Type), ...` for multi-table containers.
 - **Piped default (`--no-heading`):** One self-contained `{display_path}:[{format}, {size}, {rows}]:{cols}` line per single-table file (or `{display_path}:{table}:[{object_type}, {format}, {size}, {rows}]:{cols}` per table), with zero blank lines.

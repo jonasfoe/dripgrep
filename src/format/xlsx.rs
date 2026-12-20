@@ -305,7 +305,12 @@ fn search_xlsx_workbook<RS: Read + Seek>(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
-    let sheet_names = workbook.sheet_names();
+    let table_filter = opts.effective_table_filter()?;
+    let sheet_names: Vec<String> = workbook
+        .sheet_names()
+        .into_iter()
+        .filter(|s| table_filter.matches_named(s))
+        .collect();
     let mut stats = FileStats::default();
 
     crate::format::emit_table_matches(

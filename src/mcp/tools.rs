@@ -76,6 +76,11 @@ pub(super) fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "When true, omit column lists and return a compact table/sheet/file overview."
                     },
+                    "tables": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive table/sheet/group globs (skips unnamed single-table files when set)."
+                    },
                     "columns": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -242,6 +247,11 @@ pub(super) fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional case-insensitive column/nested-path globs."
                     },
+                    "tables": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive table/sheet/group globs (skips unnamed single-table files when set)."
+                    },
                     "types": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -310,6 +320,11 @@ pub(super) fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "minItems": 1,
                         "description": "Non-empty list of COLUMN_GLOB:VALUE predicates (e.g. ['user_id*:1000', 'status:failed'])."
+                    },
+                    "tables": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive table/sheet/group globs (skips unnamed single-table files when set)."
                     },
                     "paths": {
                         "type": "array",
@@ -501,6 +516,7 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let paths = resolve_confined_paths(roots, &raw_paths)?;
     let walk = build_walk_options(args)?;
     let tables_only = get_bool(args, "tables_only")?;
+    let tables = get_string_array(args, "tables")?;
     let icolumns = get_string_array(args, "columns")?;
     let max_columns = get_u64(args, "max_columns_per_table")?.filter(|&n| n > 0);
     let max_field_depth = get_u64(args, "max_field_depth")?.map(|n| n as usize);
@@ -521,6 +537,7 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         },
         columns: Vec::new(),
         icolumns,
+        tables,
         all_types: false,
         binary_as_utf8: false,
         max_count: max_columns,
@@ -682,6 +699,7 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let paths = resolve_confined_paths(roots, &raw_paths)?;
     let scope = parse_scope(&get_string_array(args, "scope")?)?;
     let walk = build_walk_options(args)?;
+    let tables = get_string_array(args, "tables")?;
     let icolumns = get_string_array(args, "columns")?;
     let max_per_file = get_u64(args, "max_matches_per_file")?
         .map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT))
@@ -704,6 +722,7 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         scope,
         columns: Vec::new(),
         icolumns,
+        tables,
         all_types: get_bool(args, "all_types")?,
         binary_as_utf8: get_bool(args, "binary_as_utf8")?,
         max_count: Some(max_per_file),
@@ -725,6 +744,7 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let raw_paths = get_string_array(args, "paths")?;
     let paths = resolve_confined_paths(roots, &raw_paths)?;
     let walk = build_walk_options(args)?;
+    let tables = get_string_array(args, "tables")?;
     let max_per_file = get_u64(args, "max_matches_per_file")?
         .map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT))
         .unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE);
@@ -746,6 +766,7 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         scope: SearchScope::default(),
         columns: Vec::new(),
         icolumns: Vec::new(),
+        tables,
         all_types: false,
         binary_as_utf8: get_bool(args, "binary_as_utf8")?,
         max_count: Some(max_per_file),

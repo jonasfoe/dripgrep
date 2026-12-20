@@ -486,6 +486,14 @@ pub(crate) fn search_parquet_reader<R: ChunkReader + 'static>(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    let table_filter = opts.effective_table_filter()?;
+    let table_allowed = match table {
+        Some(t) => table_filter.matches_named(t),
+        None => table_filter.allows_unnamed(),
+    };
+    if !table_allowed {
+        return Ok(FileStats::default());
+    }
     let col_filter = opts.effective_column_filter()?;
     let scan = opts.arrow_scan_options();
     let mut depth_truncated = false;
@@ -602,6 +610,18 @@ pub(crate) fn prepare_parquet_source(
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
 ) -> Result<ParquetPlan, DripError> {
+    let table_filter = opts.effective_table_filter()?;
+    let table_allowed = match table {
+        Some(t) => table_filter.matches_named(t),
+        None => table_filter.allows_unnamed(),
+    };
+    if !table_allowed {
+        return Ok(ParquetPlan::Completed {
+            events: Vec::new(),
+            depth_warning: None,
+            stats: FileStats::default(),
+        });
+    }
     match slice {
         None => {
             let file = File::open(path)?;
@@ -622,6 +642,18 @@ fn prepare_parquet_with_reader<R: ChunkReader + 'static>(
     opts: &FileSearchOptions,
     cancel: &AtomicBool,
 ) -> Result<ParquetPlan, DripError> {
+    let table_filter = opts.effective_table_filter()?;
+    let table_allowed = match table {
+        Some(t) => table_filter.matches_named(t),
+        None => table_filter.allows_unnamed(),
+    };
+    if !table_allowed {
+        return Ok(ParquetPlan::Completed {
+            events: Vec::new(),
+            depth_warning: None,
+            stats: FileStats::default(),
+        });
+    }
     let col_filter = opts.effective_column_filter()?;
     let scan = opts.arrow_scan_options();
     let mut depth_truncated = false;

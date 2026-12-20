@@ -371,3 +371,43 @@ impl ColumnFilter {
             })
     }
 }
+
+/// Compiled case-insensitive glob filter for intra-file tables, sheets, and dataset groups.
+#[derive(Debug, Clone, Default)]
+pub struct TableFilter {
+    matchers: Vec<GlobMatcher>,
+}
+
+impl TableFilter {
+    /// Compile case-insensitive table/sheet/group globs (empty patterns are ignored).
+    pub fn new(patterns: &[String]) -> Result<Self, DripError> {
+        let mut matchers = Vec::with_capacity(patterns.len());
+        for pat in patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let glob = GlobBuilder::new(trimmed)
+                .case_insensitive(true)
+                .build()?
+                .compile_matcher();
+            matchers.push(glob);
+        }
+        Ok(Self { matchers })
+    }
+
+    /// Return `true` when no table filters are configured.
+    pub fn is_empty(&self) -> bool {
+        self.matchers.is_empty()
+    }
+
+    /// Return `true` if a named table, sheet, or dataset group matches any configured glob.
+    pub fn matches_named(&self, name: &str) -> bool {
+        self.matchers.is_empty() || self.matchers.iter().any(|m| m.is_match(name))
+    }
+
+    /// Return `true` when unnamed single-table files (e.g. CSV, Parquet) are allowed.
+    pub fn allows_unnamed(&self) -> bool {
+        self.matchers.is_empty()
+    }
+}

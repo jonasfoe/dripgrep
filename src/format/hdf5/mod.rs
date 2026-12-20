@@ -85,6 +85,7 @@ fn search_hdf5_file(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
+    let table_filter = opts.effective_table_filter()?;
     let mut stats = FileStats::default();
 
     let mut discovered = DiscoveredHdf5 {
@@ -136,6 +137,7 @@ fn search_hdf5_file(
         discovered
             .group_tables
             .iter()
+            .filter(|t| table_filter.matches_named(t))
             .map(|t| (Cow::Borrowed(t.as_str()), df_rows.get(t.as_str()).copied())),
         "group",
         query,
@@ -151,6 +153,7 @@ fn search_hdf5_file(
         discovered
             .dataset_tables
             .iter()
+            .filter(|t| table_filter.matches_named(t))
             .map(|t| (Cow::Borrowed(t.as_str()), ds_rows.get(t.as_str()).copied())),
         "dataset",
         query,
@@ -169,18 +172,23 @@ fn search_hdf5_file(
     if let SearchQuery::Pattern(matcher) = query
         && opts.scope.metadata
     {
-        emit_metadata_entries(
-            path,
-            archive_path,
-            None,
-            &discovered.root_meta,
-            matcher,
-            opts,
-            &mut stats,
-            cancel,
-            sink,
-        );
+        if table_filter.allows_unnamed() {
+            emit_metadata_entries(
+                path,
+                archive_path,
+                None,
+                &discovered.root_meta,
+                matcher,
+                opts,
+                &mut stats,
+                cancel,
+                sink,
+            );
+        }
         for (group_table, meta) in &discovered.group_meta {
+            if !table_filter.matches_named(group_table) {
+                continue;
+            }
             if limit_or_cancel(opts, &stats, cancel) {
                 return Ok(stats);
             }
@@ -200,6 +208,9 @@ fn search_hdf5_file(
 
     // Pass 2b: AnnData / MuData DataFrame groups.
     for df in &discovered.dataframes {
+        if !table_filter.matches_named(&df.table) {
+            continue;
+        }
         if limit_or_cancel(opts, &stats, cancel) {
             return Ok(stats);
         }
@@ -208,6 +219,9 @@ fn search_hdf5_file(
 
     // Pass 2c: standalone and Compound datasets.
     for ds in &discovered.standalones {
+        if !table_filter.matches_named(&ds.table) {
+            continue;
+        }
         if limit_or_cancel(opts, &stats, cancel) {
             return Ok(stats);
         }

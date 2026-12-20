@@ -169,6 +169,7 @@ fn try_search_sqlite(
     events: &mut Vec<SearchEvent>,
 ) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
+    let table_filter = opts.effective_table_filter()?;
     let conn = if let Some(uri) = immutable_uri {
         Connection::open_with_flags(
             uri,
@@ -194,7 +195,10 @@ fn try_search_sqlite(
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
-    };
+    }
+    .into_iter()
+    .filter(|t| table_filter.matches_named(t))
+    .collect();
 
     let mut stats = FileStats::default();
 

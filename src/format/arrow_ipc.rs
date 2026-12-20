@@ -108,6 +108,9 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
+    if !opts.effective_table_filter()?.allows_unnamed() {
+        return Ok(FileStats::default());
+    }
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 

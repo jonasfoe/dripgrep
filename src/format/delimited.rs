@@ -34,6 +34,9 @@ pub(crate) fn search_delimited_reader<R: Read>(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
+    if !opts.effective_table_filter()?.allows_unnamed() {
+        return Ok(FileStats::default());
+    }
     let mut csv_reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(true)

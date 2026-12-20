@@ -157,6 +157,7 @@ pub fn catalog_paths_cancellable(
     inner.max_count = None;
 
     let has_col_filter = !config.columns.is_empty() || !config.icolumns.is_empty();
+    let has_table_filter = !config.tables.is_empty();
     let mut summary = CatalogSummary::default();
     let mut pending: Option<PendingCatalog> = None;
 
@@ -234,6 +235,8 @@ pub fn catalog_paths_cancellable(
                 if cur.tables.is_empty() {
                     return ControlFlow::Continue(());
                 }
+            } else if has_table_filter && cur.tables.is_empty() {
+                return ControlFlow::Continue(());
             } else if cur.tables.is_empty() {
                 cur.tables.push(CatalogTable {
                     name: None,

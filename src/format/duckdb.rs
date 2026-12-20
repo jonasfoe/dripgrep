@@ -299,6 +299,7 @@ pub(crate) fn search_duckdb_file(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
+    let table_filter = opts.effective_table_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
@@ -335,6 +336,12 @@ pub(crate) fn search_duckdb_file(
             }
         })
         .collect();
+
+    let (tables, table_labels): (Vec<(String, String)>, Vec<String>) = tables
+        .into_iter()
+        .zip(table_labels)
+        .filter(|(_, label)| table_filter.matches_named(label))
+        .unzip();
 
     let row_counts: HashMap<(String, String), u64> = if opts.collect_row_counts {
         conn.prepare(

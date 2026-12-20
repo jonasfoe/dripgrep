@@ -32,7 +32,7 @@ use flate2::read::MultiGzDecoder;
 
 use crate::credentials::{CredentialTarget, PasswordStore};
 use crate::error::DripError;
-use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
+use crate::matcher::{ColumnFilter, Matcher, SearchQuery, TableFilter};
 use crate::model::{
     FileStats, Format, MatchKind, SearchEvent, WarningCode, is_gzip_path, is_zstd_path,
 };
@@ -119,6 +119,7 @@ pub struct FileSearchOptions {
     pub scope: SearchScope,
     pub columns: Vec<String>,
     pub icolumns: Vec<String>,
+    pub tables: Vec<String>,
     pub all_types: bool,
     pub binary_as_utf8: bool,
     pub max_count: Option<u64>,
@@ -126,6 +127,7 @@ pub struct FileSearchOptions {
     pub parallel: bool,
     pub(crate) collect_row_counts: bool,
     pub(crate) compiled_column_filter: Option<ColumnFilter>,
+    pub(crate) compiled_table_filter: Option<TableFilter>,
     pub(crate) passwords: Option<Arc<PasswordStore>>,
 }
 
@@ -134,6 +136,13 @@ impl FileSearchOptions {
         match &self.compiled_column_filter {
             Some(filter) => Ok(Cow::Borrowed(filter)),
             None => Ok(Cow::Owned(ColumnFilter::new(&self.columns, &self.icolumns)?)),
+        }
+    }
+
+    pub(crate) fn effective_table_filter(&self) -> Result<Cow<'_, TableFilter>, DripError> {
+        match &self.compiled_table_filter {
+            Some(filter) => Ok(Cow::Borrowed(filter)),
+            None => Ok(Cow::Owned(TableFilter::new(&self.tables)?)),
         }
     }
 
@@ -226,7 +235,13 @@ pub(crate) fn emit_table_matches_with_rows<'a>(
     if !opts.scope.tables || !col_filter.is_empty() {
         return;
     }
+    let table_filter = opts.effective_table_filter().ok();
     for (name, rows) in tables {
+        if let Some(ref tf) = table_filter
+            && !tf.matches_named(name.as_ref())
+        {
+            continue;
+        }
         if cancel.load(Ordering::Relaxed)
             || opts
                 .max_count
@@ -309,6 +324,18 @@ pub(crate) fn search_file_cancellable(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
+    if matches!(
+        format,
+        Format::Parquet
+            | Format::ArrowIpc
+            | Format::Csv
+            | Format::Tsv
+            | Format::Jsonl
+            | Format::Json
+    ) && !opts.effective_table_filter()?.allows_unnamed()
+    {
+        return Ok(FileStats::default());
+    }
     match format {
         Format::Parquet => parquet::search_parquet_cancellable(path, query, opts, cancel, sink),
         Format::ArrowIpc => {

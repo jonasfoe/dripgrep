@@ -202,7 +202,7 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `-F`, `--fixed-strings` | Treat pattern as a literal string |
 | `--catalog` | Emit a metadata-fast schema catalog of files, tables, sizes, cheap row counts, and columns (no `<PATTERN>`; `-m` caps columns per table) |
 | `--head` | Preview the first rows of files/tables (default `5`; use `-m <N>` to override; no `<PATTERN>`) |
-| `--table <GLOB>` | Restrict `--head` preview to tables/sheets/groups matching `GLOB` (case-insensitive; repeatable) |
+| `--table <GLOB>` | Restrict search, `--where`, `--catalog`, or `--head` to tables/sheets/groups matching `GLOB` (case-insensitive; repeatable; skips unnamed flat files) |
 | `--mcp` | Run a read-only stdio MCP server exposing `catalog`, `head`, `search`, and `where` tools |
 | `--mcp-root <DIR>` | Allowed workspace root directory for `--mcp` (repeatable; defaults to current directory) |
 | `--scope <SCOPE>` | Composable search scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated) |

@@ -51,6 +51,12 @@ impl<'a> ArchiveContext<'a> {
             return Ok(());
         };
         let include_json_explicit = self.walk_opts.include_types.contains(&Format::Json);
+        if !file_opts
+            .effective_table_filter()
+            .is_ok_and(|f| f.allows_unnamed())
+        {
+            return Ok(());
+        }
         let allow_meta = file_opts.scope.metadata
             && file_opts
                 .effective_column_filter()

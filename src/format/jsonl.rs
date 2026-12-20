@@ -72,6 +72,9 @@ pub(crate) fn search_jsonl_reader<R: BufRead>(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let mut stats = FileStats::default();
+    if !opts.effective_table_filter()?.allows_unnamed() {
+        return Ok(stats);
+    }
     let col_filter = opts.effective_column_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
@@ -195,6 +198,9 @@ pub(crate) fn search_json_reader<R: BufRead>(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
     let mut stats = FileStats::default();
+    if !opts.effective_table_filter()?.allows_unnamed() {
+        return Ok(stats);
+    }
     let col_filter = opts.effective_column_filter()?;
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;

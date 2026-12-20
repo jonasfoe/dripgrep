@@ -398,6 +398,45 @@ z_events.csv
         where_out,
         "m_app.sqlite\n  payments:\n    row 0: status=failed | note=status failed on retry"
     );
+
+    // tables filter works across catalog, search, and where (excluding refunds and CSVs)
+    let table_reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "tables": ["payments"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "status|failed", "tables": ["payments"] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "where", "arguments": { "clauses": ["status:failed"], "tables": ["payments"] } }
+        })
+        .to_string(),
+    ];
+    let tbl_resps = send_requests(vec![ws.path().to_path_buf()], &table_reqs);
+    let t_cat = tbl_resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t_cat.contains("payments"));
+    assert!(!t_cat.contains("refunds"));
+    assert!(!t_cat.contains("a_alerts.csv"));
+    let t_search = tbl_resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t_search.contains("payments:"));
+    assert!(!t_search.contains("refunds"));
+    assert!(!t_search.contains("z_events.csv"));
+    let t_where = tbl_resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        t_where,
+        "m_app.sqlite\n  payments:\n    row 0: status=failed"
+    );
 }
 
 #[test]

@@ -27,7 +27,7 @@ use crate::format::archive::{
     DEFAULT_MAX_CONCURRENT_TEMP_BYTES, TempSpillBudget, search_archive_cancellable,
 };
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
-use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery};
+use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery, TableFilter};
 use crate::model::{Format, SearchEvent, SearchSummary};
 use crate::scheduler::{EngineBudget, effective_threads, run_parallel_search};
 use crate::walk::{TargetKind, WalkOptions, discover_targets};
@@ -51,6 +51,8 @@ pub struct SearchConfig {
     pub columns: Vec<String>,
     /// Optional case-insensitive column path/glob filters (empty = all).
     pub icolumns: Vec<String>,
+    /// Optional case-insensitive table/sheet/group glob filters (empty = all; skips unnamed flat files).
+    pub tables: Vec<String>,
     /// Also pattern-search non-text scalar columns (numbers, booleans, dates, VARIANT).
     pub all_types: bool,
     /// Search raw binary/BLOB columns as strict UTF-8 text (invalid UTF-8 cells skipped).
@@ -81,6 +83,7 @@ impl SearchConfig {
             scope: SearchScope::default(),
             columns: Vec::new(),
             icolumns: Vec::new(),
+            tables: Vec::new(),
             all_types: false,
             binary_as_utf8: false,
             max_count: None,
@@ -103,6 +106,7 @@ impl SearchConfig {
             scope: SearchScope::default(),
             columns: Vec::new(),
             icolumns: Vec::new(),
+            tables: Vec::new(),
             all_types: false,
             binary_as_utf8: false,
             max_count: None,
@@ -227,12 +231,14 @@ pub(crate) fn search_paths_internal(
         SearchQuery::Where(preds)
     };
     let compiled_column_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
+    let compiled_table_filter = TableFilter::new(&config.tables)?;
     let password_store = Arc::new(PasswordStore::from_config(&config.passwords)?);
     let threads = effective_threads(config.threads);
     let file_opts = FileSearchOptions {
         scope: config.scope,
         columns: config.columns.clone(),
         icolumns: config.icolumns.clone(),
+        tables: config.tables.clone(),
         all_types: config.all_types,
         binary_as_utf8: config.binary_as_utf8,
         max_count: config.max_count,
@@ -240,6 +246,7 @@ pub(crate) fn search_paths_internal(
         parallel: threads > 1,
         collect_row_counts,
         compiled_column_filter: Some(compiled_column_filter),
+        compiled_table_filter: Some(compiled_table_filter),
         passwords: Some(password_store),
     };
 
