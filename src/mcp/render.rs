@@ -12,6 +12,7 @@ pub(super) const MAX_CELL_CHARS: usize = 500;
 const MAX_HEAD_CELL_CHARS: usize = 200;
 const MAX_WARNINGS_SHOWN: usize = 10;
 pub(super) const MAX_WARNINGS_COLLECTED: usize = 1000;
+const TABLE_FILTER_EMPTY_HINT: &str = " (Note: `tables` only matches internal tables/sheets/groups in multi-table containers like DuckDB, SQLite, Excel, and HDF5 — omit `tables` for single-table files like CSV, Parquet, Arrow, or JSONL.)";
 
 pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.char_indices();
@@ -82,6 +83,7 @@ pub(super) fn estimate_catalog_entry_bytes(entry: &CatalogEntry) -> usize {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_catalog_response(
     mut entries: Vec<CatalogEntry>,
     max_files: usize,
@@ -90,6 +92,7 @@ pub(super) fn render_catalog_response(
     max_bytes: usize,
     warnings: &[String],
     total_warnings: usize,
+    has_table_filter: bool,
 ) -> String {
     entries.sort_by(|a, b| {
         let pa = format_event_path(&a.path, &a.archive_path);
@@ -151,6 +154,9 @@ pub(super) fn render_catalog_response(
 
     if files_emitted == 0 {
         out.push_str("No matching data files found.");
+        if has_table_filter {
+            out.push_str(TABLE_FILTER_EMPTY_HINT);
+        }
     }
     if let Some(reason) = truncated_reason {
         if !out.ends_with('\n') && !out.is_empty() {
@@ -171,6 +177,7 @@ pub(super) fn render_head_response(
     max_bytes: usize,
     warnings: &[String],
     total_warnings: usize,
+    has_table_filter: bool,
 ) -> String {
     entries.sort_by(|a, b| {
         let pa = format_event_path(&a.path, &a.archive_path);
@@ -274,6 +281,9 @@ pub(super) fn render_head_response(
 
     if tables_emitted == 0 {
         out.push_str("No matching data tables found.");
+        if has_table_filter {
+            out.push_str(TABLE_FILTER_EMPTY_HINT);
+        }
     }
     if let Some(reason) = truncated_reason {
         if !out.ends_with('\n') && !out.is_empty() {
@@ -328,6 +338,7 @@ pub(super) fn render_search_response(
     max_bytes: usize,
     warnings: &[String],
     total_warnings: usize,
+    has_table_filter: bool,
 ) -> String {
     matches.sort_by(|a, b| match_sort_key(a).cmp(&match_sort_key(b)));
 
@@ -464,6 +475,9 @@ pub(super) fn render_search_response(
 
     if matches_emitted == 0 {
         out.push_str("No matches found.");
+        if has_table_filter {
+            out.push_str(TABLE_FILTER_EMPTY_HINT);
+        }
     }
     if let Some(reason) = truncated_reason {
         if !out.ends_with('\n') && !out.is_empty() {
@@ -571,7 +585,7 @@ mod tests {
             },
         ];
 
-        let rendered = render_search_response(matches, 200, false, 64 * 1024, &[], 0);
+        let rendered = render_search_response(matches, 200, false, 64 * 1024, &[], 0, false);
         let expected = "\
 a.sqlite
   [table] items
@@ -616,7 +630,7 @@ z.csv
         ];
 
         // Fits "a.csv\n  row 0: k=v1\n" (20 bytes) but not b.sqlite's header+row.
-        let rendered = render_search_response(matches, 200, false, 30, &[], 0);
+        let rendered = render_search_response(matches, 200, false, 30, &[], 0, false);
         assert!(rendered.starts_with("a.csv\n  row 0: k=v1\n"));
         assert!(!rendered.contains("b.sqlite"));
         assert!(!rendered.contains("orders:"));
@@ -635,7 +649,7 @@ z.csv
                 spans: vec![],
             },
         }];
-        let trunc_first = render_search_response(single, 200, false, 24, &[], 0);
+        let trunc_first = render_search_response(single, 200, false, 24, &[], 0, false);
         let body = trunc_first.split("\n[truncated").next().unwrap();
         assert!(body.len() <= 24);
         assert!(trunc_first.contains("[truncated at 24 bytes after 1 matches;"));
@@ -693,7 +707,7 @@ z.csv
             },
         ];
 
-        let full = render_catalog_response(entries.clone(), 200, false, false, 64 * 1024, &[], 0);
+        let full = render_catalog_response(entries.clone(), 200, false, false, 64 * 1024, &[], 0, false);
         let a_pos = full.find("a.sqlite [sqlite,").unwrap();
         let z_pos = full.find("z.csv [csv,").unwrap();
         assert!(a_pos < z_pos);
@@ -703,7 +717,7 @@ z.csv
         assert!(users_pos < orders_pos);
 
         // First entry alone exceeds max_bytes -> line-aligned truncation.
-        let trunc = render_catalog_response(entries, 200, false, false, 40, &[], 0);
+        let trunc = render_catalog_response(entries, 200, false, false, 40, &[], 0, false);
         assert!(trunc.starts_with("a.sqlite [sqlite,"));
         assert!(!trunc.contains("z.csv"));
         assert!(trunc.contains("[truncated at 40 bytes after 1 files;"));
@@ -758,7 +772,7 @@ z.csv
             },
         ];
 
-        let rendered = render_head_response(entries.clone(), 10, false, 64 * 1024, &[], 0);
+        let rendered = render_head_response(entries.clone(), 10, false, 64 * 1024, &[], 0, false);
         let expected = "\
 a.sqlite
   orders (showing 1 of 2 rows):
@@ -771,9 +785,30 @@ z.csv (first 2+ rows; +2 more cols)
   2\tNULL";
         assert_eq!(rendered, expected);
 
-        let trunc = render_head_response(entries, 10, false, 65, &[], 0);
+        let trunc = render_head_response(entries, 10, false, 65, &[], 0, false);
         assert!(trunc.starts_with("a.sqlite\n  orders"));
         assert!(!trunc.contains("z.csv"));
         assert!(trunc.contains("[truncated at 65 bytes after 1 tables;"));
+    }
+
+    #[test]
+    fn empty_responses_include_table_filter_hint_only_when_filtered() {
+        let cat_plain = render_catalog_response(vec![], 200, false, false, 64 * 1024, &[], 0, false);
+        assert_eq!(cat_plain, "No matching data files found.");
+        let cat_hint = render_catalog_response(vec![], 200, false, false, 64 * 1024, &[], 0, true);
+        assert!(cat_hint.starts_with("No matching data files found."));
+        assert!(cat_hint.contains("multi-table containers"));
+
+        let head_plain = render_head_response(vec![], 10, false, 64 * 1024, &[], 0, false);
+        assert_eq!(head_plain, "No matching data tables found.");
+        let head_hint = render_head_response(vec![], 10, false, 64 * 1024, &[], 0, true);
+        assert!(head_hint.starts_with("No matching data tables found."));
+        assert!(head_hint.contains("multi-table containers"));
+
+        let search_plain = render_search_response(vec![], 200, false, 64 * 1024, &[], 0, false);
+        assert_eq!(search_plain, "No matches found.");
+        let search_hint = render_search_response(vec![], 200, false, 64 * 1024, &[], 0, true);
+        assert!(search_hint.starts_with("No matches found."));
+        assert!(search_hint.contains("multi-table containers"));
     }
 }

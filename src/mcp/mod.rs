@@ -454,8 +454,15 @@ pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) ->
             roots[0].join(path)
         };
 
-        let canon = std::fs::canonicalize(&candidate)
-            .map_err(|e| format!("path '{raw}' could not be resolved: {e}"))?;
+        let canon = std::fs::canonicalize(&candidate).map_err(|e| {
+            if let Some((archive_part, _)) = raw.split_once("!/") {
+                format!(
+                    "path '{raw}' could not be resolved: {e}. Virtual 'archive!/member' paths cannot be passed directly — pass the archive file path ('{archive_part}') with search_zip: true instead."
+                )
+            } else {
+                format!("path '{raw}' could not be resolved: {e}")
+            }
+        })?;
         if !roots.iter().any(|r| canon.starts_with(r)) {
             return Err(format!(
                 "path '{raw}' is outside allowed MCP workspace root(s)"

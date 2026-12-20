@@ -845,3 +845,91 @@ fn mcp_dynamic_mode_without_client_roots_uses_fallback_cwd() {
             .contains("fallback.csv")
     );
 }
+
+#[test]
+fn mcp_schema_clarifications_and_self_correcting_hints() {
+    let (ws, _outside) = build_mcp_fixture();
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "head",
+                "arguments": { "paths": ["notes.csv"], "tables": ["notes"] }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "catalog",
+                "arguments": { "paths": ["notes.csv"], "tables": ["notes"] }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": { "paths": ["notes.csv"], "pattern": "alpha", "tables": ["notes"] }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "head",
+                "arguments": { "paths": ["archives/data.zip!/member.csv"] }
+            }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+    assert_eq!(resps.len(), 5);
+
+    // 1. tools/list documents multi-table-only `tables` and virtual `archive!/member` `paths`
+    let tools = resps[0]["result"]["tools"].as_array().expect("tools array");
+    for tool in tools {
+        let props = &tool["inputSchema"]["properties"];
+        let paths_desc = props["paths"]["description"].as_str().unwrap();
+        assert!(
+            paths_desc.contains("archive!/member"),
+            "{} paths description missing archive!/member note",
+            tool["name"]
+        );
+        let tables_desc = props["tables"]["description"].as_str().unwrap();
+        assert!(
+            tables_desc.contains("multi-table containers"),
+            "{} tables description missing multi-table caveat",
+            tool["name"]
+        );
+    }
+
+    // 2-4. empty results with `tables` active emit self-correcting hint
+    for (idx, resp) in resps.iter().enumerate().take(4).skip(1) {
+        assert_eq!(resp["result"]["isError"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("multi-table containers"),
+            "response {idx} missing table filter hint: {text}"
+        );
+    }
+
+    // 5. virtual archive!/member path gives actionable error referencing outer archive path
+    assert_eq!(resps[4]["result"]["isError"], true);
+    let err_text = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("Virtual 'archive!/member' paths cannot be passed directly"),
+        "unexpected error: {err_text}"
+    );
+    assert!(err_text.contains("'archives/data.zip'"), "missing archive path: {err_text}");
+}

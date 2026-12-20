@@ -70,7 +70,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files or directories (relative to workspace root or absolute inside allowed roots). Defaults to all workspace roots."
+                        "description": "Optional real files or directories on disk (relative to workspace root or absolute inside allowed roots; defaults to all workspace roots). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
                     },
                     "tables_only": {
                         "type": "boolean",
@@ -79,7 +79,7 @@ pub(super) fn tool_definitions() -> Value {
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs (skips unnamed single-table files when set)."
+                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
                     },
                     "columns": {
                         "type": "array",
@@ -142,12 +142,12 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files or directories within the allowed workspace root(s). Defaults to all workspace roots."
+                        "description": "Optional real files or directories on disk within the allowed workspace root(s). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
                     },
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs (e.g. ['Track', 'order*'])."
+                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
                     },
                     "columns": {
                         "type": "array",
@@ -220,7 +220,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files or directories within the allowed workspace root(s)."
+                        "description": "Optional real files or directories on disk within the allowed workspace root(s). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
                     },
                     "scope": {
                         "type": "array",
@@ -240,7 +240,7 @@ pub(super) fn tool_definitions() -> Value {
                     },
                     "fixed_strings": {
                         "type": "boolean",
-                        "description": "Treat pattern as a literal string."
+                        "description": "Treat pattern as a literal substring (like rg -F); use the where tool for exact typed cell equality."
                     },
                     "columns": {
                         "type": "array",
@@ -250,7 +250,7 @@ pub(super) fn tool_definitions() -> Value {
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs (skips unnamed single-table files when set)."
+                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
                     },
                     "types": {
                         "type": "array",
@@ -324,12 +324,12 @@ pub(super) fn tool_definitions() -> Value {
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs (skips unnamed single-table files when set)."
+                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
                     },
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files or directories within the allowed workspace root(s)."
+                        "description": "Optional real files or directories on disk within the allowed workspace root(s). Do not pass virtual 'archive!/member' paths — pass the archive path with search_zip: true instead."
                     },
                     "ignore_case": {
                         "type": "boolean",
@@ -598,6 +598,7 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         MAX_OUTPUT_BYTES,
         &warnings,
         total_warnings,
+        !cfg.tables.is_empty(),
     ))
 }
 
@@ -685,6 +686,7 @@ fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         MAX_OUTPUT_BYTES,
         &warnings,
         total_warnings,
+        !cfg.tables.is_empty(),
     ))
 }
 
@@ -841,6 +843,7 @@ fn run_search_tool(roots: &[PathBuf], cfg: &SearchConfig, max_total: usize) -> R
         MAX_OUTPUT_BYTES,
         &warnings,
         total_warnings,
+        !cfg.tables.is_empty(),
     ))
 }
 
