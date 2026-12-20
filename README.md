@@ -212,7 +212,7 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `--where <COL:VALUE>` | Typed `COLUMN_GLOB:VALUE` predicate (repeatable, ANDed per row; skips `PATTERN`) |
 | `-c`, `--column <GLOB>` | Restrict search to columns matching `GLOB` (case-sensitive, supports nested paths like `address.city` and Parquet leaf pruning; repeatable) |
 | `--icolumn <GLOB>` | Restrict search to columns matching `GLOB` (case-insensitive, supports nested paths; repeatable) |
-| `-m`, `--max-count <N>` | Stop searching a file after `N` matches |
+| `-m`, `--max-count <N>` | Limit matches/file (`search`/`--where`), columns/table (`--catalog`), or rows/table (`--head`) |
 | `--max-field-depth <N>` | Maximum nested field depth to descend (`0` = top-level only; default safety cap `64` emits a warning when exceeded) |
 | `--heading` | Group matches under file paths (default on a TTY) |
 | `--no-heading` | Prefix every match line with its file path (default when piped) |

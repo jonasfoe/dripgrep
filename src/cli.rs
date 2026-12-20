@@ -75,43 +75,55 @@ fn resolve_color(choice: ColorChoice, is_terminal: bool) -> bool {
 )]
 pub struct Cli {
     /// Run a read-only stdio MCP server exposing catalog, head, search, and where tools.
-    #[arg(long, conflicts_with_all = ["catalog", "head", "where_clauses", "values_only", "metadata_only", "type_list", "json"])]
+    #[arg(
+        long,
+        help_heading = "Modes",
+        conflicts_with_all = ["catalog", "head", "where_clauses", "values_only", "metadata_only", "type_list", "json"]
+    )]
     pub mcp: bool,
 
-    /// Workspace directory root allowed in --mcp mode (repeatable; defaults to current directory).
-    #[arg(long = "mcp-root", value_name = "DIR")]
+    /// Workspace directory root allowed in --mcp mode (repeatable; defaults to client roots/cwd).
+    #[arg(long = "mcp-root", value_name = "DIR", help_heading = "Modes", requires = "mcp")]
     pub mcp_roots: Vec<PathBuf>,
 
     /// Emit a compact, metadata-fast schema catalog of data files (skips row scanning and <PATTERN>).
-    #[arg(long, conflicts_with_all = ["head", "where_clauses", "values_only", "metadata_only", "type_list"])]
+    #[arg(
+        long,
+        help_heading = "Modes",
+        conflicts_with_all = ["head", "where_clauses", "values_only", "metadata_only", "type_list"]
+    )]
     pub catalog: bool,
 
     /// Preview the first rows of data files/tables (defaults to 5 rows; use -m <N> to override; skips <PATTERN>).
-    #[arg(long, conflicts_with_all = ["catalog", "mcp", "where_clauses", "schema_only", "values_only", "metadata_only", "scopes", "type_list"])]
+    #[arg(
+        long,
+        help_heading = "Modes",
+        conflicts_with_all = ["catalog", "mcp", "where_clauses", "schema_only", "values_only", "metadata_only", "scopes", "type_list"]
+    )]
     pub head: bool,
 
     /// Restrict search, where, catalog, or head to tables/sheets/groups matching GLOB (case-insensitive; repeatable).
-    #[arg(long = "table", value_name = "GLOB")]
+    #[arg(long = "table", value_name = "GLOB", help_heading = "Filtering & Limits")]
     pub tables: Vec<String>,
 
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
-    #[arg(long = "where", value_name = "COL:VALUE")]
+    #[arg(long = "where", value_name = "COL:VALUE", help_heading = "Modes")]
     pub where_clauses: Vec<String>,
 
-    /// Regular expression (or literal string with -F) followed by optional paths (or paths only with --where).
+    /// Regular expression (or literal string with -F) followed by optional paths, or paths only with --where, --catalog, or --head.
     #[arg(value_name = "PATTERN_OR_PATH")]
     pub args: Vec<String>,
 
     /// Case-insensitive search.
-    #[arg(short = 'i', long)]
+    #[arg(short = 'i', long, help_heading = "Search & Matching")]
     pub ignore_case: bool,
 
     /// Case-insensitive unless the pattern contains uppercase characters.
-    #[arg(short = 'S', long)]
+    #[arg(short = 'S', long, help_heading = "Search & Matching")]
     pub smart_case: bool,
 
     /// Treat PATTERN as a literal string instead of a regular expression.
-    #[arg(short = 'F', long)]
+    #[arg(short = 'F', long, help_heading = "Search & Matching")]
     pub fixed_strings: bool,
 
     /// Composable search scopes: all, schema, tables, values, metadata (repeatable or comma-separated).
@@ -120,48 +132,49 @@ pub struct Cli {
         value_enum,
         value_delimiter = ',',
         value_name = "SCOPE",
+        help_heading = "Search & Matching",
         conflicts_with_all = ["schema_only", "values_only", "metadata_only"]
     )]
     pub scopes: Vec<ScopeChoice>,
 
     /// Search only schema (table/sheet names and column/nested field names), skipping cell values and metadata.
-    #[arg(long, conflicts_with_all = ["values_only", "metadata_only", "scopes"])]
+    #[arg(long, help_heading = "Search & Matching", conflicts_with_all = ["values_only", "metadata_only", "scopes"])]
     pub schema_only: bool,
 
     /// Search only text cell values, skipping schema and metadata.
-    #[arg(long, conflicts_with_all = ["schema_only", "metadata_only", "scopes"])]
+    #[arg(long, help_heading = "Search & Matching", conflicts_with_all = ["schema_only", "metadata_only", "scopes"])]
     pub values_only: bool,
 
     /// Search only file/container metadata entries, skipping schema and values.
-    #[arg(long, conflicts_with_all = ["schema_only", "values_only", "scopes"])]
+    #[arg(long, help_heading = "Search & Matching", conflicts_with_all = ["schema_only", "values_only", "scopes"])]
     pub metadata_only: bool,
 
     /// Restrict search to columns matching GLOB (case-sensitive, supports nested paths like address.city; repeatable).
-    #[arg(short = 'c', long = "column", value_name = "GLOB")]
+    #[arg(short = 'c', long = "column", value_name = "GLOB", help_heading = "Filtering & Limits")]
     pub columns: Vec<String>,
 
     /// Restrict search to columns matching GLOB (case-insensitive, supports nested paths; repeatable).
-    #[arg(long = "icolumn", value_name = "GLOB")]
+    #[arg(long = "icolumn", value_name = "GLOB", help_heading = "Filtering & Limits")]
     pub icolumns: Vec<String>,
 
-    /// Stop searching a file after N matches.
-    #[arg(short = 'm', long = "max-count", value_name = "N")]
+    /// Limit per-file matches (search/where), displayed columns per table (--catalog), or rows per table (--head).
+    #[arg(short = 'm', long = "max-count", value_name = "N", help_heading = "Filtering & Limits")]
     pub max_count: Option<u64>,
 
     /// Maximum nested field depth to descend (0 = top-level columns only; default safety cap 64 emits a warning when exceeded).
-    #[arg(long = "max-field-depth", value_name = "N")]
+    #[arg(long = "max-field-depth", value_name = "N", help_heading = "Filtering & Limits")]
     pub max_field_depth: Option<usize>,
 
     /// Emit streaming NDJSON events instead of human-readable output.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output")]
     pub json: bool,
 
     /// Print file paths above grouped matches (default when stdout is a terminal).
-    #[arg(long, overrides_with = "no_heading")]
+    #[arg(long, help_heading = "Output", overrides_with = "no_heading")]
     pub heading: bool,
 
     /// Print file path prefix on every match line (default when stdout is piped).
-    #[arg(long = "no-heading", overrides_with = "heading")]
+    #[arg(long = "no-heading", help_heading = "Output", overrides_with = "heading")]
     pub no_heading: bool,
 
     /// Controls when to use ANSI colors in human-readable output (auto, always, ansi, never).
@@ -169,68 +182,69 @@ pub struct Cli {
         long = "color",
         value_enum,
         default_value_t = ColorChoice::Auto,
-        value_name = "WHEN"
+        value_name = "WHEN",
+        help_heading = "Output"
     )]
     pub color: ColorChoice,
 
     /// Respect .gitignore / .ignore rules (disabled by default).
-    #[arg(long)]
+    #[arg(long, help_heading = "Filtering & Limits")]
     pub respect_gitignore: bool,
 
     /// Skip text-based formats (CSV, TSV, JSONL, JSON), including compressed and archived copies, searching binary formats only.
-    #[arg(long)]
+    #[arg(long, help_heading = "Filtering & Limits")]
     pub no_text: bool,
 
     /// Search inside compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tzst, .tar.bz2, .tbz2, .tbz, .tar.xz, .txz, .7z).
-    #[arg(short = 'z', long = "search-zip")]
+    #[arg(short = 'z', long = "search-zip", help_heading = "Archives & Encryption")]
     pub search_zip: bool,
 
     /// Disable all archive traversal (including uncompressed .tar, Stored .zip, and .mzpeak).
-    #[arg(long = "no-archives")]
+    #[arg(long = "no-archives", help_heading = "Archives & Encryption")]
     pub no_archives: bool,
 
     /// Maximum decompressed/extracted bytes allowed per archive member (e.g. 512M, 1G, or 0 for unlimited).
-    #[arg(long = "max-archive-member-size", value_name = "SIZE")]
+    #[arg(long = "max-archive-member-size", value_name = "SIZE", help_heading = "Archives & Encryption")]
     pub max_archive_member_size: Option<String>,
 
     /// Maximum nested archive-in-archive recursion depth (default 1).
-    #[arg(long = "max-archive-depth", value_name = "N")]
+    #[arg(long = "max-archive-depth", value_name = "N", help_heading = "Archives & Encryption")]
     pub max_archive_depth: Option<usize>,
 
     /// Search non-text scalar values (numbers, booleans, dates, VARIANT) in addition to strings.
-    #[arg(long)]
+    #[arg(long, help_heading = "Search & Matching")]
     pub all_types: bool,
 
     /// Search raw binary and BLOB columns as strict UTF-8 text (invalid UTF-8 cells skipped).
-    #[arg(long = "binary-as-utf8")]
+    #[arg(long = "binary-as-utf8", help_heading = "Search & Matching")]
     pub binary_as_utf8: bool,
 
     /// Only search files matching TYPE (repeatable; run --type-list to see types).
-    #[arg(short = 't', long = "type", value_name = "TYPE")]
+    #[arg(short = 't', long = "type", value_name = "TYPE", help_heading = "Filtering & Limits")]
     pub include_types: Vec<String>,
 
     /// Exclude files matching TYPE (repeatable; run --type-list to see types).
-    #[arg(short = 'T', long = "type-not", value_name = "TYPE")]
+    #[arg(short = 'T', long = "type-not", value_name = "TYPE", help_heading = "Filtering & Limits")]
     pub exclude_types: Vec<String>,
 
     /// List all supported file format types and extensions, then exit.
-    #[arg(long)]
+    #[arg(long, help_heading = "Modes")]
     pub type_list: bool,
 
     /// Number of worker threads (0 = automatic).
-    #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0)]
+    #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0, help_heading = "Performance")]
     pub threads: usize,
 
     /// Password rule (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`; repeatable; prefer `--password-file` for real secrets).
-    #[arg(long = "password", value_name = "RULE")]
+    #[arg(long = "password", value_name = "RULE", help_heading = "Archives & Encryption")]
     pub passwords: Vec<String>,
 
     /// File containing one password rule per line (`#` comments and empty lines ignored; repeatable).
-    #[arg(long = "password-file", value_name = "FILE")]
+    #[arg(long = "password-file", value_name = "FILE", help_heading = "Archives & Encryption")]
     pub password_files: Vec<PathBuf>,
 
     /// Try conservative built-in default passwords (Excel's VelvetSweatshop, empty, password, 1234, 123456) after user-supplied rules.
-    #[arg(long)]
+    #[arg(long, help_heading = "Archives & Encryption")]
     pub try_default_passwords: bool,
 }
 
