@@ -3,7 +3,7 @@
   "name": "io.github.jonasfoe/dripgrep",
   "title": "DripGrep",
   "description": "Read-only schema catalog & search across Parquet, Arrow, DuckDB, SQLite, Excel, HDF5 & CSV.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "repository": {
     "url": "https://github.com/jonasfoe/dripgrep",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "dripgrep",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
