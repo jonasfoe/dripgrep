@@ -15,6 +15,7 @@ use crate::credentials::PasswordConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
 use crate::format::archive::parse_byte_size;
+use crate::head::{DEFAULT_HEAD_ROWS, HeadConfig, HeadPrinter, head_paths_cancellable};
 use crate::matcher::MatcherOptions;
 use crate::mcp::{McpRootPolicy, run_stdio_server_with_policy};
 use crate::model::Format;
@@ -70,11 +71,11 @@ fn resolve_color(choice: ColorChoice, is_terminal: bool) -> bool {
     name = "dripgrep",
     version,
     about = "ripgrep-class search for structured columnar data — dripping with speed.",
-    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]...\n       dripgrep --mcp [--mcp-root <DIR>]..."
+    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]...\n       dripgrep [OPTIONS] --head [PATHS]...\n       dripgrep --mcp [--mcp-root <DIR>]..."
 )]
 pub struct Cli {
-    /// Run a read-only stdio MCP server exposing catalog, search, and where tools.
-    #[arg(long, conflicts_with_all = ["catalog", "where_clauses", "values_only", "metadata_only", "type_list", "json"])]
+    /// Run a read-only stdio MCP server exposing catalog, head, search, and where tools.
+    #[arg(long, conflicts_with_all = ["catalog", "head", "where_clauses", "values_only", "metadata_only", "type_list", "json"])]
     pub mcp: bool,
 
     /// Workspace directory root allowed in --mcp mode (repeatable; defaults to current directory).
@@ -82,8 +83,16 @@ pub struct Cli {
     pub mcp_roots: Vec<PathBuf>,
 
     /// Emit a compact, metadata-fast schema catalog of data files (skips row scanning and <PATTERN>).
-    #[arg(long, conflicts_with_all = ["where_clauses", "values_only", "metadata_only", "type_list"])]
+    #[arg(long, conflicts_with_all = ["head", "where_clauses", "values_only", "metadata_only", "type_list"])]
     pub catalog: bool,
+
+    /// Preview the first rows of data files/tables (defaults to 5 rows; use -m <N> to override; skips <PATTERN>).
+    #[arg(long, conflicts_with_all = ["catalog", "mcp", "where_clauses", "schema_only", "values_only", "metadata_only", "scopes", "type_list"])]
+    pub head: bool,
+
+    /// Restrict --head preview to tables/sheets/groups matching GLOB (case-insensitive; repeatable).
+    #[arg(long = "table", value_name = "GLOB")]
+    pub tables: Vec<String>,
 
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
     #[arg(long = "where", value_name = "COL:VALUE")]
@@ -268,7 +277,7 @@ impl Cli {
             SearchScope::default()
         };
 
-        let (pattern, paths) = if self.catalog || !self.where_clauses.is_empty() {
+        let (pattern, paths) = if self.catalog || self.head || !self.where_clauses.is_empty() {
             let paths = if self.args.is_empty() {
                 vec![PathBuf::from(".")]
             } else {
@@ -315,6 +324,53 @@ impl Cli {
             max_archive_member_size,
             max_archive_depth: self.max_archive_depth,
             threads: self.threads,
+            passwords: PasswordConfig {
+                rules: self.passwords,
+                files: self.password_files,
+                try_default_passwords: self.try_default_passwords,
+                read_env: true,
+            },
+        })
+    }
+
+    /// Convert parsed CLI arguments into a [`HeadConfig`], validating `-t` / `-T` types and byte limits.
+    pub fn try_into_head_config(self) -> Result<HeadConfig, DripError> {
+        let include_types = parse_format_list(&self.include_types)?;
+        let exclude_types = parse_format_list(&self.exclude_types)?;
+        let max_archive_member_size = self
+            .max_archive_member_size
+            .as_deref()
+            .map(parse_byte_size)
+            .transpose()?;
+        let paths = if self.args.is_empty() {
+            vec![PathBuf::from(".")]
+        } else {
+            self.args.into_iter().map(PathBuf::from).collect()
+        };
+        let rows = self
+            .max_count
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(DEFAULT_HEAD_ROWS);
+
+        Ok(HeadConfig {
+            paths,
+            walk: WalkOptions {
+                respect_gitignore: self.respect_gitignore,
+                no_text: self.no_text,
+                search_zip: self.search_zip,
+                no_archives: self.no_archives,
+                include_types,
+                exclude_types,
+                ..WalkOptions::default()
+            },
+            columns: self.columns,
+            icolumns: self.icolumns,
+            tables: self.tables,
+            rows,
+            max_columns: None,
+            binary_as_utf8: self.binary_as_utf8,
+            max_archive_member_size,
+            max_archive_depth: self.max_archive_depth,
             passwords: PasswordConfig {
                 rules: self.passwords,
                 files: self.password_files,
@@ -392,8 +448,10 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if !cli.catalog && cli.where_clauses.is_empty() && cli.args.is_empty() {
-        eprintln!("dripgrep: missing search <PATTERN> (or specify --where <COL:VALUE> or --catalog)");
+    if !cli.catalog && !cli.head && cli.where_clauses.is_empty() && cli.args.is_empty() {
+        eprintln!(
+            "dripgrep: missing search <PATTERN> (or specify --where <COL:VALUE>, --catalog, or --head)"
+        );
         return ExitCode::from(2);
     }
     if cli.catalog
@@ -422,6 +480,59 @@ pub fn run() -> ExitCode {
     let color_out = !cli.json && resolve_color(cli.color, stdout.is_terminal());
     let color_err = !cli.json && resolve_color(cli.color, stderr.is_terminal());
     let is_catalog = cli.catalog;
+    let is_head = cli.head;
+
+    if is_head {
+        let head_config = match cli.try_into_head_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("dripgrep: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut printer =
+            HeadPrinter::new(output_format, BufWriter::new(stdout.lock()), stderr.lock())
+                .with_heading(heading)
+                .with_color_streams(color_out, color_err);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut io_err: Option<io::Error> = None;
+        let res = head_paths_cancellable(&head_config, cancel, &mut |event| {
+            if let Err(err) = printer.write_event(&event) {
+                io_err = Some(err);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+
+        if io_err.is_none()
+            && let Err(err) = printer.flush()
+        {
+            io_err = Some(err);
+        }
+
+        if let Some(err) = io_err {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("dripgrep: write error: {err}");
+            return ExitCode::from(2);
+        }
+
+        return match res {
+            Ok(summary) => {
+                if summary.files_sampled > 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(err) => {
+                eprintln!("dripgrep: {err}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let config = match cli.try_into_config() {
         Ok(cfg) => cfg,
         Err(err) => {

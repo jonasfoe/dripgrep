@@ -249,3 +249,71 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
 
     Ok(stats)
 }
+
+/// Preview the first rows of an Arrow IPC file or stream.
+pub(crate) fn head_arrow_ipc_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)?;
+    head_arrow_ipc_reader(file, opts, cancel)
+}
+
+/// Preview the first rows of an Arrow IPC `Read + Seek` source.
+pub(crate) fn head_arrow_ipc_reader<R: Read + Seek>(
+    mut reader: R,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    let (ipc_kind, schema) = IpcReader::probe(&mut reader)?;
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let nested_flags: Vec<bool> = schema
+        .fields()
+        .iter()
+        .map(|f| crate::text::is_nested_container(f.data_type()))
+        .collect();
+    let (selected, columns_truncated) = crate::head::select_head_columns(
+        &names,
+        Some(&nested_flags),
+        &opts.col_filter,
+        opts.max_columns,
+    );
+    if selected.is_empty() && columns_truncated.is_none() {
+        return Ok(Vec::new());
+    }
+
+    let columns: Vec<String> = selected.iter().map(|&i| names[i].to_owned()).collect();
+    if opts.rows == 0 || selected.is_empty() {
+        return Ok(vec![crate::head::HeadTable {
+            name: None,
+            object_type: None,
+            total_rows: None,
+            columns,
+            columns_truncated,
+            rows: Vec::new(),
+            has_more_rows: false,
+        }]);
+    }
+
+    let projected = IpcReader::open_projected(&mut reader, ipc_kind, selected)?;
+    let (rows, has_more_rows) =
+        crate::head::record_batches_to_head_rows(projected, opts.rows, opts.binary_as_utf8)?;
+
+    Ok(vec![crate::head::HeadTable {
+        name: None,
+        object_type: None,
+        total_rows: None,
+        columns,
+        columns_truncated,
+        rows,
+        has_more_rows,
+    }])
+}

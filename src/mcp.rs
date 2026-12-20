@@ -1,7 +1,7 @@
 //! Zero-dependency, read-only stdio MCP server for `dripgrep --mcp`.
 //!
-//! Exposes three workspace-confined tools over newline-delimited JSON-RPC 2.0:
-//! `catalog`, `search`, and `where`. Streams with early cancellation, then sorts
+//! Exposes four workspace-confined tools over newline-delimited JSON-RPC 2.0:
+//! `catalog`, `head`, `search`, and `where`. Streams with early cancellation, then sorts
 //! and groups bounded results into a token-efficient MCP-specific format.
 
 use std::fmt::Write as _;
@@ -18,6 +18,9 @@ use crate::catalog::{CatalogEntry, CatalogEvent, CatalogPrinter, catalog_paths_c
 use crate::credentials::PasswordConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
+use crate::head::{
+    HeadConfig, HeadEntry, HeadEvent, escape_tsv_cell, format_row_summary, head_paths_cancellable,
+};
 use crate::matcher::MatcherOptions;
 use crate::model::{Format, MatchKind, SearchEvent, format_event_path};
 use crate::output::{OutputFormat, format_column_path, single_line};
@@ -37,13 +40,22 @@ const MAX_MATCHES_PER_FILE_LIMIT: u64 = 500;
 const DEFAULT_MAX_TOTAL_MATCHES: usize = 200;
 const MAX_TOTAL_MATCHES_LIMIT: usize = 2000;
 
-const MCP_INSTRUCTIONS: &str = "ripgrep for structured data and schemas — fast, read-only, workspace-confined recursive search and schema discovery across Parquet, Arrow/IPC/Feather, DuckDB, SQLite, Excel (.xlsx), HDF5/AnnData/NetCDF-4, CSV/TSV, JSONL/JSON, .gz/.zst streams, and .tar/.zip/.mzpeak/.tacozip archives.\n\
-Reach for these tools the same way you use `rg`/grep in a codebase — before writing ad-hoc Python or SQL scripts — to map unknown data folders, find which table or file holds a column, and trace values or IDs across formats.\n\
+const DEFAULT_HEAD_LIMIT: usize = 5;
+const MAX_HEAD_LIMIT: usize = 50;
+const DEFAULT_HEAD_MAX_COLUMNS: usize = 30;
+const MAX_HEAD_COLUMNS_LIMIT: usize = 200;
+const DEFAULT_HEAD_MAX_TABLES: usize = 10;
+const MAX_HEAD_TABLES_LIMIT: usize = 50;
+const MAX_HEAD_CELL_CHARS: usize = 200;
+
+const MCP_INSTRUCTIONS: &str = "ripgrep for structured data and schemas — fast, read-only, workspace-confined recursive search, schema discovery, and row previews across Parquet, Arrow/IPC/Feather, DuckDB, SQLite, Excel (.xlsx), HDF5/AnnData/NetCDF-4, CSV/TSV, JSONL/JSON, .gz/.zst streams, and .tar/.zip/.mzpeak/.tacozip archives.\n\
+Reach for these tools the same way you use `rg`/grep in a codebase — before writing ad-hoc Python or SQL scripts — to map unknown data folders, preview sample rows, find which table or file holds a column, and trace values or IDs across formats.\n\
 Workflow:\n\
 1. Start with `catalog` to map files, tables/sheets, sizes, cheap row counts, and column names/types without scanning row data.\n\
-2. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits.\n\
+2. Use `head` to preview the first few rows (TSV, default 5) of a file or table to inspect value formats, prefixes, and sample data.\n\
+3. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits.\n\
 Defaults: `.gitignore` is NOT respected by default; plain `.json` is off by default (pass `types: [\"json\"]`); compressed archives require `search_zip: true`; numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`.\n\
-Keep outputs focused with `paths`, `columns`, `types`, `tables_only`, and small match limits.";
+Keep outputs focused with `paths`, `tables`, `columns`, `types`, `tables_only`, and small limits.";
 
 /// Root-confinement policy for [`run_stdio_server_with_policy`] and [`run_mcp_server_with_policy`].
 #[derive(Debug, Clone)]
@@ -522,6 +534,80 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "head",
+            "title": "Preview First Rows of Data Files",
+            "description": "Fast first-N-rows preview (like `head`) across Parquet, Arrow/IPC, DuckDB, SQLite, Excel (.xlsx), HDF5 tabular datasets, CSV/TSV, JSONL, optional JSON, and archives. Returns compact TSV tables grouped by file and table.",
+            "annotations": read_only_annotations(),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional files or directories within the allowed workspace root(s). Defaults to all workspace roots."
+                    },
+                    "tables": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive table/sheet/group globs (e.g. ['Track', 'order*'])."
+                    },
+                    "columns": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive column/nested-path globs."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum preview rows per table (default 5, max 50)."
+                    },
+                    "max_columns": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum columns displayed per table (default 30, max 200)."
+                    },
+                    "max_tables": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum tables/files emitted across the call (default 10, max 50)."
+                    },
+                    "types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Include only these format IDs/aliases (pass ['json'] for plain .json)."
+                    },
+                    "exclude_types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Exclude these format IDs/aliases."
+                    },
+                    "no_text": {
+                        "type": "boolean",
+                        "description": "Skip text formats (CSV, TSV, JSONL, JSON)."
+                    },
+                    "binary_as_utf8": {
+                        "type": "boolean",
+                        "description": "Render valid UTF-8 binary/BLOB cells as text instead of <binary N B>."
+                    },
+                    "search_zip": {
+                        "type": "boolean",
+                        "description": "Also inspect compressed archives (-z)."
+                    },
+                    "no_archives": {
+                        "type": "boolean",
+                        "description": "Disable all archive traversal."
+                    },
+                    "respect_gitignore": {
+                        "type": "boolean",
+                        "description": "Respect .gitignore/.ignore rules (false by default)."
+                    }
+                }
+            }
+        },
+        {
             "name": "search",
             "title": "Search Structured Data Files",
             "description": "ripgrep (`rg`) for structured data and schemas: fast regex or literal search across table/sheet names, column/nested field names, text cell values, and file metadata in local data files and archives.",
@@ -706,6 +792,7 @@ fn handle_tools_call(roots: &[PathBuf], id: Value, params: &Value) -> Value {
 
     let result = match name {
         "catalog" => call_catalog(roots, args),
+        "head" => call_head(roots, args),
         "search" => call_search(roots, args),
         "where" => call_where(roots, args),
         _ => return json_error(id, -32602, format!("Unknown tool: {name}")),
@@ -1120,6 +1207,214 @@ fn render_catalog_response(
     out.trim_end().to_owned()
 }
 
+fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
+    let raw_paths = get_string_array(args, "paths")?;
+    let paths = resolve_confined_paths(roots, &raw_paths)?;
+    let walk = build_walk_options(args)?;
+    let tables = get_string_array(args, "tables")?;
+    let icolumns = get_string_array(args, "columns")?;
+    let limit = get_u64(args, "limit")?
+        .map(|n| (n as usize).clamp(1, MAX_HEAD_LIMIT))
+        .unwrap_or(DEFAULT_HEAD_LIMIT);
+    let max_columns = get_u64(args, "max_columns")?
+        .map(|n| (n as usize).clamp(1, MAX_HEAD_COLUMNS_LIMIT))
+        .unwrap_or(DEFAULT_HEAD_MAX_COLUMNS);
+    let max_tables = get_u64(args, "max_tables")?
+        .map(|n| (n as usize).clamp(1, MAX_HEAD_TABLES_LIMIT))
+        .unwrap_or(DEFAULT_HEAD_MAX_TABLES);
+
+    let cfg = HeadConfig {
+        paths,
+        walk,
+        columns: Vec::new(),
+        icolumns,
+        tables,
+        rows: limit,
+        max_columns: Some(max_columns),
+        binary_as_utf8: get_bool(args, "binary_as_utf8")?,
+        max_archive_member_size: None,
+        max_archive_depth: None,
+        passwords: no_env_passwords(),
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut entries = Vec::new();
+    let mut tables_collected = 0usize;
+    let mut warnings = Vec::new();
+    let mut total_warnings = 0usize;
+    let mut truncated_by_tables = false;
+
+    head_paths_cancellable(&cfg, cancel, &mut |ev| match ev {
+        HeadEvent::Head(mut entry) => {
+            if tables_collected >= max_tables {
+                truncated_by_tables = true;
+                return ControlFlow::Break(());
+            }
+            let remaining = max_tables - tables_collected;
+            if entry.tables.len() > remaining {
+                entry.tables.truncate(remaining);
+                truncated_by_tables = true;
+            }
+            entry.path = relativize_path(roots, &entry.path);
+            tables_collected += entry.tables.len();
+            entries.push(entry);
+            if truncated_by_tables {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+        HeadEvent::Warning {
+            path,
+            archive_path,
+            message,
+            ..
+        } => {
+            total_warnings += 1;
+            if warnings.len() < MAX_WARNINGS_COLLECTED {
+                let rel = relativize_path(roots, &path);
+                warnings.push(format!(
+                    "{}: {message}",
+                    format_event_path(&rel, &archive_path)
+                ));
+            }
+            ControlFlow::Continue(())
+        }
+    })
+    .map_err(|e| e.to_string())?;
+
+    Ok(render_head_response(
+        entries,
+        max_tables,
+        truncated_by_tables,
+        MAX_OUTPUT_BYTES,
+        &warnings,
+        total_warnings,
+    ))
+}
+
+fn render_head_response(
+    mut entries: Vec<HeadEntry>,
+    max_tables: usize,
+    truncated_by_tables: bool,
+    max_bytes: usize,
+    warnings: &[String],
+    total_warnings: usize,
+) -> String {
+    entries.sort_by(|a, b| {
+        let pa = format_event_path(&a.path, &a.archive_path);
+        let pb = format_event_path(&b.path, &b.archive_path);
+        pa.cmp(&pb)
+    });
+
+    let mut out = String::new();
+    let mut tables_emitted = 0usize;
+    let mut truncated_reason: Option<String> = None;
+
+    'outer: for entry in entries {
+        let display_path = format_event_path(&entry.path, &entry.archive_path);
+        let single_unnamed = entry.tables.len() == 1 && entry.tables[0].name.is_none();
+        let mut emitted_file_header = false;
+
+        for tbl in &entry.tables {
+            let mut chunk = String::new();
+            let row_summary = format_row_summary(tbl.rows.len(), tbl.total_rows, tbl.has_more_rows);
+            let meta_summary = match tbl.columns_truncated {
+                Some(more) => format!("{row_summary}; +{more} more cols"),
+                None => row_summary,
+            };
+
+            let indent = if single_unnamed {
+                if !out.is_empty() {
+                    chunk.push('\n');
+                }
+                let _ = writeln!(chunk, "{display_path} ({meta_summary})");
+                "  "
+            } else {
+                if !emitted_file_header {
+                    if !out.is_empty() {
+                        chunk.push('\n');
+                    }
+                    let _ = writeln!(chunk, "{display_path}");
+                }
+                if let Some(name) = tbl.name.as_deref() {
+                    let _ = writeln!(chunk, "  {name} ({meta_summary}):");
+                } else {
+                    let _ = writeln!(chunk, "  ({meta_summary}):");
+                }
+                "    "
+            };
+
+            if !tbl.columns.is_empty() {
+                chunk.push_str(indent);
+                for (idx, col) in tbl.columns.iter().enumerate() {
+                    if idx > 0 {
+                        chunk.push('\t');
+                    }
+                    let escaped = escape_tsv_cell(col);
+                    chunk.push_str(&truncate_chars(&escaped, MAX_HEAD_CELL_CHARS));
+                }
+                chunk.push('\n');
+
+                for row in &tbl.rows {
+                    chunk.push_str(indent);
+                    for (idx, cell) in row.iter().enumerate() {
+                        if idx > 0 {
+                            chunk.push('\t');
+                        }
+                        match cell {
+                            Some(val) => {
+                                let escaped = escape_tsv_cell(val);
+                                chunk.push_str(&truncate_chars(&escaped, MAX_HEAD_CELL_CHARS));
+                            }
+                            None => chunk.push_str("NULL"),
+                        }
+                    }
+                    chunk.push('\n');
+                }
+            }
+
+            if !out.is_empty() && out.len() + chunk.len() > max_bytes {
+                truncated_reason = Some(format!(
+                    "[truncated at {max_bytes} bytes after {tables_emitted} tables; narrow with paths, tables, columns, limit, or max_columns]"
+                ));
+                break 'outer;
+            }
+            if out.is_empty() && chunk.len() > max_bytes {
+                out.push_str(&truncate_bytes_utf8(&chunk, max_bytes, true));
+                tables_emitted = 1;
+                truncated_reason = Some(format!(
+                    "[truncated at {max_bytes} bytes after {tables_emitted} tables; narrow with paths, tables, columns, limit, or max_columns]"
+                ));
+                break 'outer;
+            }
+
+            out.push_str(&chunk);
+            emitted_file_header = true;
+            tables_emitted += 1;
+        }
+    }
+
+    if truncated_reason.is_none() && truncated_by_tables {
+        truncated_reason = Some(format!(
+            "[truncated at {max_tables} tables; narrow with paths, tables, types, or max_tables]"
+        ));
+    }
+
+    if tables_emitted == 0 {
+        out.push_str("No matching data tables found.");
+    }
+    if let Some(reason) = truncated_reason {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&reason);
+        out.push('\n');
+    }
+    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.trim_end().to_owned()
+}
+
 fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let pattern = args
         .get("pattern")
@@ -1462,9 +1757,10 @@ fn render_search_response(
 mod tests {
     use super::{
         CollectedMatch, file_uri_to_path_for, format_warnings_footer, render_catalog_response,
-        render_search_response,
+        render_head_response, render_search_response,
     };
     use crate::catalog::{CatalogColumn, CatalogEntry, CatalogTable};
+    use crate::head::{HeadEntry, HeadTable};
     use crate::model::{Format, MatchKind};
     use std::path::PathBuf;
 
@@ -1744,5 +2040,60 @@ z.csv
         assert!(footer.contains("- file_09.parquet: bad"));
         assert!(!footer.contains("file_10.parquet"));
         assert!(footer.contains("(+5 more warning(s))"));
+    }
+
+    #[test]
+    fn render_head_sorts_groups_formats_tsv_and_truncates() {
+        let entries = vec![
+            HeadEntry {
+                path: PathBuf::from("z.csv"),
+                archive_path: vec![],
+                format: Format::Csv,
+                tables: vec![HeadTable {
+                    name: None,
+                    object_type: None,
+                    total_rows: None,
+                    columns: vec!["id".to_owned(), "note".to_owned()],
+                    columns_truncated: Some(2),
+                    rows: vec![
+                        vec![Some("1".to_owned()), Some("a\tb".to_owned())],
+                        vec![Some("2".to_owned()), None],
+                    ],
+                    has_more_rows: true,
+                }],
+            },
+            HeadEntry {
+                path: PathBuf::from("a.sqlite"),
+                archive_path: vec![],
+                format: Format::Sqlite,
+                tables: vec![HeadTable {
+                    name: Some("orders".to_owned()),
+                    object_type: Some("table".to_owned()),
+                    total_rows: Some(2),
+                    columns: vec!["id".to_owned(), "status".to_owned()],
+                    columns_truncated: None,
+                    rows: vec![vec![Some("10".to_owned()), Some("ok".to_owned())]],
+                    has_more_rows: true,
+                }],
+            },
+        ];
+
+        let rendered = render_head_response(entries.clone(), 10, false, 64 * 1024, &[], 0);
+        let expected = "\
+a.sqlite
+  orders (showing 1 of 2 rows):
+    id\tstatus
+    10\tok
+
+z.csv (first 2+ rows; +2 more cols)
+  id\tnote
+  1\ta\\tb
+  2\tNULL";
+        assert_eq!(rendered, expected);
+
+        let trunc = render_head_response(entries, 10, false, 65, &[], 0);
+        assert!(trunc.starts_with("a.sqlite\n  orders"));
+        assert!(!trunc.contains("z.csv"));
+        assert!(trunc.contains("[truncated at 65 bytes after 1 tables;"));
     }
 }

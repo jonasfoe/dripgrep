@@ -84,63 +84,67 @@ pub(crate) fn search_xlsx_cancellable(
     search_xlsx_reader(path, &[], file, query, opts, cancel, sink)
 }
 
-/// Search an Excel `.xlsx` workbook from any `Read + Seek` source (file, `FileSlice`, or buffer),
-/// transparently decrypting CFB-wrapped password-protected OOXML workbooks when needed.
-pub(crate) fn search_xlsx_reader<R: Read + Seek>(
-    path: &Path,
-    archive_path: &[String],
-    mut reader: R,
-    query: &SearchQuery,
-    opts: &FileSearchOptions,
-    cancel: &AtomicBool,
-    sink: &mut dyn FnMut(SearchEvent),
-) -> Result<FileStats, DripError> {
-    let col_filter = opts.effective_column_filter()?;
-    if !is_cfb_office_from(&mut reader) {
-        reader.seek(SeekFrom::Start(0))?;
-        let mut workbook = open_workbook_from_rs::<Xlsx<_>, _>(BufReader::new(reader))
-            .map_err(|e| DripError::Xlsx(e.to_string()))?;
-        return search_xlsx_workbook(
-            path,
-            archive_path,
-            &mut workbook,
-            query,
-            &col_filter,
-            opts,
-            cancel,
-            sink,
-        );
+enum OpenedXlsx<R: Read + Seek> {
+    Plain(Xlsx<BufReader<R>>),
+    Decrypted(Xlsx<Cursor<Vec<u8>>>),
+}
+
+impl<R: Read + Seek> OpenedXlsx<R> {
+    fn visit<T>(&mut self, f: impl FnOnce(&mut dyn WorkbookLike) -> T) -> T {
+        match self {
+            Self::Plain(wb) => f(wb),
+            Self::Decrypted(wb) => f(wb),
+        }
+    }
+}
+
+trait WorkbookLike {
+    fn wb_sheet_names(&self) -> Vec<String>;
+    fn wb_worksheet_range(&mut self, name: &str) -> Result<calamine::Range<Data>, DripError>;
+}
+
+impl<RS: Read + Seek> WorkbookLike for Xlsx<RS> {
+    fn wb_sheet_names(&self) -> Vec<String> {
+        Reader::sheet_names(self)
     }
 
-    let candidates = opts.password_candidates(CredentialTarget::archive_member(path, archive_path));
-    if candidates.is_empty() {
+    fn wb_worksheet_range(&mut self, name: &str) -> Result<calamine::Range<Data>, DripError> {
+        Reader::worksheet_range(self, name).map_err(|e| DripError::Xlsx(e.to_string()))
+    }
+}
+
+fn open_xlsx_workbook<R: Read + Seek>(
+    mut reader: R,
+    candidates: impl FnOnce() -> Vec<String>,
+    cancel: &AtomicBool,
+) -> Result<Option<OpenedXlsx<R>>, DripError> {
+    if !is_cfb_office_from(&mut reader) {
+        reader.seek(SeekFrom::Start(0))?;
+        let workbook = open_workbook_from_rs::<Xlsx<_>, _>(BufReader::new(reader))
+            .map_err(|e| DripError::Xlsx(e.to_string()))?;
+        return Ok(Some(OpenedXlsx::Plain(workbook)));
+    }
+
+    let list = candidates();
+    if list.is_empty() {
         return Err(DripError::Encrypted(
             "encrypted Excel workbook requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
         ));
     }
 
     let mut decrypted = Vec::new();
-    for pw in &candidates {
+    for pw in &list {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(FileStats::default());
+            return Ok(None);
         }
         reader.seek(SeekFrom::Start(0))?;
         decrypted.clear();
         match decrypt_ooxml_to(&mut reader, &mut decrypted, pw, IntegrityPolicy::default()) {
             Ok(_) => {
-                let mut workbook =
+                let workbook =
                     open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(std::mem::take(&mut decrypted)))
                         .map_err(|e| DripError::Xlsx(e.to_string()))?;
-                return search_xlsx_workbook(
-                    path,
-                    archive_path,
-                    &mut workbook,
-                    query,
-                    &col_filter,
-                    opts,
-                    cancel,
-                    sink,
-                );
+                return Ok(Some(OpenedXlsx::Decrypted(workbook)));
             }
             Err(OfficeCryptoError::WrongPassword) => continue,
             Err(OfficeCryptoError::UnsupportedEncryptionVersion(maj, min)) => {
@@ -162,12 +166,145 @@ pub(crate) fn search_xlsx_reader<R: Read + Seek>(
     }
 
     if cancel.load(Ordering::Relaxed) {
-        return Ok(FileStats::default());
+        return Ok(None);
     }
 
     Err(DripError::Encrypted(
         "encrypted Excel workbook could not be decrypted with the supplied password(s)".to_owned(),
     ))
+}
+
+/// Search an Excel `.xlsx` workbook from any `Read + Seek` source (file, `FileSlice`, or buffer),
+/// transparently decrypting CFB-wrapped password-protected OOXML workbooks when needed.
+pub(crate) fn search_xlsx_reader<R: Read + Seek>(
+    path: &Path,
+    archive_path: &[String],
+    reader: R,
+    query: &SearchQuery,
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<FileStats, DripError> {
+    let col_filter = opts.effective_column_filter()?;
+    let Some(mut opened) = open_xlsx_workbook(
+        reader,
+        || opts.password_candidates(CredentialTarget::archive_member(path, archive_path)),
+        cancel,
+    )?
+    else {
+        return Ok(FileStats::default());
+    };
+    match &mut opened {
+        OpenedXlsx::Plain(wb) => {
+            search_xlsx_workbook(path, archive_path, wb, query, &col_filter, opts, cancel, sink)
+        }
+        OpenedXlsx::Decrypted(wb) => {
+            search_xlsx_workbook(path, archive_path, wb, query, &col_filter, opts, cancel, sink)
+        }
+    }
+}
+
+fn format_xlsx_head_cell(cell: &Data) -> Option<String> {
+    match cell {
+        Data::Empty => None,
+        Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => Some(s.clone()),
+        Data::Int(v) => Some(v.to_string()),
+        Data::Float(f) => Some(format_excel_float(*f)),
+        Data::Bool(b) => Some(b.to_string()),
+        Data::DateTime(dt) => Some(dt.to_string()),
+        Data::Error(e) => Some(format!("{e:?}")),
+    }
+}
+
+/// Preview the first rows of worksheets in an Excel `.xlsx` workbook.
+pub(crate) fn head_xlsx_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    let file = File::open(path)?;
+    head_xlsx_reader(path, &[], file, opts, cancel)
+}
+
+/// Preview the first rows of an Excel `.xlsx` workbook from any `Read + Seek` source.
+pub(crate) fn head_xlsx_reader<R: Read + Seek>(
+    path: &Path,
+    archive_path: &[String],
+    reader: R,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    let Some(mut opened) = open_xlsx_workbook(
+        reader,
+        || opts.password_candidates(CredentialTarget::archive_member(path, archive_path)),
+        cancel,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+
+    opened.visit(|wb| {
+        let mut out = Vec::new();
+        for sheet_name in wb.wb_sheet_names() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if !opts.table_filter.matches_named(&sheet_name) {
+                continue;
+            }
+            let range = wb.wb_worksheet_range(&sheet_name)?;
+            let total_rows = Some(range.height().saturating_sub(1) as u64);
+            let mut rows_iter = range.rows();
+            let Some(header_row) = rows_iter.next() else {
+                continue;
+            };
+            let headers: Vec<String> = header_row
+                .iter()
+                .enumerate()
+                .map(|(idx, cell)| cell_header_name(cell, idx))
+                .collect();
+            let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+            let (selected, columns_truncated) = crate::head::select_head_columns(
+                &header_refs,
+                None,
+                &opts.col_filter,
+                opts.max_columns,
+            );
+            if selected.is_empty() && columns_truncated.is_none() {
+                continue;
+            }
+
+            let columns: Vec<String> = selected.iter().map(|&i| headers[i].clone()).collect();
+            let mut rows = Vec::with_capacity(opts.rows.min(64));
+            let mut has_more_rows = false;
+
+            for row in rows_iter {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if rows.len() >= opts.rows {
+                    has_more_rows = true;
+                    break;
+                }
+                let cells = selected
+                    .iter()
+                    .map(|&col_idx| row.get(col_idx).and_then(format_xlsx_head_cell))
+                    .collect();
+                rows.push(cells);
+            }
+
+            out.push(crate::head::HeadTable {
+                name: Some(sheet_name),
+                object_type: Some("sheet".to_owned()),
+                total_rows,
+                columns,
+                columns_truncated,
+                rows,
+                has_more_rows,
+            });
+        }
+        Ok(out)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

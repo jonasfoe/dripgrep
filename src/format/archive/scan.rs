@@ -17,16 +17,19 @@ use zip::ZipArchive;
 
 use crate::credentials::CredentialTarget;
 use crate::error::DripError;
-use crate::format::arrow_ipc::search_arrow_ipc_reader;
+use crate::format::arrow_ipc::{head_arrow_ipc_reader, search_arrow_ipc_reader};
 use crate::format::container::{ByteRange, FileSlice, FileSliceCursor, normalize_archive_member};
-use crate::format::delimited::search_delimited_reader;
+use crate::format::delimited::{head_delimited_reader, search_delimited_reader};
 #[cfg(feature = "duckdb")]
-use crate::format::duckdb::search_duckdb_file;
-use crate::format::jsonl::{search_json_reader, search_jsonl_reader};
-use crate::format::parquet::search_parquet_reader;
-use crate::format::sqlite::search_sqlite_file;
-use crate::format::xlsx::search_xlsx_reader;
+use crate::format::duckdb::{head_duckdb_file, search_duckdb_file};
+use crate::format::jsonl::{
+    head_json_reader, head_jsonl_reader, search_json_reader, search_jsonl_reader,
+};
+use crate::format::parquet::{head_parquet_reader, search_parquet_reader};
+use crate::format::sqlite::{head_sqlite_file, search_sqlite_file};
+use crate::format::xlsx::{head_xlsx_reader, search_xlsx_reader};
 use crate::format::{FileSearchOptions, wrap_member_stream_bufread};
+use crate::head::{HeadEvent, HeadFileOptions};
 use crate::matcher::SearchQuery;
 use crate::model::{
     ArchiveKind, EngineClass, FileStats, Format, SearchEvent, WarningCode, format_from_db_magic,
@@ -37,26 +40,99 @@ use crate::walk::WalkOptions;
 
 use super::{
     ArchiveOptions, BoundedReader, ExtractedData, MAX_MANIFEST_BYTES, TempSpillBudget,
-    accept_member_format, emit_member_result, extract_bounded, extract_to_temp_file,
-    flatten_json_manifest, is_container_json_manifest, is_zip_encrypted_error,
-    make_archive_warning, might_accept_db_member, search_hdf5_bounded_member,
+    accept_member_format, emit_head_member_result, emit_member_result, extract_bounded,
+    extract_to_temp_file, flatten_json_manifest, head_hdf5_bounded_member,
+    is_container_json_manifest, is_zip_encrypted_error, make_archive_warning,
+    might_accept_db_member, search_hdf5_bounded_member,
 };
+
+pub(super) enum ArchiveMode<'a> {
+    Search {
+        query: &'a SearchQuery,
+        file_opts: &'a FileSearchOptions,
+        emit: &'a mut dyn FnMut(Vec<SearchEvent>),
+    },
+    Head {
+        head_opts: &'a HeadFileOptions,
+        emit: &'a mut dyn FnMut(HeadEvent),
+    },
+}
 
 pub(super) struct ArchiveContext<'a> {
     pub(super) outer_path: &'a Path,
     pub(super) outer_kind: ArchiveKind,
     pub(super) allow_compressed: bool,
-    pub(super) query: &'a SearchQuery,
     pub(super) walk_opts: &'a WalkOptions,
-    pub(super) file_opts: &'a FileSearchOptions,
     pub(super) archive_opts: ArchiveOptions,
     pub(super) engine_budget: &'a EngineBudget,
     pub(super) spill_budget: &'a TempSpillBudget,
     pub(super) cancel: &'a AtomicBool,
-    pub(super) emit: &'a mut dyn FnMut(Vec<SearchEvent>),
+    pub(super) mode: ArchiveMode<'a>,
 }
 
 impl<'a> ArchiveContext<'a> {
+    fn password_candidates(&self, target: CredentialTarget<'_>) -> Vec<String> {
+        match &self.mode {
+            ArchiveMode::Search { file_opts, .. } => file_opts.password_candidates(target),
+            ArchiveMode::Head { head_opts, .. } => head_opts.password_candidates(target),
+        }
+    }
+
+    fn cache_archive_password(&self, pw: &str) {
+        let store = match &self.mode {
+            ArchiveMode::Search { file_opts, .. } => file_opts.passwords.as_ref(),
+            ArchiveMode::Head { head_opts, .. } => head_opts.passwords.as_ref(),
+        };
+        if let Some(store) = store {
+            store.cache_archive_password(self.outer_path, pw);
+        }
+    }
+
+    pub(super) fn emit_warning(
+        &mut self,
+        archive_path: Vec<String>,
+        code: Option<WarningCode>,
+        message: String,
+    ) {
+        match &mut self.mode {
+            ArchiveMode::Search { emit, .. } => {
+                emit(make_archive_warning(
+                    self.outer_path,
+                    archive_path,
+                    code,
+                    message,
+                ));
+            }
+            ArchiveMode::Head { emit, .. } => {
+                emit(HeadEvent::Warning {
+                    path: self.outer_path.to_path_buf(),
+                    archive_path,
+                    code,
+                    message,
+                });
+            }
+        }
+    }
+
+    pub(super) fn emit_member_error(&mut self, archive_path: Vec<String>, fmt: Format, err: DripError) {
+        let max_size = self.archive_opts.max_member_size;
+        match &mut self.mode {
+            ArchiveMode::Search { emit, .. } => {
+                emit_member_result(
+                    self.outer_path,
+                    archive_path,
+                    fmt,
+                    Err(err),
+                    Vec::new(),
+                    max_size,
+                    *emit,
+                );
+            }
+            ArchiveMode::Head { emit, .. } => {
+                emit_head_member_result(self.outer_path, archive_path, fmt, Err(err), max_size, *emit);
+            }
+        }
+    }
     fn scan_extracted_nested_archive(
         &mut self,
         nested_kind: ArchiveKind,
@@ -197,10 +273,17 @@ impl<'a> ArchiveContext<'a> {
         reader: &mut dyn Read,
         is_compressed: bool,
     ) -> Result<(), DripError> {
+        let ArchiveMode::Search {
+            query,
+            file_opts,
+            emit,
+        } = &mut self.mode
+        else {
+            return Ok(());
+        };
         let include_json_explicit = self.walk_opts.include_types.contains(&Format::Json);
-        let allow_meta = self.file_opts.scope.metadata
-            && self
-                .file_opts
+        let allow_meta = file_opts.scope.metadata
+            && file_opts
                 .effective_column_filter()
                 .is_ok_and(|f| f.is_empty())
             && (self.walk_opts.include_types.is_empty() || include_json_explicit)
@@ -228,7 +311,7 @@ impl<'a> ArchiveContext<'a> {
         let mut ran_ok = true;
         let mut fatal_err: Option<DripError> = None;
 
-        if allow_meta && let SearchQuery::Pattern(matcher) = self.query {
+        if allow_meta && let SearchQuery::Pattern(matcher) = *query {
             match serde_json::from_slice::<Value>(&buf) {
                 Ok(val) => {
                     let mut pairs = Vec::new();
@@ -239,7 +322,7 @@ impl<'a> ArchiveContext<'a> {
                         None,
                         iter,
                         matcher,
-                        self.file_opts.max_count,
+                        file_opts.max_count,
                         &mut |ev| events.push(ev),
                     );
                 }
@@ -250,21 +333,21 @@ impl<'a> ArchiveContext<'a> {
             }
         }
 
-        if ran_ok && allow_full_json && (self.file_opts.scope.schema || self.file_opts.scope.values)
+        if ran_ok && allow_full_json && (file_opts.scope.schema || file_opts.scope.values)
         {
-            let remaining_opts = match self.file_opts.max_count {
+            let remaining_opts = match file_opts.max_count {
                 Some(limit) => {
-                    let mut cloned = self.file_opts.clone();
+                    let mut cloned = (*file_opts).clone();
                     cloned.max_count = Some(limit.saturating_sub(stats.metadata_matches));
                     Some(cloned)
                 }
                 None => None,
             };
-            let opts_ref = remaining_opts.as_ref().unwrap_or(self.file_opts);
+            let opts_ref = remaining_opts.as_ref().unwrap_or(*file_opts);
             match search_json_reader(
                 self.outer_path,
                 Cursor::new(&buf),
-                self.query,
+                query,
                 opts_ref,
                 self.cancel,
                 &mut |ev| events.push(ev),
@@ -289,7 +372,7 @@ impl<'a> ArchiveContext<'a> {
                 Err(err),
                 Vec::new(),
                 cap,
-                self.emit,
+                *emit,
             );
         } else if allow_meta || allow_full_json {
             emit_member_result(
@@ -299,7 +382,7 @@ impl<'a> ArchiveContext<'a> {
                 Ok(stats),
                 events,
                 self.archive_opts.max_member_size,
-                self.emit,
+                *emit,
             );
         }
 
@@ -334,144 +417,211 @@ impl<'a> ArchiveContext<'a> {
             return Ok(());
         }
 
-        let mut inner_events = Vec::new();
-        let result = match fmt {
-            Format::Parquet => {
-                // Zero-copy `FileSlice` reads are exempt from `--max-archive-member-size`.
-                match FileSlice::open(self.outer_path, range) {
-                    Ok(slice) => search_parquet_reader(
-                        self.outer_path,
-                        None,
-                        slice,
-                        self.query,
-                        self.file_opts,
-                        self.cancel,
-                        &mut |ev| inner_events.push(ev),
-                    ),
-                    Err(err) => Err(err),
+        if matches!(fmt, Format::Sqlite | Format::DuckDb) {
+            return match FileSliceCursor::open(self.outer_path, range) {
+                Ok(cursor) => self.search_extracted_db_member(child_path, fmt, cursor),
+                Err(err) => {
+                    self.emit_member_error(child_path, fmt, err);
+                    Ok(())
                 }
-            }
-            Format::ArrowIpc => match FileSliceCursor::open(self.outer_path, range) {
-                Ok(cursor) => search_arrow_ipc_reader(
-                    self.outer_path,
-                    cursor,
-                    self.query,
-                    self.file_opts,
-                    self.cancel,
-                    &mut |ev| inner_events.push(ev),
-                ),
-                Err(err) => Err(err),
-            },
-            Format::Xlsx => match FileSliceCursor::open(self.outer_path, range) {
-                Ok(cursor) => search_xlsx_reader(
-                    self.outer_path,
-                    &child_path,
-                    cursor,
-                    self.query,
-                    self.file_opts,
-                    self.cancel,
-                    &mut |ev| inner_events.push(ev),
-                ),
-                Err(err) => Err(err),
-            },
-            Format::Hdf5 => match FileSliceCursor::open(self.outer_path, range) {
-                Ok(cursor) => {
-                    let bounded =
-                        BoundedReader::new(cursor, self.archive_opts.max_member_size, self.cancel);
-                    search_hdf5_bounded_member(
-                        bounded,
-                        self.outer_path,
-                        &child_path,
-                        self.query,
-                        self.file_opts,
-                        self.archive_opts.max_member_size,
-                        self.spill_budget,
-                        self.cancel,
-                        &mut |ev| inner_events.push(ev),
-                    )
-                }
-                Err(err) => Err(err),
-            },
-            Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
-                match FileSliceCursor::open(self.outer_path, range) {
-                    Ok(cursor) => {
-                        let bounded =
-                            BoundedReader::new(cursor, self.archive_opts.max_member_size, self.cancel);
-                        match wrap_member_stream_bufread(member_name, bounded) {
-                            Ok(bufread) => match fmt {
-                                Format::Csv => search_delimited_reader(
-                                    self.outer_path,
-                                    bufread,
-                                    b',',
-                                    self.query,
-                                    self.file_opts,
-                                    self.cancel,
-                                    &mut |ev| inner_events.push(ev),
-                                ),
-                                Format::Tsv => search_delimited_reader(
-                                    self.outer_path,
-                                    bufread,
-                                    b'\t',
-                                    self.query,
-                                    self.file_opts,
-                                    self.cancel,
-                                    &mut |ev| inner_events.push(ev),
-                                ),
-                                Format::Jsonl => search_jsonl_reader(
-                                    self.outer_path,
-                                    bufread,
-                                    self.query,
-                                    self.file_opts,
-                                    self.cancel,
-                                    &mut |ev| inner_events.push(ev),
-                                ),
-                                Format::Json => search_json_reader(
-                                    self.outer_path,
-                                    bufread,
-                                    self.query,
-                                    self.file_opts,
-                                    self.cancel,
-                                    &mut |ev| inner_events.push(ev),
-                                ),
-                                _ => unreachable!(),
-                            },
+            };
+        }
+
+        let max_member_size = self.archive_opts.max_member_size;
+        let outer_path = self.outer_path;
+        let cancel = self.cancel;
+        let spill_budget = self.spill_budget;
+
+        match &mut self.mode {
+            ArchiveMode::Search {
+                query,
+                file_opts,
+                emit,
+            } => {
+                let mut inner_events = Vec::new();
+                let result = match fmt {
+                    Format::Parquet => match FileSlice::open(outer_path, range) {
+                        Ok(slice) => search_parquet_reader(
+                            outer_path,
+                            None,
+                            slice,
+                            query,
+                            file_opts,
+                            cancel,
+                            &mut |ev| inner_events.push(ev),
+                        ),
+                        Err(err) => Err(err),
+                    },
+                    Format::ArrowIpc => match FileSliceCursor::open(outer_path, range) {
+                        Ok(cursor) => search_arrow_ipc_reader(
+                            outer_path,
+                            cursor,
+                            query,
+                            file_opts,
+                            cancel,
+                            &mut |ev| inner_events.push(ev),
+                        ),
+                        Err(err) => Err(err),
+                    },
+                    Format::Xlsx => match FileSliceCursor::open(outer_path, range) {
+                        Ok(cursor) => search_xlsx_reader(
+                            outer_path,
+                            &child_path,
+                            cursor,
+                            query,
+                            file_opts,
+                            cancel,
+                            &mut |ev| inner_events.push(ev),
+                        ),
+                        Err(err) => Err(err),
+                    },
+                    Format::Hdf5 => match FileSliceCursor::open(outer_path, range) {
+                        Ok(cursor) => {
+                            let bounded = BoundedReader::new(cursor, max_member_size, cancel);
+                            search_hdf5_bounded_member(
+                                bounded,
+                                outer_path,
+                                &child_path,
+                                query,
+                                file_opts,
+                                max_member_size,
+                                spill_budget,
+                                cancel,
+                                &mut |ev| inner_events.push(ev),
+                            )
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
+                        match FileSliceCursor::open(outer_path, range) {
+                            Ok(cursor) => {
+                                let bounded = BoundedReader::new(cursor, max_member_size, cancel);
+                                match wrap_member_stream_bufread(member_name, bounded) {
+                                    Ok(bufread) => match fmt {
+                                        Format::Csv => search_delimited_reader(
+                                            outer_path,
+                                            bufread,
+                                            b',',
+                                            query,
+                                            file_opts,
+                                            cancel,
+                                            &mut |ev| inner_events.push(ev),
+                                        ),
+                                        Format::Tsv => search_delimited_reader(
+                                            outer_path,
+                                            bufread,
+                                            b'\t',
+                                            query,
+                                            file_opts,
+                                            cancel,
+                                            &mut |ev| inner_events.push(ev),
+                                        ),
+                                        Format::Jsonl => search_jsonl_reader(
+                                            outer_path,
+                                            bufread,
+                                            query,
+                                            file_opts,
+                                            cancel,
+                                            &mut |ev| inner_events.push(ev),
+                                        ),
+                                        Format::Json => search_json_reader(
+                                            outer_path,
+                                            bufread,
+                                            query,
+                                            file_opts,
+                                            cancel,
+                                            &mut |ev| inner_events.push(ev),
+                                        ),
+                                        _ => unreachable!(),
+                                    },
+                                    Err(err) => Err(err),
+                                }
+                            }
                             Err(err) => Err(err),
                         }
                     }
-                    Err(err) => Err(err),
+                    Format::Sqlite | Format::DuckDb => unreachable!(),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    emit_member_result(
+                        outer_path,
+                        child_path,
+                        fmt,
+                        result,
+                        inner_events,
+                        max_member_size,
+                        *emit,
+                    );
                 }
             }
-            Format::Sqlite | Format::DuckDb => {
-                return match FileSliceCursor::open(self.outer_path, range) {
-                    Ok(cursor) => {
-                        self.search_extracted_db_member(child_path, fmt, cursor, &mut inner_events)
+            ArchiveMode::Head { head_opts, emit } => {
+                let result = match fmt {
+                    Format::Parquet => match FileSlice::open(outer_path, range) {
+                        Ok(slice) => head_parquet_reader(slice, head_opts, cancel),
+                        Err(err) => Err(err),
+                    },
+                    Format::ArrowIpc => match FileSliceCursor::open(outer_path, range) {
+                        Ok(cursor) => head_arrow_ipc_reader(cursor, head_opts, cancel),
+                        Err(err) => Err(err),
+                    },
+                    Format::Xlsx => match FileSliceCursor::open(outer_path, range) {
+                        Ok(cursor) => {
+                            head_xlsx_reader(outer_path, &child_path, cursor, head_opts, cancel)
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Format::Hdf5 => match FileSliceCursor::open(outer_path, range) {
+                        Ok(cursor) => {
+                            let bounded = BoundedReader::new(cursor, max_member_size, cancel);
+                            head_hdf5_bounded_member(
+                                bounded,
+                                head_opts,
+                                max_member_size,
+                                spill_budget,
+                                cancel,
+                            )
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
+                        match FileSliceCursor::open(outer_path, range) {
+                            Ok(cursor) => {
+                                let bounded = BoundedReader::new(cursor, max_member_size, cancel);
+                                match wrap_member_stream_bufread(member_name, bounded) {
+                                    Ok(bufread) => match fmt {
+                                        Format::Csv => {
+                                            head_delimited_reader(bufread, b',', head_opts, cancel)
+                                        }
+                                        Format::Tsv => {
+                                            head_delimited_reader(bufread, b'\t', head_opts, cancel)
+                                        }
+                                        Format::Jsonl => {
+                                            head_jsonl_reader(bufread, head_opts, cancel)
+                                        }
+                                        Format::Json => {
+                                            head_json_reader(bufread, head_opts, cancel)
+                                        }
+                                        _ => unreachable!(),
+                                    },
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
-                    Err(err) => {
-                        emit_member_result(
-                            self.outer_path,
-                            child_path,
-                            fmt,
-                            Err(err),
-                            inner_events,
-                            self.archive_opts.max_member_size,
-                            self.emit,
-                        );
-                        Ok(())
-                    }
+                    Format::Sqlite | Format::DuckDb => unreachable!(),
                 };
+                if !cancel.load(Ordering::Relaxed) {
+                    emit_head_member_result(
+                        outer_path,
+                        child_path,
+                        fmt,
+                        result,
+                        max_member_size,
+                        *emit,
+                    );
+                }
             }
-        };
-
-        if !self.cancel.load(Ordering::Relaxed) {
-            emit_member_result(
-                self.outer_path,
-                child_path,
-                fmt,
-                result,
-                inner_events,
-                self.archive_opts.max_member_size,
-                self.emit,
-            );
         }
         Ok(())
     }
@@ -481,69 +631,118 @@ impl<'a> ArchiveContext<'a> {
         child_path: Vec<String>,
         fmt: Format,
         reader: R,
-        inner_events: &mut Vec<SearchEvent>,
     ) -> Result<(), DripError> {
-        let bounded = BoundedReader::new(reader, self.archive_opts.max_member_size, self.cancel);
-        let temp_res = extract_to_temp_file(
-            bounded,
-            self.archive_opts.max_member_size,
-            self.spill_budget,
-            self.cancel,
-        );
-        let result = match temp_res {
-            Ok(None) => return Ok(()),
-            Ok(Some((tf, _permit))) => match fmt {
-                Format::Sqlite => search_sqlite_file(
-                    &tf,
-                    self.outer_path,
-                    self.query,
-                    self.file_opts,
-                    self.cancel,
-                    &mut |ev| inner_events.push(ev),
-                ),
-                Format::DuckDb => {
-                    let Some(_engine_permit) = (if fmt.engine_class() == EngineClass::Heavy {
-                        self.engine_budget.acquire(self.cancel)
-                    } else {
-                        None
-                    }) else {
-                        return Ok(());
-                    };
-                    #[cfg(feature = "duckdb")]
-                    {
-                        search_duckdb_file(
-                            &tf,
-                            self.outer_path,
-                            &child_path,
-                            self.query,
-                            self.file_opts,
-                            self.cancel,
-                            &mut |ev| inner_events.push(ev),
-                        )
-                    }
-                    #[cfg(not(feature = "duckdb"))]
-                    {
-                        Err(DripError::DuckDb(
-                            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)"
-                                .to_owned(),
-                        ))
-                    }
-                }
-                _ => unreachable!(),
-            },
-            Err(err) => Err(err),
-        };
+        let max_member_size = self.archive_opts.max_member_size;
+        let outer_path = self.outer_path;
+        let cancel = self.cancel;
+        let spill_budget = self.spill_budget;
+        let engine_budget = self.engine_budget;
 
-        if !self.cancel.load(Ordering::Relaxed) {
-            emit_member_result(
-                self.outer_path,
-                child_path,
-                fmt,
-                result,
-                std::mem::take(inner_events),
-                self.archive_opts.max_member_size,
-                self.emit,
-            );
+        let bounded = BoundedReader::new(reader, max_member_size, cancel);
+        let temp_res = extract_to_temp_file(bounded, max_member_size, spill_budget, cancel);
+
+        match &mut self.mode {
+            ArchiveMode::Search {
+                query,
+                file_opts,
+                emit,
+            } => {
+                let mut inner_events = Vec::new();
+                let result = match temp_res {
+                    Ok(None) => return Ok(()),
+                    Ok(Some((tf, _permit))) => match fmt {
+                        Format::Sqlite => search_sqlite_file(
+                            &tf,
+                            outer_path,
+                            query,
+                            file_opts,
+                            cancel,
+                            &mut |ev| inner_events.push(ev),
+                        ),
+                        Format::DuckDb => {
+                            let Some(_engine_permit) = (if fmt.engine_class() == EngineClass::Heavy {
+                                engine_budget.acquire(cancel)
+                            } else {
+                                None
+                            }) else {
+                                return Ok(());
+                            };
+                            #[cfg(feature = "duckdb")]
+                            {
+                                search_duckdb_file(
+                                    &tf,
+                                    outer_path,
+                                    &child_path,
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                )
+                            }
+                            #[cfg(not(feature = "duckdb"))]
+                            {
+                                Err(DripError::DuckDb(
+                                    "DuckDB support is disabled in this build (rebuild with `--features duckdb`)"
+                                        .to_owned(),
+                                ))
+                            }
+                        }
+                        _ => unreachable!(),
+                    },
+                    Err(err) => Err(err),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    emit_member_result(
+                        outer_path,
+                        child_path,
+                        fmt,
+                        result,
+                        inner_events,
+                        max_member_size,
+                        *emit,
+                    );
+                }
+            }
+            ArchiveMode::Head { head_opts, emit } => {
+                let result = match temp_res {
+                    Ok(None) => return Ok(()),
+                    Ok(Some((tf, _permit))) => match fmt {
+                        Format::Sqlite => head_sqlite_file(&tf, head_opts, cancel),
+                        Format::DuckDb => {
+                            let Some(_engine_permit) = (if fmt.engine_class() == EngineClass::Heavy {
+                                engine_budget.acquire(cancel)
+                            } else {
+                                None
+                            }) else {
+                                return Ok(());
+                            };
+                            #[cfg(feature = "duckdb")]
+                            {
+                                head_duckdb_file(&tf, outer_path, &child_path, head_opts, cancel)
+                            }
+                            #[cfg(not(feature = "duckdb"))]
+                            {
+                                Err(DripError::DuckDb(
+                                    "DuckDB support is disabled in this build (rebuild with `--features duckdb`)"
+                                        .to_owned(),
+                                ))
+                            }
+                        }
+                        _ => unreachable!(),
+                    },
+                    Err(err) => Err(err),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    emit_head_member_result(
+                        outer_path,
+                        child_path,
+                        fmt,
+                        result,
+                        max_member_size,
+                        *emit,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -586,177 +785,257 @@ impl<'a> ArchiveContext<'a> {
             return Ok(());
         }
 
-        let mut inner_events = Vec::new();
         if matches!(fmt, Format::Sqlite | Format::DuckDb) {
-            return self.search_extracted_db_member(
-                child_path,
-                fmt,
-                chained_reader,
-                &mut inner_events,
-            );
+            return self.search_extracted_db_member(child_path, fmt, chained_reader);
         }
 
-        let bounded = BoundedReader::new(
-            chained_reader,
-            self.archive_opts.max_member_size,
-            self.cancel,
-        );
+        let max_member_size = self.archive_opts.max_member_size;
+        let outer_path = self.outer_path;
+        let cancel = self.cancel;
+        let spill_budget = self.spill_budget;
+        let bounded = BoundedReader::new(chained_reader, max_member_size, cancel);
 
-        let result = match fmt {
-            Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
-                match wrap_member_stream_bufread(member_name, bounded) {
-                    Ok(bufread) => match fmt {
-                        Format::Csv => search_delimited_reader(
-                            self.outer_path,
-                            bufread,
-                            b',',
-                            self.query,
-                            self.file_opts,
-                            self.cancel,
-                            &mut |ev| inner_events.push(ev),
-                        ),
-                        Format::Tsv => search_delimited_reader(
-                            self.outer_path,
-                            bufread,
-                            b'\t',
-                            self.query,
-                            self.file_opts,
-                            self.cancel,
-                            &mut |ev| inner_events.push(ev),
-                        ),
-                        Format::Jsonl => search_jsonl_reader(
-                            self.outer_path,
-                            bufread,
-                            self.query,
-                            self.file_opts,
-                            self.cancel,
-                            &mut |ev| inner_events.push(ev),
-                        ),
-                        Format::Json => search_json_reader(
-                            self.outer_path,
-                            bufread,
-                            self.query,
-                            self.file_opts,
-                            self.cancel,
-                            &mut |ev| inner_events.push(ev),
-                        ),
-                        _ => unreachable!(),
-                    },
-                    Err(err) => Err(err),
+        match &mut self.mode {
+            ArchiveMode::Search {
+                query,
+                file_opts,
+                emit,
+            } => {
+                let mut inner_events = Vec::new();
+                let result = match fmt {
+                    Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
+                        match wrap_member_stream_bufread(member_name, bounded) {
+                            Ok(bufread) => match fmt {
+                                Format::Csv => search_delimited_reader(
+                                    outer_path,
+                                    bufread,
+                                    b',',
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                Format::Tsv => search_delimited_reader(
+                                    outer_path,
+                                    bufread,
+                                    b'\t',
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                Format::Jsonl => search_jsonl_reader(
+                                    outer_path,
+                                    bufread,
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                Format::Json => search_json_reader(
+                                    outer_path,
+                                    bufread,
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                _ => unreachable!(),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::Parquet => {
+                        match extract_bounded(bounded, max_member_size, spill_budget, cancel) {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(ExtractedData::Memory(vec))) => search_parquet_reader(
+                                outer_path,
+                                None,
+                                Bytes::from(vec),
+                                query,
+                                file_opts,
+                                cancel,
+                                &mut |ev| inner_events.push(ev),
+                            ),
+                            Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
+                                Ok(file) => search_parquet_reader(
+                                    outer_path,
+                                    None,
+                                    file,
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                Err(err) => Err(DripError::Io(err)),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::ArrowIpc => {
+                        match extract_bounded(bounded, max_member_size, spill_budget, cancel) {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(ExtractedData::Memory(vec))) => search_arrow_ipc_reader(
+                                outer_path,
+                                Cursor::new(vec),
+                                query,
+                                file_opts,
+                                cancel,
+                                &mut |ev| inner_events.push(ev),
+                            ),
+                            Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
+                                Ok(file) => search_arrow_ipc_reader(
+                                    outer_path,
+                                    file,
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                Err(err) => Err(DripError::Io(err)),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::Xlsx => {
+                        match extract_bounded(bounded, max_member_size, spill_budget, cancel) {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(ExtractedData::Memory(vec))) => search_xlsx_reader(
+                                outer_path,
+                                &child_path,
+                                Cursor::new(vec),
+                                query,
+                                file_opts,
+                                cancel,
+                                &mut |ev| inner_events.push(ev),
+                            ),
+                            Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
+                                Ok(file) => search_xlsx_reader(
+                                    outer_path,
+                                    &child_path,
+                                    file,
+                                    query,
+                                    file_opts,
+                                    cancel,
+                                    &mut |ev| inner_events.push(ev),
+                                ),
+                                Err(err) => Err(DripError::Io(err)),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::Hdf5 => search_hdf5_bounded_member(
+                        bounded,
+                        outer_path,
+                        &child_path,
+                        query,
+                        file_opts,
+                        max_member_size,
+                        spill_budget,
+                        cancel,
+                        &mut |ev| inner_events.push(ev),
+                    ),
+                    Format::Sqlite | Format::DuckDb => unreachable!(),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    emit_member_result(
+                        outer_path,
+                        child_path,
+                        fmt,
+                        result,
+                        inner_events,
+                        max_member_size,
+                        *emit,
+                    );
                 }
             }
-            Format::Parquet => match extract_bounded(
-                bounded,
-                self.archive_opts.max_member_size,
-                self.spill_budget,
-                self.cancel,
-            ) {
-                Ok(None) => return Ok(()),
-                Ok(Some(ExtractedData::Memory(vec))) => search_parquet_reader(
-                    self.outer_path,
-                    None,
-                    Bytes::from(vec),
-                    self.query,
-                    self.file_opts,
-                    self.cancel,
-                    &mut |ev| inner_events.push(ev),
-                ),
-                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
-                    Ok(file) => search_parquet_reader(
-                        self.outer_path,
-                        None,
-                        file,
-                        self.query,
-                        self.file_opts,
-                        self.cancel,
-                        &mut |ev| inner_events.push(ev),
+            ArchiveMode::Head { head_opts, emit } => {
+                let result = match fmt {
+                    Format::Csv | Format::Tsv | Format::Jsonl | Format::Json => {
+                        match wrap_member_stream_bufread(member_name, bounded) {
+                            Ok(bufread) => match fmt {
+                                Format::Csv => {
+                                    head_delimited_reader(bufread, b',', head_opts, cancel)
+                                }
+                                Format::Tsv => {
+                                    head_delimited_reader(bufread, b'\t', head_opts, cancel)
+                                }
+                                Format::Jsonl => head_jsonl_reader(bufread, head_opts, cancel),
+                                Format::Json => head_json_reader(bufread, head_opts, cancel),
+                                _ => unreachable!(),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::Parquet => {
+                        match extract_bounded(bounded, max_member_size, spill_budget, cancel) {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(ExtractedData::Memory(vec))) => {
+                                head_parquet_reader(Bytes::from(vec), head_opts, cancel)
+                            }
+                            Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
+                                Ok(file) => head_parquet_reader(file, head_opts, cancel),
+                                Err(err) => Err(DripError::Io(err)),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::ArrowIpc => {
+                        match extract_bounded(bounded, max_member_size, spill_budget, cancel) {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(ExtractedData::Memory(vec))) => {
+                                head_arrow_ipc_reader(Cursor::new(vec), head_opts, cancel)
+                            }
+                            Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
+                                Ok(file) => head_arrow_ipc_reader(file, head_opts, cancel),
+                                Err(err) => Err(DripError::Io(err)),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::Xlsx => {
+                        match extract_bounded(bounded, max_member_size, spill_budget, cancel) {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(ExtractedData::Memory(vec))) => head_xlsx_reader(
+                                outer_path,
+                                &child_path,
+                                Cursor::new(vec),
+                                head_opts,
+                                cancel,
+                            ),
+                            Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
+                                Ok(file) => head_xlsx_reader(
+                                    outer_path,
+                                    &child_path,
+                                    file,
+                                    head_opts,
+                                    cancel,
+                                ),
+                                Err(err) => Err(DripError::Io(err)),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Format::Hdf5 => head_hdf5_bounded_member(
+                        bounded,
+                        head_opts,
+                        max_member_size,
+                        spill_budget,
+                        cancel,
                     ),
-                    Err(err) => Err(DripError::Io(err)),
-                },
-                Err(err) => Err(err),
-            },
-            Format::ArrowIpc => match extract_bounded(
-                bounded,
-                self.archive_opts.max_member_size,
-                self.spill_budget,
-                self.cancel,
-            ) {
-                Ok(None) => return Ok(()),
-                Ok(Some(ExtractedData::Memory(vec))) => search_arrow_ipc_reader(
-                    self.outer_path,
-                    Cursor::new(vec),
-                    self.query,
-                    self.file_opts,
-                    self.cancel,
-                    &mut |ev| inner_events.push(ev),
-                ),
-                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
-                    Ok(file) => search_arrow_ipc_reader(
-                        self.outer_path,
-                        file,
-                        self.query,
-                        self.file_opts,
-                        self.cancel,
-                        &mut |ev| inner_events.push(ev),
-                    ),
-                    Err(err) => Err(DripError::Io(err)),
-                },
-                Err(err) => Err(err),
-            },
-            Format::Xlsx => match extract_bounded(
-                bounded,
-                self.archive_opts.max_member_size,
-                self.spill_budget,
-                self.cancel,
-            ) {
-                Ok(None) => return Ok(()),
-                Ok(Some(ExtractedData::Memory(vec))) => search_xlsx_reader(
-                    self.outer_path,
-                    &child_path,
-                    Cursor::new(vec),
-                    self.query,
-                    self.file_opts,
-                    self.cancel,
-                    &mut |ev| inner_events.push(ev),
-                ),
-                Ok(Some(ExtractedData::TempFile(tf, _permit))) => match File::open(&tf) {
-                    Ok(file) => search_xlsx_reader(
-                        self.outer_path,
-                        &child_path,
-                        file,
-                        self.query,
-                        self.file_opts,
-                        self.cancel,
-                        &mut |ev| inner_events.push(ev),
-                    ),
-                    Err(err) => Err(DripError::Io(err)),
-                },
-                Err(err) => Err(err),
-            },
-            Format::Hdf5 => search_hdf5_bounded_member(
-                bounded,
-                self.outer_path,
-                &child_path,
-                self.query,
-                self.file_opts,
-                self.archive_opts.max_member_size,
-                self.spill_budget,
-                self.cancel,
-                &mut |ev| inner_events.push(ev),
-            ),
-            Format::Sqlite | Format::DuckDb => unreachable!(),
-        };
-
-        if !self.cancel.load(Ordering::Relaxed) {
-            emit_member_result(
-                self.outer_path,
-                child_path,
-                fmt,
-                result,
-                inner_events,
-                self.archive_opts.max_member_size,
-                self.emit,
-            );
+                    Format::Sqlite | Format::DuckDb => unreachable!(),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    emit_head_member_result(
+                        outer_path,
+                        child_path,
+                        fmt,
+                        result,
+                        max_member_size,
+                        *emit,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -813,15 +1092,14 @@ impl<'a> ArchiveContext<'a> {
                     continue;
                 }
                 if depth >= self.archive_opts.max_depth {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         Some(WarningCode::ArchiveDepthExceeded),
                         format!(
                             "skipped nested archive exceeding max archive depth ({})",
                             self.archive_opts.max_depth
                         ),
-                    ));
+                    );
                     continue;
                 }
 
@@ -850,12 +1128,11 @@ impl<'a> ArchiveContext<'a> {
                         if let Err(err) =
                             self.open_nested_archive(nested_kind, child_path.clone(), depth + 1, Some(range), &mut io::empty())
                         {
-                            (self.emit)(make_archive_warning(
-                                self.outer_path,
+                            self.emit_warning(
                                 child_path,
                                 err.warning_code().or(Some(WarningCode::Corrupt)),
                                 err.to_string(),
-                            ));
+                            );
                         }
                         continue;
                     }
@@ -870,21 +1147,19 @@ impl<'a> ArchiveContext<'a> {
                             None,
                             &mut zf,
                         ) {
-                            (self.emit)(make_archive_warning(
-                                self.outer_path,
+                            self.emit_warning(
                                 child_path,
                                 err.warning_code().or(Some(WarningCode::Corrupt)),
                                 err.to_string(),
-                            ));
+                            );
                         }
                     }
                     Err(err) => {
-                        (self.emit)(make_archive_warning(
-                            self.outer_path,
+                        self.emit_warning(
                             child_path,
                             Some(WarningCode::Corrupt),
                             format!("failed to read nested archive: {err}"),
-                        ));
+                        );
                     }
                 }
                 continue;
@@ -956,36 +1231,30 @@ impl<'a> ArchiveContext<'a> {
                 }
                 Err(err) => {
                     if let Some(fmt) = known_fmt {
-                        emit_member_result(
-                            self.outer_path,
+                        self.emit_member_error(
                             child_path,
                             fmt,
-                            Err(DripError::Archive(format!("failed to read ZIP entry: {err}"))),
-                            Vec::new(),
-                            self.archive_opts.max_member_size,
-                            self.emit,
+                            DripError::Archive(format!("failed to read ZIP entry: {err}")),
                         );
                     } else {
-                        (self.emit)(make_archive_warning(
-                            self.outer_path,
+                        self.emit_warning(
                             child_path,
                             Some(WarningCode::Corrupt),
                             format!("failed to read ZIP entry: {err}"),
-                        ));
+                        );
                     }
                 }
             }
         }
 
         if skipped_compressed > 0 && !self.cancel.load(Ordering::Relaxed) {
-            (self.emit)(make_archive_warning(
-                self.outer_path,
+            self.emit_warning(
                 parent_archive_path,
                 Some(WarningCode::CompressedArchiveSkipped),
                 format!(
                     "skipped {skipped_compressed} compressed archive member(s); pass -z to search compressed archives"
                 ),
-            ));
+            );
         }
 
         Ok(())
@@ -1000,25 +1269,17 @@ impl<'a> ArchiveContext<'a> {
         child_path: Vec<String>,
         next_depth: usize,
     ) {
-        let candidates = self
-            .file_opts
-            .passwords
-            .as_ref()
-            .map(|store| {
-                store.candidates(CredentialTarget::archive_member(
-                    self.outer_path,
-                    parent_archive_path,
-                ))
-            })
-            .unwrap_or_default();
+        let candidates = self.password_candidates(CredentialTarget::archive_member(
+            self.outer_path,
+            parent_archive_path,
+        ));
 
         if candidates.is_empty() {
-            (self.emit)(make_archive_warning(
-                self.outer_path,
+            self.emit_warning(
                 child_path,
                 Some(WarningCode::Encrypted),
                 "encrypted ZIP archive member requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
-            ));
+            );
             return;
         }
 
@@ -1041,9 +1302,7 @@ impl<'a> ArchiveContext<'a> {
                     ) {
                         Ok(None) => return,
                         Ok(Some(extracted)) => {
-                            if let Some(store) = &self.file_opts.passwords {
-                                store.cache_archive_password(self.outer_path, &pw);
-                            }
+                            self.cache_archive_password(&pw);
                             let res = self.scan_extracted_nested_archive(
                                 nested_kind,
                                 extracted,
@@ -1051,22 +1310,20 @@ impl<'a> ArchiveContext<'a> {
                                 next_depth,
                             );
                             if let Err(err) = res {
-                                (self.emit)(make_archive_warning(
-                                    self.outer_path,
+                                self.emit_warning(
                                     child_path,
                                     err.warning_code().or(Some(WarningCode::Corrupt)),
                                     err.to_string(),
-                                ));
+                                );
                             }
                             return;
                         }
                         Err(DripError::MemberTooLarge(msg)) => {
-                            (self.emit)(make_archive_warning(
-                                self.outer_path,
+                            self.emit_warning(
                                 child_path,
                                 Some(WarningCode::MemberTooLarge),
                                 msg,
-                            ));
+                            );
                             return;
                         }
                         Err(_) => continue,
@@ -1074,24 +1331,22 @@ impl<'a> ArchiveContext<'a> {
                 }
                 Err(ref err) if is_zip_encrypted_error(err) => continue,
                 Err(err) => {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         Some(WarningCode::Corrupt),
                         format!("failed to decrypt nested archive: {err}"),
-                    ));
+                    );
                     return;
                 }
             }
         }
 
-        (self.emit)(make_archive_warning(
-            self.outer_path,
+        self.emit_warning(
             child_path,
             Some(WarningCode::Encrypted),
             "encrypted ZIP archive member could not be decrypted with the supplied password(s)"
                 .to_owned(),
-        ));
+        );
     }
 
     pub(super) fn search_encrypted_zip_data_member<R: Read + Seek>(
@@ -1103,39 +1358,19 @@ impl<'a> ArchiveContext<'a> {
         member_name: &str,
         known_fmt: Option<Format>,
     ) {
-        let candidates = self
-            .file_opts
-            .passwords
-            .as_ref()
-            .map(|store| {
-                store.candidates(CredentialTarget::archive_member(
-                    self.outer_path,
-                    parent_archive_path,
-                ))
-            })
-            .unwrap_or_default();
+        let candidates = self.password_candidates(CredentialTarget::archive_member(
+            self.outer_path,
+            parent_archive_path,
+        ));
 
         if candidates.is_empty() {
             let err = DripError::Encrypted(
                 "encrypted ZIP archive member requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
             );
             if let Some(fmt) = known_fmt {
-                emit_member_result(
-                    self.outer_path,
-                    child_path,
-                    fmt,
-                    Err(err),
-                    Vec::new(),
-                    self.archive_opts.max_member_size,
-                    self.emit,
-                );
+                self.emit_member_error(child_path, fmt, err);
             } else {
-                (self.emit)(make_archive_warning(
-                    self.outer_path,
-                    child_path,
-                    Some(WarningCode::Encrypted),
-                    err.to_string(),
-                ));
+                self.emit_warning(child_path, Some(WarningCode::Encrypted), err.to_string());
             }
             return;
         }
@@ -1161,9 +1396,7 @@ impl<'a> ArchiveContext<'a> {
                     ) {
                         Ok(None) => return,
                         Ok(Some(ExtractedData::Memory(bytes))) => {
-                            if let Some(store) = &self.file_opts.passwords {
-                                store.cache_archive_password(self.outer_path, &pw);
-                            }
+                            self.cache_archive_password(&pw);
                             let _ = self.search_stream_member(
                                 child_path,
                                 member_name,
@@ -1172,9 +1405,7 @@ impl<'a> ArchiveContext<'a> {
                             return;
                         }
                         Ok(Some(ExtractedData::TempFile(tf, _permit))) => {
-                            if let Some(store) = &self.file_opts.passwords {
-                                store.cache_archive_password(self.outer_path, &pw);
-                            }
+                            self.cache_archive_password(&pw);
                             if let Ok(file) = File::open(&tf) {
                                 let _ = self.search_stream_member(child_path, member_name, file);
                             }
@@ -1183,22 +1414,13 @@ impl<'a> ArchiveContext<'a> {
                         Err(DripError::MemberTooLarge(msg)) => {
                             let err = DripError::MemberTooLarge(msg);
                             if let Some(fmt) = known_fmt {
-                                emit_member_result(
-                                    self.outer_path,
-                                    child_path,
-                                    fmt,
-                                    Err(err),
-                                    Vec::new(),
-                                    self.archive_opts.max_member_size,
-                                    self.emit,
-                                );
+                                self.emit_member_error(child_path, fmt, err);
                             } else {
-                                (self.emit)(make_archive_warning(
-                                    self.outer_path,
+                                self.emit_warning(
                                     child_path,
                                     Some(WarningCode::MemberTooLarge),
                                     err.to_string(),
-                                ));
+                                );
                             }
                             return;
                         }
@@ -1209,22 +1431,13 @@ impl<'a> ArchiveContext<'a> {
                 Err(err) => {
                     let drip_err = DripError::Archive(format!("failed to decrypt ZIP entry: {err}"));
                     if let Some(fmt) = known_fmt {
-                        emit_member_result(
-                            self.outer_path,
-                            child_path,
-                            fmt,
-                            Err(drip_err),
-                            Vec::new(),
-                            self.archive_opts.max_member_size,
-                            self.emit,
-                        );
+                        self.emit_member_error(child_path, fmt, drip_err);
                     } else {
-                        (self.emit)(make_archive_warning(
-                            self.outer_path,
+                        self.emit_warning(
                             child_path,
                             Some(WarningCode::Corrupt),
                             drip_err.to_string(),
-                        ));
+                        );
                     }
                     return;
                 }
@@ -1236,22 +1449,9 @@ impl<'a> ArchiveContext<'a> {
                 .to_owned(),
         );
         if let Some(fmt) = known_fmt {
-            emit_member_result(
-                self.outer_path,
-                child_path,
-                fmt,
-                Err(err),
-                Vec::new(),
-                self.archive_opts.max_member_size,
-                self.emit,
-            );
+            self.emit_member_error(child_path, fmt, err);
         } else {
-            (self.emit)(make_archive_warning(
-                self.outer_path,
-                child_path,
-                Some(WarningCode::Encrypted),
-                err.to_string(),
-            ));
+            self.emit_warning(child_path, Some(WarningCode::Encrypted), err.to_string());
         }
     }
 
@@ -1302,15 +1502,14 @@ impl<'a> ArchiveContext<'a> {
                     continue;
                 }
                 if depth >= self.archive_opts.max_depth {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         Some(WarningCode::ArchiveDepthExceeded),
                         format!(
                             "skipped nested archive exceeding max archive depth ({})",
                             self.archive_opts.max_depth
                         ),
-                    ));
+                    );
                     continue;
                 }
 
@@ -1325,12 +1524,11 @@ impl<'a> ArchiveContext<'a> {
                     raw_range,
                     &mut entry,
                 ) {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         err.warning_code().or(Some(WarningCode::Corrupt)),
                         err.to_string(),
-                    ));
+                    );
                 }
                 continue;
             }
@@ -1360,14 +1558,13 @@ impl<'a> ArchiveContext<'a> {
         }
 
         if skipped_compressed > 0 && !self.cancel.load(Ordering::Relaxed) {
-            (self.emit)(make_archive_warning(
-                self.outer_path,
+            self.emit_warning(
                 parent_archive_path,
                 Some(WarningCode::CompressedArchiveSkipped),
                 format!(
                     "skipped {skipped_compressed} compressed archive member(s); pass -z to search compressed archives"
                 ),
-            ));
+            );
         }
 
         Ok(())
@@ -1397,7 +1594,7 @@ impl<'a> ArchiveContext<'a> {
             }
         }
 
-        let candidates = self.file_opts.password_candidates(
+        let candidates = self.password_candidates(
             CredentialTarget::archive_member(self.outer_path, &parent_archive_path),
         );
         if candidates.is_empty() {
@@ -1424,31 +1621,62 @@ impl<'a> ArchiveContext<'a> {
 
             // Buffer events while probing the candidate password so failed attempts
             // emit zero spurious warnings or duplicate Begin events.
-            let mut buffered: Vec<Vec<SearchEvent>> = Vec::new();
-            let probe_res = {
-                let mut probe_ctx = ArchiveContext {
-                    outer_path: self.outer_path,
-                    outer_kind: self.outer_kind,
-                    allow_compressed: self.allow_compressed,
-                    query: self.query,
-                    walk_opts: self.walk_opts,
-                    file_opts: self.file_opts,
-                    archive_opts: self.archive_opts,
-                    engine_budget: self.engine_budget,
-                    spill_budget: self.spill_budget,
-                    cancel: self.cancel,
-                    emit: &mut |ev| buffered.push(ev),
-                };
-                probe_ctx.scan_sevenz_entries(&mut sz, &parent_archive_path, depth, true)
+            let mut buf_search: Vec<Vec<SearchEvent>> = Vec::new();
+            let mut buf_head: Vec<HeadEvent> = Vec::new();
+            let probe_res = match &self.mode {
+                ArchiveMode::Search {
+                    query, file_opts, ..
+                } => {
+                    let mut probe_ctx = ArchiveContext {
+                        outer_path: self.outer_path,
+                        outer_kind: self.outer_kind,
+                        allow_compressed: self.allow_compressed,
+                        walk_opts: self.walk_opts,
+                        archive_opts: self.archive_opts,
+                        engine_budget: self.engine_budget,
+                        spill_budget: self.spill_budget,
+                        cancel: self.cancel,
+                        mode: ArchiveMode::Search {
+                            query,
+                            file_opts,
+                            emit: &mut |ev| buf_search.push(ev),
+                        },
+                    };
+                    probe_ctx.scan_sevenz_entries(&mut sz, &parent_archive_path, depth, true)
+                }
+                ArchiveMode::Head { head_opts, .. } => {
+                    let mut probe_ctx = ArchiveContext {
+                        outer_path: self.outer_path,
+                        outer_kind: self.outer_kind,
+                        allow_compressed: self.allow_compressed,
+                        walk_opts: self.walk_opts,
+                        archive_opts: self.archive_opts,
+                        engine_budget: self.engine_budget,
+                        spill_budget: self.spill_budget,
+                        cancel: self.cancel,
+                        mode: ArchiveMode::Head {
+                            head_opts,
+                            emit: &mut |ev| buf_head.push(ev),
+                        },
+                    };
+                    probe_ctx.scan_sevenz_entries(&mut sz, &parent_archive_path, depth, true)
+                }
             };
 
             match probe_res {
                 Ok(()) => {
-                    if let Some(store) = &self.file_opts.passwords {
-                        store.cache_archive_password(self.outer_path, &pw);
-                    }
-                    for batch in buffered {
-                        (self.emit)(batch);
+                    self.cache_archive_password(&pw);
+                    match &mut self.mode {
+                        ArchiveMode::Search { emit, .. } => {
+                            for batch in buf_search {
+                                emit(batch);
+                            }
+                        }
+                        ArchiveMode::Head { emit, .. } => {
+                            for ev in buf_head {
+                                emit(ev);
+                            }
+                        }
                     }
                     return Ok(());
                 }
@@ -1457,8 +1685,17 @@ impl<'a> ArchiveContext<'a> {
                     continue;
                 }
                 Err(err) => {
-                    for batch in buffered {
-                        (self.emit)(batch);
+                    match &mut self.mode {
+                        ArchiveMode::Search { emit, .. } => {
+                            for batch in buf_search {
+                                emit(batch);
+                            }
+                        }
+                        ArchiveMode::Head { emit, .. } => {
+                            for ev in buf_head {
+                                emit(ev);
+                            }
+                        }
                     }
                     return Err(err);
                 }
@@ -1504,23 +1741,21 @@ impl<'a> ArchiveContext<'a> {
                     return Ok(SevenZEntryDecision::Continue);
                 }
                 if depth >= max_depth {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         Some(WarningCode::ArchiveDepthExceeded),
                         format!("skipped nested archive exceeding max archive depth ({max_depth})"),
-                    ));
+                    );
                     return Ok(SevenZEntryDecision::Continue);
                 }
                 if max_member_size > 0 && entry.size() > max_member_size {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         Some(WarningCode::MemberTooLarge),
                         format!(
                             "archive member exceeded max size limit ({max_member_size} bytes)"
                         ),
-                    ));
+                    );
                     return Ok(SevenZEntryDecision::SkipBlock);
                 }
                 let mut saw_read_err = false;
@@ -1541,12 +1776,11 @@ impl<'a> ArchiveContext<'a> {
                     return Err(SevenZError::PasswordRequired);
                 }
                 if let Err(err) = nested_res {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         err.warning_code().or(Some(WarningCode::Corrupt)),
                         err.to_string(),
-                    ));
+                    );
                 }
                 return Ok(SevenZEntryDecision::Continue);
             }
@@ -1570,22 +1804,13 @@ impl<'a> ArchiveContext<'a> {
                     "archive member exceeded max size limit ({max_member_size} bytes)"
                 ));
                 if let Some(fmt) = known_fmt {
-                    emit_member_result(
-                        self.outer_path,
-                        child_path,
-                        fmt,
-                        Err(err),
-                        Vec::new(),
-                        max_member_size,
-                        self.emit,
-                    );
+                    self.emit_member_error(child_path, fmt, err);
                 } else {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         Some(WarningCode::MemberTooLarge),
                         err.to_string(),
-                    ));
+                    );
                 }
                 return Ok(SevenZEntryDecision::SkipBlock);
             }
@@ -1606,22 +1831,13 @@ impl<'a> ArchiveContext<'a> {
                     return Err(SevenZError::PasswordRequired);
                 }
                 if let Some(fmt) = known_fmt {
-                    emit_member_result(
-                        self.outer_path,
-                        child_path,
-                        fmt,
-                        Err(err),
-                        Vec::new(),
-                        max_member_size,
-                        self.emit,
-                    );
+                    self.emit_member_error(child_path, fmt, err);
                 } else {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         child_path,
                         err.warning_code().or(Some(WarningCode::Corrupt)),
                         err.to_string(),
-                    ));
+                    );
                 }
             }
 
@@ -1631,14 +1847,13 @@ impl<'a> ArchiveContext<'a> {
         match res {
             Ok(()) => {
                 if skipped_compressed > 0 && !self.cancel.load(Ordering::Relaxed) {
-                    (self.emit)(make_archive_warning(
-                        self.outer_path,
+                    self.emit_warning(
                         parent_archive_path.to_vec(),
                         Some(WarningCode::CompressedArchiveSkipped),
                         format!(
                             "skipped {skipped_compressed} compressed archive member(s); pass -z to search compressed archives"
                         ),
-                    ));
+                    );
                 }
                 Ok(())
             }

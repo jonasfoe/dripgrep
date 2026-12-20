@@ -6,6 +6,7 @@ pub mod cli;
 pub mod credentials;
 pub mod error;
 pub mod format;
+pub mod head;
 pub mod matcher;
 pub mod mcp;
 pub mod model;

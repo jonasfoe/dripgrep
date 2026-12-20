@@ -15,7 +15,7 @@ Prefer `dripgrep` if it is on `PATH`; otherwise run via `uvx`:
 command -v dripgrep >/dev/null 2>&1 && echo dripgrep || echo "uvx dripgrep"
 ```
 
-## Core 3-Step Workflow
+## Core 4-Step Workflow
 
 ### 1. Map the folder first (`--catalog`, zero row scanning)
 
@@ -33,7 +33,20 @@ dripgrep --catalog -m 15 ./data
 dripgrep --catalog --json ./data
 ```
 
-### 2. Search schema, tables, values, or metadata
+### 2. Preview sample rows (`--head`)
+
+```bash
+# First 5 rows (default) across files, tables, or archive members
+dripgrep --head ./data
+
+# Specific table/sheet, row count, and column projection
+dripgrep --head -m 10 --table "Track" -c TrackId -c Name ./data/chinook.duckdb
+
+# Machine-readable NDJSON (JSON null vs empty string preserved)
+dripgrep --head --json ./data/users.parquet
+```
+
+### 3. Search schema, tables, values, or metadata
 
 ```bash
 # Case-insensitive regex across table names, column names, text values, and metadata
@@ -50,7 +63,7 @@ dripgrep -F -m 10 "GO:0008150" ./data
 dripgrep --metadata-only "author" ./data
 ```
 
-### 3. Trace exact IDs & foreign keys (`--where`)
+### 4. Trace exact IDs & foreign keys (`--where`)
 
 Use `--where "COL_GLOB:VALUE"` to match across mixed numeric, boolean, and string types (repeatable; ANDed on the same row). Files lacking matching columns are skipped automatically.
 

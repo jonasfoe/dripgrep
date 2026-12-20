@@ -16,10 +16,10 @@ use crate::model::{ArchiveKind, Format, SearchEvent, WarningCode};
 use crate::scheduler::EngineBudget;
 use crate::walk::WalkOptions;
 
-use super::scan::ArchiveContext;
+use super::scan::{ArchiveContext, ArchiveMode};
 use super::{
-    ArchiveOptions, TempSpillBudget, accept_member_format, emit_member_result,
-    is_container_json_manifest, make_archive_warning, make_member_fatal, might_accept_db_member,
+    ArchiveOptions, TempSpillBudget, accept_member_format, is_container_json_manifest,
+    make_archive_warning, make_member_fatal, might_accept_db_member,
 };
 
 /// A single pull-based work item inside a random-access archive (`.zip`, `.mzpeak`, `.tar`).
@@ -272,14 +272,16 @@ pub(crate) fn index_random_access_archive(
                             outer_path: path,
                             outer_kind: kind,
                             allow_compressed,
-                            query,
                             walk_opts,
-                            file_opts,
                             archive_opts,
                             engine_budget,
                             spill_budget,
                             cancel,
-                            emit: &mut |ev| immediate_events.push(ev),
+                            mode: ArchiveMode::Search {
+                                query,
+                                file_opts,
+                                emit: &mut |ev| immediate_events.push(ev),
+                            },
                         };
                         let _ =
                             ctx.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored);
@@ -612,14 +614,16 @@ pub(crate) fn execute_archive_task(
                 outer_path: &pool.outer_path,
                 outer_kind: pool.outer_kind,
                 allow_compressed: pool.allow_compressed,
-                query,
                 walk_opts,
-                file_opts,
                 archive_opts,
                 engine_budget,
                 spill_budget,
                 cancel,
-                emit: &mut |ev| batches.push(ev),
+                mode: ArchiveMode::Search {
+                    query,
+                    file_opts,
+                    emit: &mut |ev| batches.push(ev),
+                },
             };
             if let Err(err) = ctx.search_zero_copy_member(child_path.clone(), member_name, *range)
                 && !cancel.load(Ordering::Relaxed)
@@ -644,14 +648,16 @@ pub(crate) fn execute_archive_task(
                 outer_path: &pool.outer_path,
                 outer_kind: pool.outer_kind,
                 allow_compressed: pool.allow_compressed,
-                query,
                 walk_opts,
-                file_opts,
                 archive_opts,
                 engine_budget,
                 spill_budget,
                 cancel,
-                emit: &mut |ev| batches.push(ev),
+                mode: ArchiveMode::Search {
+                    query,
+                    file_opts,
+                    emit: &mut |ev| batches.push(ev),
+                },
             };
             if let Err(err) = ctx.open_nested_archive(
                 *kind,
@@ -697,14 +703,16 @@ pub(crate) fn execute_archive_task(
                     outer_path: &pool.outer_path,
                     outer_kind: pool.outer_kind,
                     allow_compressed: pool.allow_compressed,
-                    query,
                     walk_opts,
-                    file_opts,
                     archive_opts,
                     engine_budget,
                     spill_budget,
                     cancel,
-                    emit: &mut |ev| batches.push(ev),
+                    mode: ArchiveMode::Search {
+                        query,
+                        file_opts,
+                        emit: &mut |ev| batches.push(ev),
+                    },
                 };
 
                 match (nested_kind, *encrypted) {
@@ -728,22 +736,20 @@ pub(crate) fn execute_archive_task(
                                 &mut zf,
                             ) && !cancel.load(Ordering::Relaxed)
                             {
-                                (ctx.emit)(make_archive_warning(
-                                    &pool.outer_path,
+                                ctx.emit_warning(
                                     child_path.clone(),
                                     err.warning_code().or(Some(WarningCode::Corrupt)),
                                     err.to_string(),
-                                ));
+                                );
                             }
                         }
                         Err(err) => {
                             if !cancel.load(Ordering::Relaxed) {
-                                (ctx.emit)(make_archive_warning(
-                                    &pool.outer_path,
+                                ctx.emit_warning(
                                     child_path.clone(),
                                     Some(WarningCode::Corrupt),
                                     format!("failed to read nested archive: {err}"),
-                                ));
+                                );
                             }
                         }
                     },
@@ -764,35 +770,29 @@ pub(crate) fn execute_archive_task(
                                 && !cancel.load(Ordering::Relaxed)
                             {
                                 let code = err.warning_code().or(Some(WarningCode::Corrupt));
-                                (ctx.emit)(make_archive_warning(
-                                    &pool.outer_path,
+                                ctx.emit_warning(
                                     child_path.clone(),
                                     code,
                                     err.to_string(),
-                                ));
+                                );
                             }
                         }
                         Err(err) => {
                             if !cancel.load(Ordering::Relaxed) {
                                 if let Some(fmt) = *known_fmt {
-                                    emit_member_result(
-                                        &pool.outer_path,
+                                    ctx.emit_member_error(
                                         child_path.clone(),
                                         fmt,
-                                        Err(DripError::Archive(format!(
+                                        DripError::Archive(format!(
                                             "failed to read ZIP entry: {err}"
-                                        ))),
-                                        Vec::new(),
-                                        archive_opts.max_member_size,
-                                        ctx.emit,
+                                        )),
                                     );
                                 } else {
-                                    (ctx.emit)(make_archive_warning(
-                                        &pool.outer_path,
+                                    ctx.emit_warning(
                                         child_path.clone(),
                                         Some(WarningCode::Corrupt),
                                         format!("failed to read ZIP entry: {err}"),
-                                    ));
+                                    );
                                 }
                             }
                         }

@@ -501,7 +501,7 @@ fn format_rows(rows: u64, with_commas: bool) -> String {
     }
 }
 
-fn format_with_commas(n: u64) -> String {
+pub(crate) fn format_with_commas(n: u64) -> String {
     let s = n.to_string();
     let len = s.len();
     if len <= 3 {

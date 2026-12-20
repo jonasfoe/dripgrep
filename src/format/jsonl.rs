@@ -804,3 +804,188 @@ fn walk_json_where(
         }
     }
 }
+
+fn format_json_head_cell(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(_) | Value::Object(_) => Some(val.to_string()),
+    }
+}
+
+fn build_json_head_table(
+    records: &[Value],
+    total_rows: Option<u64>,
+    has_more_rows: bool,
+    opts: &crate::head::HeadFileOptions,
+) -> Vec<crate::head::HeadTable> {
+    if records.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_cols: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut nested_flags: Vec<bool> = Vec::new();
+
+    for rec in records {
+        match rec {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let is_nested = matches!(v, Value::Object(_) | Value::Array(_));
+                    if seen.insert(k.clone()) {
+                        all_cols.push(k.clone());
+                        nested_flags.push(is_nested);
+                    } else if is_nested
+                        && let Some(idx) = all_cols.iter().position(|c| c == k)
+                    {
+                        nested_flags[idx] = true;
+                    }
+                }
+            }
+            _ => {
+                if seen.insert("value".to_owned()) {
+                    all_cols.push("value".to_owned());
+                    nested_flags.push(matches!(rec, Value::Array(_)));
+                }
+            }
+        }
+    }
+
+    let col_refs: Vec<&str> = all_cols.iter().map(String::as_str).collect();
+    let (selected, columns_truncated) = crate::head::select_head_columns(
+        &col_refs,
+        Some(&nested_flags),
+        &opts.col_filter,
+        opts.max_columns,
+    );
+    if selected.is_empty() && columns_truncated.is_none() {
+        return Vec::new();
+    }
+
+    let columns: Vec<String> = selected.iter().map(|&i| all_cols[i].clone()).collect();
+    let rows = if opts.rows == 0 {
+        Vec::new()
+    } else {
+        records
+            .iter()
+            .take(opts.rows)
+            .map(|rec| {
+                selected
+                    .iter()
+                    .map(|&col_idx| {
+                        let col_name = &all_cols[col_idx];
+                        match rec {
+                            Value::Object(map) => map.get(col_name).and_then(format_json_head_cell),
+                            other if col_name == "value" => format_json_head_cell(other),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    vec![crate::head::HeadTable {
+        name: None,
+        object_type: None,
+        total_rows,
+        columns,
+        columns_truncated,
+        rows,
+        has_more_rows,
+    }]
+}
+
+/// Preview the first rows of a JSONL / NDJSON file (plain, `.gz`, or `.zst`).
+pub(crate) fn head_jsonl_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let reader = open_maybe_compressed_bufread(path)?;
+    head_jsonl_reader(reader, opts, cancel)
+}
+
+/// Preview the first rows of any buffered JSONL / NDJSON reader.
+pub(crate) fn head_jsonl_reader<R: BufRead>(
+    mut reader: R,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    let sample_target = opts.rows.max(1);
+    let mut records = Vec::with_capacity(sample_target.min(64));
+    let mut has_more_rows = false;
+    let mut line_buf = Vec::with_capacity(4096);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        line_buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed = trim_ascii_whitespace(&line_buf);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if records.len() >= sample_target {
+            has_more_rows = true;
+            break;
+        }
+        let record: Value = serde_json::from_slice(trimmed)?;
+        records.push(record);
+    }
+
+    Ok(build_json_head_table(&records, None, has_more_rows, opts))
+}
+
+/// Preview the first rows of a standalone `.json` / `.json.gz` / `.json.zst` file.
+pub(crate) fn head_json_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let reader = open_maybe_compressed_bufread(path)?;
+    head_json_reader(reader, opts, cancel)
+}
+
+/// Preview the first rows of any buffered JSON reader.
+pub(crate) fn head_json_reader<R: BufRead>(
+    reader: R,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    let root: Value = serde_json::from_reader(reader)?;
+    let (records, total_rows, has_more_rows) = match root {
+        Value::Array(items) => {
+            let total = items.len() as u64;
+            let sample_target = opts.rows.max(1).min(items.len());
+            let has_more = total > opts.rows as u64;
+            (items.into_iter().take(sample_target).collect(), Some(total), has_more)
+        }
+        single => {
+            let has_more = opts.rows == 0;
+            (vec![single], Some(1), has_more)
+        }
+    };
+
+    Ok(build_json_head_table(&records, total_rows, has_more_rows, opts))
+}

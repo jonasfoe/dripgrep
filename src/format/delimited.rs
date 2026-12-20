@@ -327,3 +327,94 @@ fn eval_where_row(
     }
     emitted
 }
+
+/// Preview the first rows of a CSV or TSV file (plain, `.gz`, or `.zst`).
+pub(crate) fn head_delimited_cancellable(
+    path: &Path,
+    delimiter: u8,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let reader = open_maybe_compressed_bufread(path)?;
+    head_delimited_reader(reader, delimiter, opts, cancel)
+}
+
+/// Preview the first rows of any delimited `Read` stream.
+pub(crate) fn head_delimited_reader<R: Read>(
+    reader: R,
+    delimiter: u8,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    let mut csv_reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(true)
+        .flexible(true)
+        .buffer_capacity(64 * 1024)
+        .from_reader(reader);
+
+    let byte_headers = csv_reader.byte_headers()?;
+    if byte_headers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let headers: Vec<String> = byte_headers
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let decoded = String::from_utf8_lossy(raw);
+            if idx == 0 {
+                decoded.trim_start_matches('\u{FEFF}').to_owned()
+            } else {
+                decoded.into_owned()
+            }
+        })
+        .collect();
+    let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    let (selected, columns_truncated) =
+        crate::head::select_head_columns(&header_refs, None, &opts.col_filter, opts.max_columns);
+    if selected.is_empty() && columns_truncated.is_none() {
+        return Ok(Vec::new());
+    }
+
+    let columns: Vec<String> = selected.iter().map(|&i| headers[i].clone()).collect();
+    let mut rows = Vec::with_capacity(opts.rows.min(64));
+    let mut has_more_rows = false;
+    let mut record = csv::ByteRecord::new();
+
+    while csv_reader.read_byte_record(&mut record)? {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if rows.len() >= opts.rows {
+            has_more_rows = true;
+            break;
+        }
+        let row = selected
+            .iter()
+            .map(|&col_idx| {
+                record
+                    .get(col_idx)
+                    .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            })
+            .collect();
+        rows.push(row);
+    }
+
+    Ok(vec![crate::head::HeadTable {
+        name: None,
+        object_type: None,
+        total_rows: None,
+        columns,
+        columns_truncated,
+        rows,
+        has_more_rows,
+    }])
+}

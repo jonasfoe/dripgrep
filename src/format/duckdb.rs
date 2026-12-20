@@ -196,13 +196,9 @@ fn is_duckdb_encrypted_error(err: &duckdb::Error) -> bool {
 
 fn open_encrypted_duckdb(
     disk_path: &Path,
-    logical_path: &Path,
-    archive_path: &[String],
-    opts: &FileSearchOptions,
+    candidates: &[String],
     cancel: &AtomicBool,
 ) -> Result<Option<Connection>, DripError> {
-    let candidates =
-        opts.password_candidates(CredentialTarget::archive_member(logical_path, archive_path));
     if candidates.is_empty() {
         return Err(DripError::Encrypted(
             "encrypted DuckDB database requires a password (use --password, --password-file, or --try-default-passwords)".to_owned(),
@@ -210,7 +206,7 @@ fn open_encrypted_duckdb(
     }
 
     let escaped_path = escape_sql_literal(&disk_path.to_string_lossy());
-    for pw in &candidates {
+    for pw in candidates {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -241,11 +237,9 @@ fn open_encrypted_duckdb(
     ))
 }
 
-fn open_duckdb_connection(
+fn open_duckdb_connection_candidates(
     disk_path: &Path,
-    logical_path: &Path,
-    archive_path: &[String],
-    opts: &FileSearchOptions,
+    candidates: impl FnOnce() -> Vec<String>,
     cancel: &AtomicBool,
 ) -> Result<Option<Connection>, DripError> {
     let config = Config::default()
@@ -259,12 +253,27 @@ fn open_duckdb_connection(
         }
         Err(open_err) => {
             if is_duckdb_encrypted_error(&open_err) {
-                open_encrypted_duckdb(disk_path, logical_path, archive_path, opts, cancel)
+                let list = candidates();
+                open_encrypted_duckdb(disk_path, &list, cancel)
             } else {
                 Err(DripError::DuckDb(open_err))
             }
         }
     }
+}
+
+fn open_duckdb_connection(
+    disk_path: &Path,
+    logical_path: &Path,
+    archive_path: &[String],
+    opts: &FileSearchOptions,
+    cancel: &AtomicBool,
+) -> Result<Option<Connection>, DripError> {
+    open_duckdb_connection_candidates(
+        disk_path,
+        || opts.password_candidates(CredentialTarget::archive_member(logical_path, archive_path)),
+        cancel,
+    )
 }
 
 /// Search all base tables in a DuckDB database read-only, emitting `table: Some(...)` coordinates.
@@ -1045,4 +1054,223 @@ fn search_duckdb_sql_where(
     }
 
     Ok(row_idx)
+}
+
+/// Preview the first rows of base tables in a DuckDB database read-only.
+pub(crate) fn head_duckdb_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    head_duckdb_file(path, path, &[], opts, cancel)
+}
+
+/// Preview the first rows of a DuckDB database at `disk_path` using `logical_path` + `archive_path`
+/// for credential lookup.
+pub(crate) fn head_duckdb_file(
+    disk_path: &Path,
+    logical_path: &Path,
+    archive_path: &[String],
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    let Some(conn) = open_duckdb_connection_candidates(
+        disk_path,
+        || opts.password_candidates(CredentialTarget::archive_member(logical_path, archive_path)),
+        cancel,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let tables: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT table_schema, table_name
+             FROM information_schema.tables
+             WHERE table_type = 'BASE TABLE'
+               AND table_catalog = current_database()
+               AND table_schema NOT IN ('information_schema', 'pg_catalog')
+             ORDER BY table_schema, table_name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let row_counts: HashMap<(String, String), u64> = conn
+        .prepare(
+            "SELECT schema_name, table_name, estimated_size
+             FROM duckdb_tables()
+             WHERE database_name = current_database()
+               AND NOT internal",
+        )
+        .and_then(|mut stmt| {
+            let mapped = stmt.query_map([], |row| {
+                let schema_name = row.get::<_, String>(0)?;
+                let table_name = row.get::<_, String>(1)?;
+                let est = row.get::<_, Option<i64>>(2)?;
+                Ok((schema_name, table_name, est.and_then(|v| u64::try_from(v).ok())))
+            })?;
+            let mut map = HashMap::new();
+            for entry in mapped.flatten() {
+                if let Some(count) = entry.2 {
+                    map.insert((entry.0, entry.1), count);
+                }
+            }
+            Ok(map)
+        })
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let fetch_limit = opts.rows.saturating_add(1);
+
+    for (schema_name, table_name) in tables {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let table_label = if schema_name == "main" {
+            table_name.clone()
+        } else {
+            format!("{schema_name}.{table_name}")
+        };
+        if !opts.table_filter.matches_named(&table_label) {
+            continue;
+        }
+
+        let total_rows = row_counts
+            .get(&(schema_name.clone(), table_name.clone()))
+            .copied();
+
+        let cols: Vec<DuckDbCol> = {
+            let mut stmt = conn.prepare(
+                "SELECT column_name, data_type
+                 FROM information_schema.columns
+                 WHERE table_catalog = current_database()
+                   AND table_schema = ?1
+                   AND table_name = ?2
+                 ORDER BY ordinal_position",
+            )?;
+            let rows = stmt.query_map([&schema_name, &table_name], |row| {
+                Ok(DuckDbCol {
+                    name: row.get::<_, String>(0)?,
+                    data_type: row.get::<_, String>(1)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if cols.is_empty() {
+            continue;
+        }
+
+        let col_refs: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        let nested_flags: Vec<bool> = cols
+            .iter()
+            .map(|c| is_duckdb_nested_type(&c.data_type))
+            .collect();
+        let (selected, columns_truncated) = crate::head::select_head_columns(
+            &col_refs,
+            Some(&nested_flags),
+            &opts.col_filter,
+            opts.max_columns,
+        );
+        if selected.is_empty() && columns_truncated.is_none() {
+            continue;
+        }
+
+        let columns: Vec<String> = selected.iter().map(|&i| cols[i].name.clone()).collect();
+        let mut rows = Vec::new();
+        let mut has_more_rows = false;
+
+        if !selected.is_empty() {
+            let qualified_table = format!(
+                "{}.{}",
+                quote_duckdb_ident(&schema_name),
+                quote_duckdb_ident(&table_name)
+            );
+            let select_list = selected
+                .iter()
+                .map(|&i| {
+                    let q = quote_duckdb_ident(&cols[i].name);
+                    if is_duckdb_blob_type(&cols[i].data_type) {
+                        q
+                    } else {
+                        format!("CAST({q} AS VARCHAR)")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT {select_list} FROM {qualified_table} LIMIT {fetch_limit}");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut query_rows = stmt.query([])?;
+            while let Some(row) = query_rows.next()? {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if rows.len() >= opts.rows {
+                    has_more_rows = true;
+                    break;
+                }
+                let mut cells = Vec::with_capacity(selected.len());
+                for (pos, &col_idx) in selected.iter().enumerate() {
+                    let val = row.get_ref(pos)?;
+                    let cell = if is_duckdb_blob_type(&cols[col_idx].data_type) {
+                        match val {
+                            ValueRef::Null => None,
+                            ValueRef::Blob(bytes) => {
+                                Some(crate::head::format_binary_cell(bytes, opts.binary_as_utf8))
+                            }
+                            ValueRef::Text(bytes) => {
+                                Some(String::from_utf8_lossy(bytes).into_owned())
+                            }
+                            other => Some(format!("{other:?}")),
+                        }
+                    } else {
+                        match val {
+                            ValueRef::Null => None,
+                            ValueRef::Text(bytes) => {
+                                Some(String::from_utf8_lossy(bytes).into_owned())
+                            }
+                            ValueRef::Blob(bytes) => {
+                                Some(crate::head::format_binary_cell(bytes, opts.binary_as_utf8))
+                            }
+                            ValueRef::Boolean(b) => Some(b.to_string()),
+                            ValueRef::TinyInt(v) => Some(v.to_string()),
+                            ValueRef::SmallInt(v) => Some(v.to_string()),
+                            ValueRef::Int(v) => Some(v.to_string()),
+                            ValueRef::BigInt(v) => Some(v.to_string()),
+                            ValueRef::HugeInt(v) => Some(v.to_string()),
+                            ValueRef::UTinyInt(v) => Some(v.to_string()),
+                            ValueRef::USmallInt(v) => Some(v.to_string()),
+                            ValueRef::UInt(v) => Some(v.to_string()),
+                            ValueRef::UBigInt(v) => Some(v.to_string()),
+                            ValueRef::Float(f) => Some(f.to_string()),
+                            ValueRef::Double(f) => Some(f.to_string()),
+                            ValueRef::Decimal(d) => Some(d.to_string()),
+                            other => Some(format!("{other:?}")),
+                        }
+                    };
+                    cells.push(cell);
+                }
+                rows.push(cells);
+            }
+        }
+
+        let effective_total = total_rows.or(if !has_more_rows && !selected.is_empty() {
+            Some(rows.len() as u64)
+        } else {
+            None
+        });
+        out.push(crate::head::HeadTable {
+            name: Some(table_label),
+            object_type: Some("table".to_owned()),
+            total_rows: effective_total,
+            columns,
+            columns_truncated,
+            rows,
+            has_more_rows,
+        });
+    }
+
+    Ok(out)
 }

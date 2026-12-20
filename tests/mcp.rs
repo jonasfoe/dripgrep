@@ -105,7 +105,7 @@ fn mcp_lifecycle_tools_and_error_codes() {
     assert_eq!(resps[2]["id"], 3);
     let tools = resps[2]["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, vec!["catalog", "search", "where"]);
+    assert_eq!(names, vec!["catalog", "head", "search", "where"]);
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
@@ -397,6 +397,84 @@ z_events.csv
     assert_eq!(
         where_out,
         "m_app.sqlite\n  payments:\n    row 0: status=failed | note=status failed on retry"
+    );
+}
+
+#[test]
+fn mcp_head_tool_filters_caps_and_confinement() {
+    let (ws, outside) = build_mcp_fixture();
+    let outside_secret = outside.path().join("secret.csv");
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "head",
+                "arguments": {
+                    "paths": ["notes.csv", "users.parquet"],
+                    "limit": 2,
+                    "max_columns": 2
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "head",
+                "arguments": {
+                    "paths": ["store.sqlite"],
+                    "tables": ["order*"],
+                    "columns": ["order_id", "status"],
+                    "limit": 1
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "head",
+                "arguments": { "paths": [outside_secret] }
+            }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+
+    // 1. sorted notes.csv + users.parquet with limit + max_columns cap + cell truncation
+    assert_eq!(resps[0]["result"]["isError"], false);
+    let text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let notes_pos = text.find("notes.csv (2 rows; +1 more cols)").unwrap();
+    let pq_pos = text
+        .find("users.parquet (showing 2 of 4 rows; +4 more cols)")
+        .unwrap();
+    assert!(notes_pos < pq_pos);
+    assert!(text.contains("id\ttag\n  1\talpha\n  2\tbeta"));
+    assert!(text.contains("id\tscore\n  101\t1.5\n  102\t2.5"));
+
+    // 2. sqlite table + column filter + limit
+    assert_eq!(resps[1]["result"]["isError"], false);
+    let sq = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        sq,
+        "store.sqlite\n  orders (first 1+ rows):\n    order_id\tstatus\n    10\tfailed"
+    );
+
+    // 3. confinement rejects outside path
+    assert_eq!(resps[2]["result"]["isError"], true);
+    assert!(
+        resps[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("outside allowed MCP workspace root")
     );
 }
 

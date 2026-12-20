@@ -966,6 +966,88 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
     Ok(stats)
 }
 
+/// Preview the first rows of a Parquet file using column projection and `with_limit`.
+pub(crate) fn head_parquet_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)?;
+    head_parquet_reader(file, opts, cancel)
+}
+
+/// Preview the first rows of any Parquet [`ChunkReader`] (file or bounded `FileSlice`).
+pub(crate) fn head_parquet_reader<R: ChunkReader + 'static>(
+    reader: R,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if !opts.table_filter.allows_unnamed() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    let shared = SharedChunkReader(Arc::new(reader));
+    let reader_meta = ArrowReaderMetadata::load(&shared, ArrowReaderOptions::new())?;
+    let arrow_schema = reader_meta.schema();
+    let total_rows = u64::try_from(reader_meta.metadata().file_metadata().num_rows()).ok();
+
+    let names: Vec<&str> = arrow_schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    let nested_flags: Vec<bool> = arrow_schema
+        .fields()
+        .iter()
+        .map(|f| crate::text::is_nested_container(f.data_type()))
+        .collect();
+    let (selected, columns_truncated) = crate::head::select_head_columns(
+        &names,
+        Some(&nested_flags),
+        &opts.col_filter,
+        opts.max_columns,
+    );
+    if selected.is_empty() && columns_truncated.is_none() {
+        return Ok(Vec::new());
+    }
+
+    let columns: Vec<String> = selected.iter().map(|&i| names[i].to_owned()).collect();
+    if opts.rows == 0 || selected.is_empty() {
+        return Ok(vec![crate::head::HeadTable {
+            name: None,
+            object_type: None,
+            total_rows,
+            columns,
+            columns_truncated,
+            rows: Vec::new(),
+            has_more_rows: total_rows.is_some_and(|n| n > 0),
+        }]);
+    }
+
+    let mask = ProjectionMask::roots(reader_meta.parquet_schema(), selected);
+    let batch_reader = ParquetRecordBatchReaderBuilder::new_with_metadata(shared, reader_meta)
+        .with_projection(mask)
+        .with_batch_size((opts.rows + 1).max(1))
+        .with_limit(opts.rows + 1)
+        .build()?;
+    let (rows, more) =
+        crate::head::record_batches_to_head_rows(batch_reader, opts.rows, opts.binary_as_utf8)?;
+    let has_more_rows = total_rows.map_or(more, |n| (rows.len() as u64) < n);
+
+    Ok(vec![crate::head::HeadTable {
+        name: None,
+        object_type: None,
+        total_rows,
+        columns,
+        columns_truncated,
+        rows,
+        has_more_rows,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

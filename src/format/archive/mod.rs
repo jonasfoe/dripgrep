@@ -23,15 +23,16 @@ use tempfile::{NamedTempFile, TempPath};
 use zip::result::ZipError;
 
 use crate::error::DripError;
-use crate::format::hdf5::{search_hdf5_bytes, search_hdf5_path};
+use crate::format::hdf5::{head_hdf5_bytes, head_hdf5_path, search_hdf5_bytes, search_hdf5_path};
 use crate::format::FileSearchOptions;
+use crate::head::{HeadEntry, HeadEvent, HeadFileOptions, HeadTable};
 use crate::matcher::SearchQuery;
 use crate::model::{ArchiveKind, FileStats, Format, SearchEvent, WarningCode};
 use crate::scheduler::EngineBudget;
 use crate::walk::WalkOptions;
 
 pub(crate) use pool::*;
-use scan::ArchiveContext;
+use scan::{ArchiveContext, ArchiveMode};
 
 
 /// Default per-member decompression/extraction ceiling (`512 MiB`).
@@ -311,6 +312,20 @@ pub(super) fn search_hdf5_bounded_member<R: Read>(
     }
 }
 
+pub(super) fn head_hdf5_bounded_member<R: Read>(
+    reader: R,
+    head_opts: &HeadFileOptions,
+    max_size: u64,
+    spill_budget: &TempSpillBudget,
+    cancel: &AtomicBool,
+) -> Result<Vec<HeadTable>, DripError> {
+    match extract_bounded(reader, max_size, spill_budget, cancel)? {
+        None => Ok(Vec::new()),
+        Some(ExtractedData::Memory(vec)) => head_hdf5_bytes(vec, head_opts, cancel),
+        Some(ExtractedData::TempFile(tf, _permit)) => head_hdf5_path(&tf, head_opts, cancel),
+    }
+}
+
 pub(super) fn extract_to_temp_file<'a, R: Read>(
     mut reader: R,
     max_size: u64,
@@ -504,6 +519,37 @@ pub(super) fn emit_member_result(
     }
 }
 
+pub(super) fn emit_head_member_result(
+    outer_path: &Path,
+    archive_path: Vec<String>,
+    format: Format,
+    result: Result<Vec<HeadTable>, DripError>,
+    max_member_size: u64,
+    emit: &mut dyn FnMut(HeadEvent),
+) {
+    match result {
+        Ok(tables) => {
+            if !tables.is_empty() {
+                emit(HeadEvent::Head(HeadEntry {
+                    path: outer_path.to_path_buf(),
+                    archive_path,
+                    format,
+                    tables,
+                }));
+            }
+        }
+        Err(err) => {
+            let mapped = map_member_error(err, max_member_size);
+            emit(HeadEvent::Warning {
+                path: outer_path.to_path_buf(),
+                archive_path,
+                code: mapped.warning_code(),
+                message: mapped.to_string(),
+            });
+        }
+    }
+}
+
 /// Search an archive container (`tar`, `zip`, `mzpeak`, `tacozip`, `tar.gz`, `tar.zst`, `tar.bz2`, `tar.xz`, `7z`) at `path`.
 ///
 /// Each scanned inner data member is emitted atomically as a complete `Vec<SearchEvent>`
@@ -537,16 +583,58 @@ pub(crate) fn search_archive_cancellable(
         outer_path: path,
         outer_kind: kind,
         allow_compressed,
-        query,
         walk_opts,
-        file_opts,
         archive_opts,
         engine_budget,
         spill_budget,
         cancel,
-        emit,
+        mode: ArchiveMode::Search {
+            query,
+            file_opts,
+            emit,
+        },
     };
+    run_archive_dispatch(&mut ctx, path, kind);
+}
 
+/// Preview the first rows of data members inside an archive container at `path`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn head_archive_cancellable(
+    path: &Path,
+    kind: ArchiveKind,
+    explicit_file: bool,
+    walk_opts: &WalkOptions,
+    head_opts: &HeadFileOptions,
+    archive_opts: ArchiveOptions,
+    engine_budget: &EngineBudget,
+    spill_budget: &TempSpillBudget,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(HeadEvent),
+) {
+    if cancel.load(Ordering::Relaxed) || walk_opts.no_archives {
+        return;
+    }
+
+    let allow_compressed = walk_opts.search_zip || explicit_file;
+    if kind.is_compressed_container() && !allow_compressed {
+        return;
+    }
+
+    let mut ctx = ArchiveContext {
+        outer_path: path,
+        outer_kind: kind,
+        allow_compressed,
+        walk_opts,
+        archive_opts,
+        engine_budget,
+        spill_budget,
+        cancel,
+        mode: ArchiveMode::Head { head_opts, emit },
+    };
+    run_archive_dispatch(&mut ctx, path, kind);
+}
+
+fn run_archive_dispatch(ctx: &mut ArchiveContext<'_>, path: &Path, kind: ArchiveKind) {
     let res = match kind {
         ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => match File::open(path) {
             Ok(file) => ctx.scan_zip_archive(file, true, Vec::new(), 0),
@@ -591,14 +679,9 @@ pub(crate) fn search_archive_cancellable(
     };
 
     if let Err(err) = res
-        && !cancel.load(Ordering::Relaxed)
+        && !ctx.cancel.load(Ordering::Relaxed)
     {
         let code = err.warning_code().or(Some(WarningCode::Corrupt));
-        (ctx.emit)(make_archive_warning(
-            path,
-            Vec::new(),
-            code,
-            err.to_string(),
-        ));
+        ctx.emit_warning(Vec::new(), code, err.to_string());
     }
 }

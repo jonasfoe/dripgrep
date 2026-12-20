@@ -334,6 +334,31 @@ pub(crate) fn search_file_cancellable(
     }
 }
 
+pub(crate) fn head_file_cancellable(
+    path: &Path,
+    format: Format,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    match format {
+        Format::Parquet => parquet::head_parquet_cancellable(path, opts, cancel),
+        Format::ArrowIpc => arrow_ipc::head_arrow_ipc_cancellable(path, opts, cancel),
+        Format::Csv => delimited::head_delimited_cancellable(path, b',', opts, cancel),
+        Format::Tsv => delimited::head_delimited_cancellable(path, b'\t', opts, cancel),
+        Format::Jsonl => jsonl::head_jsonl_cancellable(path, opts, cancel),
+        Format::Json => jsonl::head_json_cancellable(path, opts, cancel),
+        Format::Sqlite => sqlite::head_sqlite_cancellable(path, opts, cancel),
+        Format::Xlsx => xlsx::head_xlsx_cancellable(path, opts, cancel),
+        Format::Hdf5 => hdf5::head_hdf5_cancellable(path, opts, cancel),
+        #[cfg(feature = "duckdb")]
+        Format::DuckDb => duckdb::head_duckdb_cancellable(path, opts, cancel),
+        #[cfg(not(feature = "duckdb"))]
+        Format::DuckDb => Err(DripError::DuckDb(
+            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)".to_owned(),
+        )),
+    }
+}
+
 /// Select top-level Arrow column indices for pattern search (`all_types` includes non-text printable scalars)
 /// filtered by `column_filter`.
 pub fn select_pattern_column_indices(

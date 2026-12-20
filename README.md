@@ -73,7 +73,7 @@ cargo run --release -- "email" ./testdata
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
 - **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), and password support for encrypted `.zip`/`.7z`/`.xlsx`/`.duckdb`.
 - **Speed & defaults:** Searches all scopes without `.gitignore` filtering by default via parallel scanning and Parquet row-group/column/Bloom/dictionary pruning; see [docs/SPEC.md](docs/SPEC.md) for the full format matrix.
-- **AI agents (MCP & Skill):** Built-in read-only stdio MCP server (`--mcp`, exposing `catalog`, `search`, `where`) plus an installable CLI agent skill.
+- **AI agents (MCP & Skill):** Built-in read-only stdio MCP server (`--mcp`, exposing `catalog`, `head`, `search`, `where`) plus an installable CLI agent skill.
 
 ## Usage
 
@@ -93,6 +93,9 @@ dripgrep --catalog ./testdata
 # Table/sheet-only overview, or cap displayed columns per table with -m
 dripgrep --catalog --scope tables ./testdata
 dripgrep --catalog -m 10 ./testdata
+
+# Preview the first 5 rows (or -m N / --table GLOB) across any format or archive
+dripgrep --head -m 5 --table "Track" ./testdata
 
 # Schema-only search (decodes Parquet metadata without scanning row data)
 dripgrep --schema-only "first_name" ./testdata
@@ -187,7 +190,7 @@ claude mcp add dripgrep -- uvx dripgrep --mcp --mcp-root .
 
 If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args": ["dripgrep", ...]` with `"command": "dripgrep", "args": ["--mcp", "--mcp-root", "/path/to/workspace"]`. Omit `--mcp-root` for clients that advertise MCP `roots/list` (e.g., VS Code / Agents window); `dripgrep` tracks them dynamically and falls back to the spawned process `cwd`.
 
-- **Tools exposed:** Three read-only, workspace-confined tools (`catalog`, `search`, `where`) with zero network access and canonicalized path checks. **DripGrep — Data Search** for VS Code registers its bundled `dripgrep` binary automatically.
+- **Tools exposed:** Four read-only, workspace-confined tools (`catalog`, `head`, `search`, `where`) with zero network access and canonicalized path checks. **DripGrep — Data Search** for VS Code registers its bundled `dripgrep` binary automatically.
 - **CLI Agent Skill:** Install [`skills/dripgrep/SKILL.md`](skills/dripgrep/SKILL.md) (e.g., `npx skills add jonasfoe/dripgrep`) when you prefer shell-based `dripgrep` / `uvx dripgrep` usage without MCP tool overhead.
 
 ## Options & Exit Codes
@@ -198,7 +201,9 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `-S`, `--smart-case` | Case-insensitive unless pattern has uppercase characters |
 | `-F`, `--fixed-strings` | Treat pattern as a literal string |
 | `--catalog` | Emit a metadata-fast schema catalog of files, tables, sizes, cheap row counts, and columns (no `<PATTERN>`; `-m` caps columns per table) |
-| `--mcp` | Run a read-only stdio MCP server exposing `catalog`, `search`, and `where` tools |
+| `--head` | Preview the first rows of files/tables (default `5`; use `-m <N>` to override; no `<PATTERN>`) |
+| `--table <GLOB>` | Restrict `--head` preview to tables/sheets/groups matching `GLOB` (case-insensitive; repeatable) |
+| `--mcp` | Run a read-only stdio MCP server exposing `catalog`, `head`, `search`, and `where` tools |
 | `--mcp-root <DIR>` | Allowed workspace root directory for `--mcp` (repeatable; defaults to current directory) |
 | `--scope <SCOPE>` | Composable search scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated) |
 | `--schema-only` | Shorthand for `--scope schema`: search table/sheet names and column/nested field names only |

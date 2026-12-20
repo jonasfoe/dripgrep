@@ -543,6 +543,145 @@ fn search_sqlite_table_where(
     Ok(())
 }
 
+/// Preview the first rows of user tables in a SQLite database read-only.
+pub(crate) fn head_sqlite_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    head_sqlite_file(path, opts, cancel)
+}
+
+/// Preview the first rows of a SQLite database at `disk_path` with `?mode=ro&immutable=1` fallback.
+pub(crate) fn head_sqlite_file(
+    disk_path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    match try_head_sqlite(disk_path, None, opts, cancel) {
+        Ok(tables) => Ok(tables),
+        Err(DripError::Sqlite(ref err)) if is_sqlite_lock_error(err) => {
+            let uri = build_immutable_uri(disk_path);
+            try_head_sqlite(disk_path, Some(&uri), opts, cancel)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn format_sqlite_head_value(val: ValueRef<'_>, binary_as_utf8: bool) -> Option<String> {
+    match val {
+        ValueRef::Null => None,
+        ValueRef::Integer(v) => Some(v.to_string()),
+        ValueRef::Real(f) => Some(f.to_string()),
+        ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => Some(crate::head::format_binary_cell(bytes, binary_as_utf8)),
+    }
+}
+
+fn try_head_sqlite(
+    disk_path: &Path,
+    immutable_uri: Option<&str>,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    let conn = if let Some(uri) = immutable_uri {
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    } else {
+        let c = Connection::open_with_flags(
+            disk_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        c.busy_timeout(Duration::from_millis(250))?;
+        c
+    };
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
+
+    let tables: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut out = Vec::new();
+    let fetch_limit = i64::try_from(opts.rows.saturating_add(1)).unwrap_or(i64::MAX);
+
+    for table_name in tables {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !opts.table_filter.matches_named(&table_name) {
+            continue;
+        }
+
+        let quoted_table = quote_sqlite_ident(&table_name);
+        let pragma_sql = format!("PRAGMA table_info({quoted_table})");
+        let col_names: Vec<String> = {
+            let mut stmt = conn.prepare(&pragma_sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if col_names.is_empty() {
+            continue;
+        }
+
+        let col_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
+        let (selected, columns_truncated) =
+            crate::head::select_head_columns(&col_refs, None, &opts.col_filter, opts.max_columns);
+        if selected.is_empty() && columns_truncated.is_none() {
+            continue;
+        }
+
+        let columns: Vec<String> = selected.iter().map(|&i| col_names[i].clone()).collect();
+        let mut rows = Vec::new();
+        let mut has_more_rows = false;
+
+        if !selected.is_empty() {
+            let select_list = columns
+                .iter()
+                .map(|c| quote_sqlite_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT {select_list} FROM {quoted_table} LIMIT ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut query_rows = stmt.query([fetch_limit])?;
+            while let Some(row) = query_rows.next()? {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if rows.len() >= opts.rows {
+                    has_more_rows = true;
+                    break;
+                }
+                let mut cells = Vec::with_capacity(columns.len());
+                for col_idx in 0..columns.len() {
+                    let val = row.get_ref(col_idx)?;
+                    cells.push(format_sqlite_head_value(val, opts.binary_as_utf8));
+                }
+                rows.push(cells);
+            }
+        }
+
+        out.push(crate::head::HeadTable {
+            name: Some(table_name),
+            object_type: Some("table".to_owned()),
+            total_rows: None,
+            columns,
+            columns_truncated,
+            rows,
+            has_more_rows,
+        });
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::build_immutable_uri_from_str;

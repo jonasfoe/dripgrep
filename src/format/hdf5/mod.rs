@@ -1085,3 +1085,210 @@ fn limit_or_cancel(opts: &FileSearchOptions, stats: &FileStats, cancel: &AtomicB
             .max_count
             .is_some_and(|limit| stats.total_matches() >= limit)
 }
+
+/// Preview the first rows of tabular datasets (AnnData DataFrames, 1D Compound, 1D scalar) in an HDF5 file.
+pub(crate) fn head_hdf5_cancellable(
+    path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    head_hdf5_path(path, opts, cancel)
+}
+
+pub(crate) fn head_hdf5_path(
+    fs_path: &Path,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let file = File::open_streaming(fs_path).map_err(|e| DripError::Hdf5(e.to_string()))?;
+    head_hdf5_file(&file, opts, cancel)
+}
+
+pub(crate) fn head_hdf5_bytes(
+    bytes: Vec<u8>,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let file = File::from_bytes(bytes).map_err(|e| DripError::Hdf5(e.to_string()))?;
+    head_hdf5_file(&file, opts, cancel)
+}
+
+fn format_hdf5_head_cell(cell: &ColumnCellValue) -> Option<String> {
+    match cell {
+        ColumnCellValue::Text(s) => Some(s.clone()),
+        ColumnCellValue::Int(v) => Some(v.to_string()),
+        ColumnCellValue::UInt(v) => Some(v.to_string()),
+        ColumnCellValue::Float(v) => v.is_finite().then(|| v.to_string()),
+        ColumnCellValue::Missing => None,
+    }
+}
+
+fn head_hdf5_file(
+    file: &File,
+    opts: &crate::head::HeadFileOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::head::HeadTable>, DripError> {
+    let mut discovered = DiscoveredHdf5 {
+        group_tables: Vec::new(),
+        dataset_tables: Vec::new(),
+        root_meta: Vec::new(),
+        group_meta: Vec::new(),
+        dataframes: Vec::new(),
+        standalones: Vec::new(),
+    };
+    let root = file.root();
+    discover_group(&root, "", 0, cancel, &mut discovered)?;
+
+    let mut out = Vec::new();
+
+    for df in &discovered.dataframes {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !opts.table_filter.matches_named(&df.table) || df.columns.is_empty() {
+            continue;
+        }
+        let col_refs: Vec<&str> = df.columns.iter().map(|c| c.name.as_str()).collect();
+        let (selected, columns_truncated) =
+            crate::head::select_head_columns(&col_refs, None, &opts.col_filter, opts.max_columns);
+        if selected.is_empty() && columns_truncated.is_none() {
+            continue;
+        }
+
+        let total_rows = df.columns.first().and_then(|c| match &c.source {
+            DataFrameColSource::Scalar(ds) => ds.shape().ok().and_then(|s| s.first().copied()),
+            DataFrameColSource::Categorical { codes, .. } => {
+                codes.shape().ok().and_then(|s| s.first().copied())
+            }
+        });
+
+        let mut col_data: Vec<(String, Vec<ColumnCellValue>)> = Vec::with_capacity(selected.len());
+        let mut max_len = 0usize;
+        for &col_idx in &selected {
+            let col = &df.columns[col_idx];
+            let shape_ok = match &col.source {
+                DataFrameColSource::Scalar(ds) => ds
+                    .shape()
+                    .ok()
+                    .is_some_and(|s| shape_element_count(&s) <= MAX_MATRIX_ELEMENTS),
+                DataFrameColSource::Categorical { codes, .. } => codes
+                    .shape()
+                    .ok()
+                    .is_some_and(|s| shape_element_count(&s) <= MAX_MATRIX_ELEMENTS),
+            };
+            let vals = if shape_ok && opts.rows > 0 {
+                read_df_column_cells(col).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            max_len = max_len.max(vals.len());
+            col_data.push((col.name.clone(), vals));
+        }
+
+        let columns: Vec<String> = col_data.iter().map(|(n, _)| n.clone()).collect();
+        let take = opts.rows.min(max_len);
+        let mut rows = Vec::with_capacity(take);
+        for row_idx in 0..take {
+            let row = col_data
+                .iter()
+                .map(|(_, vals)| vals.get(row_idx).and_then(format_hdf5_head_cell))
+                .collect();
+            rows.push(row);
+        }
+        let has_more_rows = total_rows.map_or(max_len > opts.rows, |t| (rows.len() as u64) < t);
+
+        out.push(crate::head::HeadTable {
+            name: Some(df.table.clone()),
+            object_type: Some("group".to_owned()),
+            total_rows,
+            columns,
+            columns_truncated,
+            rows,
+            has_more_rows,
+        });
+    }
+
+    for st in &discovered.standalones {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !opts.table_filter.matches_named(&st.table) || st.shape.len() != 1 {
+            continue;
+        }
+        let total = st.shape[0];
+        if total > MAX_MATRIX_ELEMENTS {
+            continue;
+        }
+
+        if let Datatype::Compound { size, members } = &st.datatype {
+            let record_size = *size as usize;
+            if record_size == 0 || members.is_empty() {
+                continue;
+            }
+            let member_refs: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            let (selected, columns_truncated) = crate::head::select_head_columns(
+                &member_refs,
+                None,
+                &opts.col_filter,
+                opts.max_columns,
+            );
+            if selected.is_empty() && columns_truncated.is_none() {
+                continue;
+            }
+            let columns: Vec<String> = selected.iter().map(|&i| members[i].name.clone()).collect();
+            let mut rows = Vec::new();
+            if opts.rows > 0
+                && !selected.is_empty()
+                && let Ok(raw) = st.dataset.read_raw()
+            {
+                for record in raw.chunks_exact(record_size).take(opts.rows) {
+                    let row = selected
+                        .iter()
+                        .map(|&m_idx| {
+                            let cell = decode_compound_member_cell(record, &members[m_idx]);
+                            format_hdf5_head_cell(&cell)
+                        })
+                        .collect();
+                    rows.push(row);
+                }
+            }
+            let has_more_rows = (rows.len() as u64) < total;
+            out.push(crate::head::HeadTable {
+                name: Some(st.table.clone()),
+                object_type: Some("dataset".to_owned()),
+                total_rows: Some(total),
+                columns,
+                columns_truncated,
+                rows,
+                has_more_rows,
+            });
+        } else if opts.col_filter.matches_flat(SCALAR_VALUE_COLUMN) {
+            let mut rows = Vec::new();
+            if opts.rows > 0
+                && let Ok(cells) = read_standalone_cells(&st.dataset, &st.dtype)
+            {
+                for cell in cells.iter().take(opts.rows) {
+                    rows.push(vec![format_hdf5_head_cell(cell)]);
+                }
+            }
+            let has_more_rows = (rows.len() as u64) < total;
+            out.push(crate::head::HeadTable {
+                name: Some(st.table.clone()),
+                object_type: Some("dataset".to_owned()),
+                total_rows: Some(total),
+                columns: vec![SCALAR_VALUE_COLUMN.to_owned()],
+                columns_truncated: None,
+                rows,
+                has_more_rows,
+            });
+        }
+    }
+
+    Ok(out)
+}
