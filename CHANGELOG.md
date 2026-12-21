@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **MCP lower-bound labeling for capped `count` and `matches` results:** Probing `cap + 1` matches internally in `search` and `where` now marks files that hit `max_matches_per_file` as `path: >=N` in `output_mode: "count"` (leaving exact-boundary matches unflagged) and annotates truncated file headers in `output_mode: "matches"` with footer guidance, while clarifying that `output_mode: "count"` is exact/uncapped when `max_matches_per_file` is omitted and that CSV/TSV `catalog` entries report `utf8` without type inference.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added

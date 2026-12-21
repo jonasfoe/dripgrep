@@ -1099,6 +1099,21 @@ fn mcp_output_mode_files_and_count_and_instructions() {
     )
     .unwrap();
 
+    // Seed a Parquet file with 30 matching rows so we verify Parquet row-group fan-out + cap+1 probing.
+    let pq_schema = Arc::new(Schema::new(vec![
+        Field::new("status", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let pq_batch = RecordBatch::try_new(
+        pq_schema,
+        vec![
+            Arc::new(StringArray::from(vec!["failed"; 30])),
+            Arc::new(Int64Array::from((0..30).collect::<Vec<i64>>())),
+        ],
+    )
+    .unwrap();
+    write_parquet(&ws.path().join("events.parquet"), &pq_batch);
+
     let reqs = vec![
         json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -1150,6 +1165,54 @@ fn mcp_output_mode_files_and_count_and_instructions() {
             }
         })
         .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "where",
+                "arguments": {
+                    "clauses": ["status:failed"],
+                    "output_mode": "count",
+                    "max_matches_per_file": 30
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {
+                "name": "where",
+                "arguments": {
+                    "clauses": ["status:failed"],
+                    "output_mode": "matches"
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "where",
+                "arguments": {
+                    "clauses": ["status:failed"],
+                    "paths": ["events.parquet"],
+                    "output_mode": "count"
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {
+                "name": "where",
+                "arguments": {
+                    "clauses": ["status:failed"],
+                    "paths": ["events.parquet"],
+                    "output_mode": "count",
+                    "max_matches_per_file": 10
+                }
+            }
+        })
+        .to_string(),
     ];
 
     let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
@@ -1159,8 +1222,15 @@ fn mcp_output_mode_files_and_count_and_instructions() {
     assert!(instr.contains("archive!/member"), "instructions missing archive!/member: {instr}");
     assert!(instr.contains("output_mode"), "instructions missing output_mode: {instr}");
 
-    // 2. tools/list exposes output_mode enum on search and where
+    // 2. tools/list exposes output_mode enum on search and where and schema-less CSV note on catalog
     let tools = resps[1]["result"]["tools"].as_array().unwrap();
+    let catalog_desc = tools
+        .iter()
+        .find(|t| t["name"] == "catalog")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(catalog_desc.contains("utf8"), "catalog desc: {catalog_desc}");
     for name in ["search", "where"] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
         let mode_enum = tool["inputSchema"]["properties"]["output_mode"]["enum"]
@@ -1172,7 +1242,10 @@ fn mcp_output_mode_files_and_count_and_instructions() {
     // 3. search output_mode: "files" returns sorted relative paths + archive!/member, omits miss.csv, includes warning
     assert_eq!(resps[2]["result"]["isError"], false);
     let files_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(files_txt.starts_with("many.csv\npack.zip!/inner.csv\n"));
+    assert!(
+        files_txt.starts_with("events.parquet\nmany.csv\npack.zip!/inner.csv\n"),
+        "files: {files_txt}"
+    );
     assert!(!files_txt.contains("miss.csv"));
     assert!(files_txt.contains("Warnings:"));
     assert!(files_txt.contains("broken.parquet"));
@@ -1185,17 +1258,75 @@ fn mcp_output_mode_files_and_count_and_instructions() {
     // 5. search output_mode: "count" reports full uncapped count (30 > 25) and archive count (2)
     assert_eq!(resps[4]["result"]["isError"], false);
     let count_txt = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(count_txt.starts_with("many.csv: 30\npack.zip!/inner.csv: 2\n"), "count: {count_txt}");
+    assert!(
+        count_txt.starts_with("events.parquet: 30\nmany.csv: 30\npack.zip!/inner.csv: 2\n"),
+        "count: {count_txt}"
+    );
+    assert!(!count_txt.contains(">="), "uncapped count should not mark >=: {count_txt}");
     assert!(!count_txt.contains("miss.csv"));
     assert!(count_txt.contains("broken.parquet"));
 
-    // 6. where output_mode: "count" honors explicit max_matches_per_file cap
+    // 6. where output_mode: "count" marks capped files as lower bounds (>=N) with footer guidance
     assert_eq!(resps[5]["result"]["isError"], false);
     let count_cap = resps[5]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(count_cap.starts_with("many.csv: 10\npack.zip!/inner.csv: 2\n"), "cap: {count_cap}");
+    assert!(
+        count_cap.starts_with("events.parquet: >=10\nmany.csv: >=10\npack.zip!/inner.csv: 2\n"),
+        "cap: {count_cap}"
+    );
+    assert!(
+        count_cap.contains(
+            "[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]"
+        ),
+        "missing cap footer: {count_cap}"
+    );
 
     // 7. invalid output_mode returns clear tool error
     assert_eq!(resps[6]["result"]["isError"], true);
     let err_txt = resps[6]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(err_txt.contains("invalid output_mode"), "err: {err_txt}");
+
+    // 8. exact-boundary max_matches_per_file=30 does NOT mark >= or emit cap footer
+    assert_eq!(resps[7]["result"]["isError"], false);
+    let exact_txt = resps[7]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        exact_txt.starts_with("events.parquet: 30\nmany.csv: 30\npack.zip!/inner.csv: 2\n"),
+        "exact: {exact_txt}"
+    );
+    assert!(!exact_txt.contains(">="), "exact boundary falsely flagged: {exact_txt}");
+    assert!(!exact_txt.contains("counts marked"), "exact boundary emitted footer: {exact_txt}");
+
+    // 9. matches mode annotates capped file headers and emits footer while leaving small files clean
+    assert_eq!(resps[8]["result"]["isError"], false);
+    let matches_txt = resps[8]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        matches_txt.contains("events.parquet [capped at 25 matches; more exist]"),
+        "missing parquet cap header: {matches_txt}"
+    );
+    assert!(
+        matches_txt.contains("many.csv [capped at 25 matches; more exist]"),
+        "missing csv cap header: {matches_txt}"
+    );
+    assert!(
+        matches_txt.contains("\npack.zip!/inner.csv\n"),
+        "small archive should remain unannotated: {matches_txt}"
+    );
+    assert!(
+        matches_txt.contains(
+            "[2 files hit max_matches_per_file=25; raise max_matches_per_file or use output_mode=\"count\" for exact totals]"
+        ),
+        "missing matches cap footer: {matches_txt}"
+    );
+
+    // 10. Parquet where output_mode: "count" uncapped returns exact 30
+    assert_eq!(resps[9]["result"]["isError"], false);
+    let pq_exact = resps[9]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(pq_exact, "events.parquet: 30");
+
+    // 11. Parquet where output_mode: "count" capped at 10 returns >=10 + footer
+    assert_eq!(resps[10]["result"]["isError"], false);
+    let pq_cap = resps[10]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        pq_cap,
+        "events.parquet: >=10\n[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]"
+    );
 }

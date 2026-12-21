@@ -1,6 +1,6 @@
 //! MCP tool definitions, argument parsing, and confined execution handlers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ Reach for these tools the same way you use `rg`/grep in a codebase — before wr
 Workflow:\n\
 1. Start with `catalog` to map files, tables/sheets, sizes, cheap row counts, and column names/types without scanning row data.\n\
 2. Use `head` to preview the first few rows (TSV, default 5) of a file or table to inspect value formats, prefixes, and sample data.\n\
-3. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits. On large folders, use `output_mode: \"files\"` (matching paths only, stops after first hit) or `output_mode: \"count\"` (per-file match counts).\n\
+3. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits. On large folders, use `output_mode: \"files\"` (matching paths only, stops after first hit) or `output_mode: \"count\"` (exact per-file match counts when `max_matches_per_file` is omitted).\n\
 Defaults: `.gitignore` is NOT respected by default; plain `.json` is off by default (pass `types: [\"json\"]`); compressed archives require `search_zip: true` unless you pass a virtual `archive!/member` (or `outer!/inner!/member`) path directly in `paths` (which targets only that member without scanning siblings); numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`.\n\
 Keep outputs focused with `paths`, `tables`, `columns`, `types`, `tables_only`, and small limits.";
 
@@ -63,7 +63,7 @@ pub(super) fn tool_definitions() -> Value {
         {
             "name": "catalog",
             "title": "Catalog Structured Data Files",
-            "description": "Schema-level map for data directories (no row scans): like `rg --files` plus table/column schemas across Parquet, Arrow/IPC, DuckDB, SQLite, Excel (.xlsx), HDF5, CSV/TSV, JSONL, optional JSON, and archives. Returns format, size, cheap row counts (Parquet/DuckDB/HDF5), tables/sheets, and columns/types.",
+            "description": "Schema-level map for data directories (no row scans): like `rg --files` plus table/column schemas across Parquet, Arrow/IPC, DuckDB, SQLite, Excel (.xlsx), HDF5, CSV/TSV, JSONL, optional JSON, and archives. Returns format, size, cheap row counts (Parquet/DuckDB/HDF5), tables/sheets, and columns/types (schema-less text formats like CSV/TSV report utf8 without type inference).",
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
@@ -291,7 +291,7 @@ pub(super) fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 500,
-                        "description": "Maximum matches per file (default 25, max 500)."
+                        "description": "Maximum matches per file (default 25 in 'matches' mode; uncapped by default in 'count' mode; max 500). Capped files are marked as lower bounds."
                     },
                     "max_total_matches": {
                         "type": "integer",
@@ -307,7 +307,7 @@ pub(super) fn tool_definitions() -> Value {
                     "output_mode": {
                         "type": "string",
                         "enum": ["matches", "files", "count"],
-                        "description": "Output mode: 'matches' (default, grouped row-merged hits), 'files' (matching paths only, stops after first hit per file), or 'count' (per-file match counts)."
+                        "description": "Output mode: 'matches' (default, grouped row-merged hits), 'files' (matching paths only, stops after first hit per file), or 'count' (exact per-file match counts when max_matches_per_file is omitted; counts matched entries/cells, which can exceed distinct rows when multiple columns/clauses match the same row)."
                     }
                 },
                 "required": ["pattern"]
@@ -375,7 +375,7 @@ pub(super) fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 500,
-                        "description": "Maximum matches per file (default 25, max 500)."
+                        "description": "Maximum matches per file (default 25 in 'matches' mode; uncapped by default in 'count' mode; max 500). Capped files are marked as lower bounds."
                     },
                     "max_total_matches": {
                         "type": "integer",
@@ -391,7 +391,7 @@ pub(super) fn tool_definitions() -> Value {
                     "output_mode": {
                         "type": "string",
                         "enum": ["matches", "files", "count"],
-                        "description": "Output mode: 'matches' (default, grouped row-merged hits), 'files' (matching paths only, stops after first hit per file), or 'count' (per-file match counts)."
+                        "description": "Output mode: 'matches' (default, grouped row-merged hits), 'files' (matching paths only, stops after first hit per file), or 'count' (exact per-file match counts when max_matches_per_file is omitted; counts matched entries/cells, which can exceed distinct rows when multiple columns/clauses match the same row)."
                     }
                 },
                 "required": ["clauses"]
@@ -739,12 +739,18 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let output_mode = parse_output_mode(args)?;
     let explicit_max_per_file =
         get_u64(args, "max_matches_per_file")?.map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT));
-    let max_count = match output_mode {
+    let per_file_cap = match output_mode {
         McpSearchOutputMode::Matches => {
             Some(explicit_max_per_file.unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE))
         }
-        McpSearchOutputMode::Files => Some(1),
+        McpSearchOutputMode::Files => None,
         McpSearchOutputMode::Count => explicit_max_per_file,
+    };
+    let max_count = match output_mode {
+        McpSearchOutputMode::Matches | McpSearchOutputMode::Count => {
+            per_file_cap.map(|c| c.saturating_add(1))
+        }
+        McpSearchOutputMode::Files => Some(1),
     };
     let max_total = get_u64(args, "max_total_matches")?
         .map(|n| (n as usize).clamp(1, MAX_TOTAL_MATCHES_LIMIT))
@@ -775,7 +781,7 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         passwords: no_env_passwords(),
     };
 
-    run_search_tool(roots, &cfg, max_total, output_mode)
+    run_search_tool(roots, &cfg, max_total, per_file_cap, output_mode)
 }
 
 fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
@@ -790,12 +796,18 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let output_mode = parse_output_mode(args)?;
     let explicit_max_per_file =
         get_u64(args, "max_matches_per_file")?.map(|n| n.clamp(1, MAX_MATCHES_PER_FILE_LIMIT));
-    let max_count = match output_mode {
+    let per_file_cap = match output_mode {
         McpSearchOutputMode::Matches => {
             Some(explicit_max_per_file.unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE))
         }
-        McpSearchOutputMode::Files => Some(1),
+        McpSearchOutputMode::Files => None,
         McpSearchOutputMode::Count => explicit_max_per_file,
+    };
+    let max_count = match output_mode {
+        McpSearchOutputMode::Matches | McpSearchOutputMode::Count => {
+            per_file_cap.map(|c| c.saturating_add(1))
+        }
+        McpSearchOutputMode::Files => Some(1),
     };
     let max_total = get_u64(args, "max_total_matches")?
         .map(|n| (n as usize).clamp(1, MAX_TOTAL_MATCHES_LIMIT))
@@ -826,7 +838,7 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         passwords: no_env_passwords(),
     };
 
-    run_search_tool(roots, &cfg, max_total, output_mode)
+    run_search_tool(roots, &cfg, max_total, per_file_cap, output_mode)
 }
 
 
@@ -834,14 +846,17 @@ fn run_search_tool(
     roots: &[PathBuf],
     cfg: &SearchConfig,
     max_total: usize,
+    per_file_cap: Option<u64>,
     output_mode: McpSearchOutputMode,
 ) -> Result<String, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut matches = Vec::new();
     let mut next_seq = 0usize;
+    let mut per_file_emitted: HashMap<String, u64> = HashMap::new();
+    let mut capped_files: HashSet<String> = HashSet::new();
     let mut seen_files = HashSet::new();
     let mut files = Vec::new();
-    let mut counts = Vec::new();
+    let mut counts: Vec<(String, u64, bool)> = Vec::new();
     let mut warnings = Vec::new();
     let mut total_warnings = 0usize;
     let mut truncated_by_count = false;
@@ -855,6 +870,15 @@ fn run_search_tool(
         } => {
             match output_mode {
                 McpSearchOutputMode::Matches => {
+                    let rel = relativize_path(roots, &path);
+                    let display_path = format_event_path(&rel, &archive_path);
+                    let seen = per_file_emitted.entry(display_path.clone()).or_insert(0);
+                    if let Some(cap) = per_file_cap
+                        && *seen >= cap
+                    {
+                        capped_files.insert(display_path);
+                        return ControlFlow::Continue(());
+                    }
                     if matches.len() >= max_total {
                         truncated_by_count = true;
                         return ControlFlow::Break(());
@@ -862,8 +886,7 @@ fn run_search_tool(
                     if let MatchKind::Value { value, .. } = &mut kind {
                         *value = truncate_chars(value, MAX_CELL_CHARS);
                     }
-                    let rel = relativize_path(roots, &path);
-                    let display_path = format_event_path(&rel, &archive_path);
+                    *seen += 1;
                     matches.push(CollectedMatch {
                         seq: next_seq,
                         display_path,
@@ -909,14 +932,18 @@ fn run_search_tool(
             stats,
         } => {
             if output_mode == McpSearchOutputMode::Count {
-                let c = stats.total_matches();
-                if c > 0 {
+                let raw = stats.total_matches();
+                if raw > 0 {
                     if counts.len() >= max_total {
                         truncated_by_count = true;
                         return ControlFlow::Break(());
                     }
+                    let (reported, capped) = match per_file_cap {
+                        Some(cap) if raw > cap => (cap, true),
+                        _ => (raw, false),
+                    };
                     let rel = relativize_path(roots, &path);
-                    counts.push((format_event_path(&rel, &archive_path), c));
+                    counts.push((format_event_path(&rel, &archive_path), reported, capped));
                 }
             }
             ControlFlow::Continue(())
@@ -931,6 +958,8 @@ fn run_search_tool(
             max_total,
             truncated_by_count,
             MAX_OUTPUT_BYTES,
+            per_file_cap,
+            &capped_files,
             &warnings,
             total_warnings,
             !cfg.tables.is_empty(),
@@ -949,6 +978,7 @@ fn run_search_tool(
             max_total,
             truncated_by_count,
             MAX_OUTPUT_BYTES,
+            per_file_cap,
             &warnings,
             total_warnings,
             !cfg.tables.is_empty(),

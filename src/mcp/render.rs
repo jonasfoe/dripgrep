@@ -1,5 +1,6 @@
 //! Token-efficient, deterministically sorted and grouped formatters for MCP responses.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::catalog::{CatalogEntry, CatalogEvent, CatalogPrinter};
@@ -331,11 +332,14 @@ fn match_sort_key(m: &CollectedMatch) -> (&str, u8, &str, u8, u64, usize) {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_search_response(
     mut matches: Vec<CollectedMatch>,
     max_total: usize,
     truncated_by_count: bool,
     max_bytes: usize,
+    per_file_cap: Option<u64>,
+    capped_files: &HashSet<String>,
     warnings: &[String],
     total_warnings: usize,
     has_table_filter: bool,
@@ -346,12 +350,16 @@ pub(super) fn render_search_response(
     let mut current_file: Option<&str> = None;
     let mut current_table: Option<&str> = None;
     let mut matches_emitted = 0usize;
+    let mut capped_files_emitted = 0usize;
     let mut truncated_reason: Option<String> = None;
 
     let mut i = 0usize;
     while i < matches.len() {
         let item = &matches[i];
         let need_file_header = current_file != Some(item.display_path.as_str());
+        let is_capped_header = need_file_header
+            && per_file_cap.is_some()
+            && capped_files.contains(item.display_path.as_str());
         let item_table = if matches!(item.kind, MatchKind::Table { .. }) {
             None
         } else {
@@ -365,7 +373,17 @@ pub(super) fn render_search_response(
             if !out.is_empty() {
                 chunk.push('\n');
             }
-            let _ = writeln!(chunk, "{}", item.display_path);
+            if is_capped_header
+                && let Some(cap) = per_file_cap
+            {
+                let _ = writeln!(
+                    chunk,
+                    "{} [capped at {cap} matches; more exist]",
+                    item.display_path
+                );
+            } else {
+                let _ = writeln!(chunk, "{}", item.display_path);
+            }
         }
         if need_table_header && let Some(tbl) = item_table {
             let _ = writeln!(chunk, "  {tbl}:");
@@ -454,6 +472,9 @@ pub(super) fn render_search_response(
         if out.is_empty() && chunk.len() > max_bytes {
             out.push_str(&truncate_bytes_utf8(&chunk, max_bytes, false));
             matches_emitted += group_count;
+            if is_capped_header {
+                capped_files_emitted += 1;
+            }
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {matches_emitted} matches; narrow with paths, columns, types, or max_matches_per_file]"
             ));
@@ -464,6 +485,9 @@ pub(super) fn render_search_response(
         current_file = Some(item.display_path.as_str());
         current_table = item_table;
         matches_emitted += group_count;
+        if is_capped_header {
+            capped_files_emitted += 1;
+        }
         i = next_i;
     }
 
@@ -478,6 +502,22 @@ pub(super) fn render_search_response(
         if has_table_filter {
             out.push_str(TABLE_FILTER_EMPTY_HINT);
         }
+    }
+    if capped_files_emitted > 0
+        && let Some(cap) = per_file_cap
+    {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        let file_word = if capped_files_emitted == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        let _ = writeln!(
+            out,
+            "[{capped_files_emitted} {file_word} hit max_matches_per_file={cap}; raise max_matches_per_file or use output_mode=\"count\" for exact totals]"
+        );
     }
     if let Some(reason) = truncated_reason {
         if !out.ends_with('\n') && !out.is_empty() {
@@ -550,11 +590,13 @@ pub(super) fn render_files_response(
     out.trim_end().to_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_count_response(
-    mut counts: Vec<(String, u64)>,
+    mut counts: Vec<(String, u64, bool)>,
     max_total: usize,
     truncated_by_count: bool,
     max_bytes: usize,
+    per_file_cap: Option<u64>,
     warnings: &[String],
     total_warnings: usize,
     has_table_filter: bool,
@@ -563,10 +605,15 @@ pub(super) fn render_count_response(
 
     let mut out = String::new();
     let mut emitted = 0usize;
+    let mut any_capped = false;
     let mut truncated_reason: Option<String> = None;
 
-    for (path, count) in counts {
-        let line = format!("{path}: {count}\n");
+    for (path, count, capped) in counts {
+        let line = if capped {
+            format!("{path}: >={count}\n")
+        } else {
+            format!("{path}: {count}\n")
+        };
         if !out.is_empty() && out.len() + line.len() > max_bytes {
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
@@ -576,6 +623,9 @@ pub(super) fn render_count_response(
         if out.is_empty() && line.len() > max_bytes {
             out.push_str(&truncate_bytes_utf8(&line, max_bytes, false));
             emitted = 1;
+            if capped {
+                any_capped = true;
+            }
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
             ));
@@ -583,6 +633,9 @@ pub(super) fn render_count_response(
         }
         out.push_str(&line);
         emitted += 1;
+        if capped {
+            any_capped = true;
+        }
     }
 
     if truncated_reason.is_none() && truncated_by_count {
@@ -596,6 +649,17 @@ pub(super) fn render_count_response(
         if has_table_filter {
             out.push_str(TABLE_FILTER_EMPTY_HINT);
         }
+    }
+    if any_capped
+        && let Some(cap) = per_file_cap
+    {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "[counts marked '>=' hit max_matches_per_file={cap}; omit max_matches_per_file for exact counts]"
+        );
     }
     if let Some(reason) = truncated_reason {
         if !out.ends_with('\n') && !out.is_empty() {
@@ -703,7 +767,8 @@ mod tests {
             },
         ];
 
-        let rendered = render_search_response(matches, 200, false, 64 * 1024, &[], 0, false);
+        let empty_caps = std::collections::HashSet::new();
+        let rendered = render_search_response(matches, 200, false, 64 * 1024, None, &empty_caps, &[], 0, false);
         let expected = "\
 a.sqlite
   [table] items
@@ -747,8 +812,9 @@ z.csv
             },
         ];
 
+        let empty_caps = std::collections::HashSet::new();
         // Fits "a.csv\n  row 0: k=v1\n" (20 bytes) but not b.sqlite's header+row.
-        let rendered = render_search_response(matches, 200, false, 30, &[], 0, false);
+        let rendered = render_search_response(matches, 200, false, 30, None, &empty_caps, &[], 0, false);
         assert!(rendered.starts_with("a.csv\n  row 0: k=v1\n"));
         assert!(!rendered.contains("b.sqlite"));
         assert!(!rendered.contains("orders:"));
@@ -767,7 +833,7 @@ z.csv
                 spans: vec![],
             },
         }];
-        let trunc_first = render_search_response(single, 200, false, 24, &[], 0, false);
+        let trunc_first = render_search_response(single, 200, false, 24, None, &empty_caps, &[], 0, false);
         let body = trunc_first.split("\n[truncated").next().unwrap();
         assert!(body.len() <= 24);
         assert!(trunc_first.contains("[truncated at 24 bytes after 1 matches;"));
@@ -923,9 +989,10 @@ z.csv (first 2+ rows; +2 more cols)
         assert!(head_hint.starts_with("No matching data tables found."));
         assert!(head_hint.contains("multi-table containers"));
 
-        let search_plain = render_search_response(vec![], 200, false, 64 * 1024, &[], 0, false);
+        let empty_caps = std::collections::HashSet::new();
+        let search_plain = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, false);
         assert_eq!(search_plain, "No matches found.");
-        let search_hint = render_search_response(vec![], 200, false, 64 * 1024, &[], 0, true);
+        let search_hint = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, true);
         assert!(search_hint.starts_with("No matches found."));
         assert!(search_hint.contains("multi-table containers"));
     }
@@ -963,14 +1030,15 @@ z.csv (first 2+ rows; +2 more cols)
         assert!(files_empty_hint.contains("multi-table containers"));
 
         let counts = vec![
-            ("z.csv".to_owned(), 3),
-            ("a.zip!/inner.parquet".to_owned(), 42),
+            ("z.csv".to_owned(), 3, false),
+            ("a.zip!/inner.parquet".to_owned(), 42, false),
         ];
         let rendered_counts = render_count_response(
             counts.clone(),
             10,
             false,
             64 * 1024,
+            None,
             &["bad.parquet: corrupt".to_owned()],
             1,
             false,
@@ -980,13 +1048,80 @@ z.csv (first 2+ rows; +2 more cols)
             "a.zip!/inner.parquet: 42\nz.csv: 3\n\nWarnings:\n- bad.parquet: corrupt"
         );
 
-        let counts_trunc = render_count_response(counts, 10, false, 26, &[], 0, false);
+        let counts_trunc = render_count_response(counts, 10, false, 26, None, &[], 0, false);
         assert!(counts_trunc.starts_with("a.zip!/inner.parquet: 42\n"));
         assert!(!counts_trunc.contains("z.csv"));
         assert!(counts_trunc.contains("[truncated at 26 bytes after 1 files;"));
 
-        let counts_empty_hint = render_count_response(vec![], 10, false, 64 * 1024, &[], 0, true);
+        let counts_empty_hint = render_count_response(vec![], 10, false, 64 * 1024, None, &[], 0, true);
         assert!(counts_empty_hint.starts_with("No matches found."));
         assert!(counts_empty_hint.contains("multi-table containers"));
+    }
+
+    #[test]
+    fn render_capped_counts_and_matches_mark_lower_bounds() {
+        use super::render_count_response;
+
+        let capped_counts = vec![
+            ("exact.csv".to_owned(), 10, false),
+            ("big.parquet".to_owned(), 10, true),
+        ];
+        let rendered = render_count_response(capped_counts, 200, false, 64 * 1024, Some(10), &[], 0, false);
+        assert_eq!(
+            rendered,
+            "big.parquet: >=10\nexact.csv: 10\n[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]"
+        );
+
+        let dropped_capped = vec![
+            ("a.csv".to_owned(), 5, false),
+            ("z_big.csv".to_owned(), 10, true),
+        ];
+        let rendered_dropped = render_count_response(dropped_capped, 200, false, 12, Some(10), &[], 0, false);
+        assert!(!rendered_dropped.contains(">="));
+        assert!(!rendered_dropped.contains("counts marked"));
+
+        let mut capped_files = std::collections::HashSet::new();
+        capped_files.insert("big.csv".to_owned());
+        let matches = vec![
+            CollectedMatch {
+                seq: 0,
+                display_path: "big.csv".to_owned(),
+                table: None,
+                kind: MatchKind::Value {
+                    row: 0,
+                    column: "status".to_owned(),
+                    field_path: None,
+                    value: "failed".to_owned(),
+                    spans: vec![],
+                },
+            },
+            CollectedMatch {
+                seq: 1,
+                display_path: "small.csv".to_owned(),
+                table: None,
+                kind: MatchKind::Value {
+                    row: 0,
+                    column: "status".to_owned(),
+                    field_path: None,
+                    value: "failed".to_owned(),
+                    spans: vec![],
+                },
+            },
+        ];
+        let rendered_matches = render_search_response(
+            matches,
+            200,
+            false,
+            64 * 1024,
+            Some(25),
+            &capped_files,
+            &[],
+            0,
+            false,
+        );
+        assert_eq!(
+            rendered_matches,
+            "big.csv [capped at 25 matches; more exist]\n  row 0: status=failed\n\nsmall.csv\n  row 0: status=failed\n[1 file hit max_matches_per_file=25; raise max_matches_per_file or use output_mode=\"count\" for exact totals]"
+        );
     }
 }
