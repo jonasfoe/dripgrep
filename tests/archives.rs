@@ -1234,3 +1234,46 @@ fn virtual_archive_member_path_targets_single_member_without_scanning_siblings()
     assert_eq!(bad_out.status.code(), Some(2));
 }
 
+#[test]
+fn compressed_text_member_enforces_max_archive_member_size_after_inflation() {
+    use std::io::Write;
+    let dir = tempdir().unwrap();
+    let tar_path = dir.path().join("bomb.tar");
+
+    // Compress ~100 KiB of CSV plaintext into < 1 KiB .csv.gz.
+    let mut plaintext = String::from("id,msg\n");
+    for _ in 0..3_000 {
+        plaintext.push_str("1,hello_repeated_payload_value_123456\n");
+    }
+    let mut gz_bytes = Vec::new();
+    {
+        let mut enc = flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::best());
+        enc.write_all(plaintext.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+    assert!(gz_bytes.len() < 4096, "fixture should compress well below limit");
+
+    let file = File::create(&tar_path).unwrap();
+    let mut builder = tar::Builder::new(file);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(gz_bytes.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "big.csv.gz", gz_bytes.as_slice())
+        .unwrap();
+    builder.finish().unwrap();
+
+    let mut cfg = SearchConfig::new("hello_repeated", vec![tar_path]);
+    cfg.max_archive_member_size = Some(4096);
+    let events = collect_events(&cfg);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { code: Some(WarningCode::MemberTooLarge), archive_path, .. }
+                if archive_path == &vec!["big.csv.gz".to_owned()]
+        )),
+        "expected MemberTooLarge warning for inflated .csv.gz, got: {events:?}"
+    );
+}
+

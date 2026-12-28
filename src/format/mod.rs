@@ -297,22 +297,20 @@ pub(crate) fn open_maybe_compressed_bufread(path: &Path) -> Result<Box<dyn BufRe
     }
 }
 
-/// Wrap an archive member stream in a gzip or zstd decoder when `member_name` ends with `.gz` or `.zst`.
-pub(crate) fn wrap_member_stream_bufread<'a, R: Read + 'a>(
+/// Unwrap a gzip or zstd archive member stream when `member_name` ends with `.gz` or `.zst`.
+/// Returns `Ok(Some(decoder))` when compressed, or `Ok(None)` for plain uncompressed members.
+pub(crate) fn unwrap_member_stream_read<'a, R: Read + 'a>(
     member_name: &str,
     reader: R,
-) -> Result<Box<dyn BufRead + 'a>, DripError> {
+) -> Result<Option<Box<dyn Read + 'a>>, DripError> {
     let lower = member_name.to_ascii_lowercase();
     if lower.ends_with(".gz") {
-        Ok(Box::new(BufReader::with_capacity(
-            64 * 1024,
-            MultiGzDecoder::new(reader),
-        )))
+        Ok(Some(Box::new(MultiGzDecoder::new(reader))))
     } else if lower.ends_with(".zst") {
         let decoder = zstd::stream::read::Decoder::new(reader)?;
-        Ok(Box::new(BufReader::with_capacity(64 * 1024, decoder)))
+        Ok(Some(Box::new(decoder)))
     } else {
-        Ok(Box::new(BufReader::with_capacity(64 * 1024, reader)))
+        Ok(None)
     }
 }
 

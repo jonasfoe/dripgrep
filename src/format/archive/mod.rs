@@ -10,8 +10,10 @@ mod member;
 mod pool;
 mod scan;
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -109,13 +111,20 @@ pub(crate) struct TempSpillBudget {
     cv: Condvar,
 }
 
+thread_local! {
+    static HELD_SPILL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 pub(crate) struct TempSpillPermit<'a> {
     budget: &'a TempSpillBudget,
     bytes: u64,
+    // Keep same-thread drop invariant sound for HELD_SPILL_DEPTH.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for TempSpillPermit<'_> {
     fn drop(&mut self) {
+        HELD_SPILL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         if let Ok(mut used) = self.budget.used.lock() {
             *used = used.saturating_sub(self.bytes);
             self.budget.cv.notify_all();
@@ -134,22 +143,29 @@ impl TempSpillBudget {
 
     pub(crate) fn acquire(&self, bytes: u64, cancel: &AtomicBool) -> Option<TempSpillPermit<'_>> {
         let charge = bytes.max(1);
+        let depth = HELD_SPILL_DEPTH.with(|d| d.get());
         let mut used = self.used.lock().unwrap();
         // Allow at least one active spill even if a single member exceeds `max_bytes`
-        // (e.g., when the user explicitly raised `--max-archive-member-size`).
-        while *used > 0 && used.saturating_add(charge) > self.max_bytes {
-            if cancel.load(Ordering::Acquire) {
-                return None;
+        // (e.g., when the user explicitly raised `--max-archive-member-size`), and
+        // never block on re-entrant nested acquisitions from a thread already holding
+        // a spill permit (prevents self- and cross-worker deadlocks on nested archives).
+        if depth == 0 {
+            while *used > 0 && used.saturating_add(charge) > self.max_bytes {
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                used = self.cv.wait(used).unwrap();
             }
-            used = self.cv.wait(used).unwrap();
         }
         if cancel.load(Ordering::Acquire) {
             return None;
         }
         *used = used.saturating_add(charge);
+        HELD_SPILL_DEPTH.with(|d| d.set(depth + 1));
         Some(TempSpillPermit {
             budget: self,
             bytes: charge,
+            _not_send: PhantomData,
         })
     }
 
@@ -691,5 +707,43 @@ fn run_archive_dispatch(
     {
         let code = err.warning_code().or(Some(WarningCode::Corrupt));
         ctx.emit_warning(Vec::new(), code, err.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_spill_budget_allows_reentrant_nested_acquire_without_deadlock() {
+        let budget = TempSpillBudget::new(100);
+        let cancel = AtomicBool::new(false);
+
+        // Single-thread re-entrancy when combined charges exceed max_bytes.
+        let p1 = budget.acquire(80, &cancel).expect("outer permit");
+        let p2 = budget.acquire(80, &cancel).expect("nested permit must not deadlock");
+        drop(p2);
+        drop(p1);
+        assert_eq!(*budget.used.lock().unwrap(), 0);
+        assert_eq!(HELD_SPILL_DEPTH.with(|d| d.get()), 0);
+
+        // 4 concurrent workers each holding a 100-byte permit then acquiring a nested permit.
+        let budget = TempSpillBudget::new(400);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        let outer = budget.acquire(100, &cancel).expect("outer");
+                        let inner = budget.acquire(100, &cancel).expect("inner");
+                        drop(inner);
+                        drop(outer);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(*budget.used.lock().unwrap(), 0);
     }
 }

@@ -80,7 +80,7 @@ impl Drop for PermitGuard<'_> {
     fn drop(&mut self) {
         let mut permits = self.budget.permits.lock().unwrap();
         *permits += 1;
-        self.budget.cv.notify_one();
+        self.budget.cv.notify_all();
     }
 }
 
@@ -97,11 +97,13 @@ impl EngineBudget {
         let mut permits = self.permits.lock().unwrap();
         while *permits == 0 {
             if cancel.load(Ordering::Acquire) {
+                self.cv.notify_all();
                 return None;
             }
             permits = self.cv.wait(permits).unwrap();
         }
         if cancel.load(Ordering::Acquire) {
+            self.cv.notify_all();
             return None;
         }
         *permits -= 1;
@@ -301,6 +303,8 @@ impl WorkQueue {
         let mut state = self.state.lock().unwrap();
         loop {
             if cancel.load(Ordering::Acquire) {
+                self.space_cv.notify_all();
+                self.work_cv.notify_all();
                 return None;
             }
             if let Some(QueuedWork(item)) = state.heap.pop() {
@@ -1110,9 +1114,26 @@ pub(crate) fn run_parallel_search(
         }
         drop(out_tx);
 
-        // Receiver loop on the calling thread.
-        while let Ok(outcome) = out_rx.recv() {
+        // Receiver loop on the calling thread. Poll periodically so external
+        // cancellation always wakes blocked dispatcher/worker/budget waiters.
+        loop {
+            let outcome = match out_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(outcome) => outcome,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Acquire) {
+                        queue.notify_cancel();
+                        budget.notify_cancel();
+                        spill_budget.notify_cancel();
+                        break;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             if cancel.load(Ordering::Acquire) {
+                queue.notify_cancel();
+                budget.notify_cancel();
+                spill_budget.notify_cancel();
                 break;
             }
             if outcome.has_begin {
@@ -1424,5 +1445,35 @@ mod tests {
         assert_eq!(stats.count_for(Format::Parquet), 2);
         assert_eq!(stats.bytes_for(Format::Parquet), 384);
         assert_eq!(stats.count_for(Format::ArrowIpc), 0);
+    }
+
+    #[test]
+    fn engine_budget_and_work_queue_unblock_all_waiters_on_external_cancel() {
+        let budget = EngineBudget::new(1);
+        let cancel = AtomicBool::new(false);
+        let held = budget.acquire(&cancel).expect("first permit");
+
+        std::thread::scope(|s| {
+            let w1 = s.spawn(|| budget.acquire(&cancel).is_none());
+            let w2 = s.spawn(|| budget.acquire(&cancel).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // External cancel without calling notify_cancel(): dropping `held` must wake both waiters.
+            cancel.store(true, Ordering::Release);
+            drop(held);
+            assert!(w1.join().unwrap(), "waiter 1 must unblock");
+            assert!(w2.join().unwrap(), "waiter 2 must unblock");
+        });
+
+        let queue = WorkQueue::new(1);
+        let q_cancel = AtomicBool::new(false);
+        assert!(queue.push_open_file(make_open(0, 10), &q_cancel));
+        std::thread::scope(|s| {
+            let pusher = s.spawn(|| queue.push_open_file(make_open(1, 10), &q_cancel));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            q_cancel.store(true, Ordering::Release);
+            // Worker observing cancel in pop() must notify space_cv so pusher unblocks.
+            assert!(queue.pop(&q_cancel).is_none());
+            assert!(!pusher.join().unwrap(), "blocked pusher must return false on cancel");
+        });
     }
 }

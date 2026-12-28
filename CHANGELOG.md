@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Enforced `--max-archive-member-size` on inflated text members:** Bounded post-decompression bytes for `.gz` and `.zst` text members inside archives so highly compressible payloads cannot bypass the size cap.
+
+### Fixed
+- **MCP 64 KiB truncation UTF-8 panic:** Clamped byte limits to valid UTF-8 character boundaries before searching for newlines when truncating oversized MCP output.
+- **Parallel cancellation and nested-archive spill deadlocks:** Fixed external cancellation deadlocks in `WorkQueue`/`EngineBudget` (and added periodic cancellation polling in the parallel receiver loop) and prevented re-entrant `TempSpillBudget` deadlocks on nested archives.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added

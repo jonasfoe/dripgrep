@@ -4,7 +4,7 @@
 //! and heavy-engine concurrency gating across both modes without duplicating traversal code.
 
 use std::fs::File;
-use std::io::{BufRead, Cursor, Read, Seek};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -22,7 +22,7 @@ use crate::format::jsonl::{
 };
 use crate::format::parquet::{head_parquet_reader, search_parquet_reader};
 use crate::format::sqlite::{head_sqlite_file, search_sqlite_file};
-use crate::format::wrap_member_stream_bufread;
+use crate::format::unwrap_member_stream_read;
 use crate::format::xlsx::{head_xlsx_reader, search_xlsx_reader};
 use crate::model::{EngineClass, FileStats, Format, format_from_db_magic};
 use crate::text::search_metadata_for_table;
@@ -447,12 +447,25 @@ impl<'a> ArchiveContext<'a> {
         member_name: &str,
         reader: R,
     ) {
-        let bufread = match wrap_member_stream_bufread(member_name, reader) {
-            Ok(br) => br,
-            Err(err) => {
-                self.emit_member_error(child_path, fmt, err);
-                return;
-            }
+        let lower = member_name.to_ascii_lowercase();
+        let bufread: Box<dyn BufRead> = if lower.ends_with(".gz") || lower.ends_with(".zst") {
+            let decompressed = match unwrap_member_stream_read(member_name, reader) {
+                Ok(Some(d)) => d,
+                Ok(None) => unreachable!(),
+                Err(err) => {
+                    self.emit_member_error(child_path, fmt, err);
+                    return;
+                }
+            };
+            // Bound inflated plaintext bytes as well as raw compressed entry bytes.
+            let bounded_decompressed = BoundedReader::new(
+                decompressed,
+                self.archive_opts.max_member_size,
+                self.cancel,
+            );
+            Box::new(BufReader::with_capacity(64 * 1024, bounded_decompressed))
+        } else {
+            Box::new(BufReader::with_capacity(64 * 1024, reader))
         };
         let outer_path = self.outer_path;
         let cancel = self.cancel;

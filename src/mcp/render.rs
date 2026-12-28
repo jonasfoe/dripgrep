@@ -148,10 +148,14 @@ fn truncate_bytes_utf8(s: &str, max_bytes: usize, prefer_newline: bool) -> Strin
     if s.len() <= max_bytes {
         return s.to_owned();
     }
-    if prefer_newline
-        && let Some(pos) = s[..max_bytes].rfind('\n')
-    {
-        return s[..=pos].to_owned();
+    if prefer_newline {
+        let mut limit = max_bytes;
+        while limit > 0 && !s.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        if let Some(pos) = s[..limit].rfind('\n') {
+            return s[..=pos].to_owned();
+        }
     }
     let suffix = "…\n";
     let budget = max_bytes.saturating_sub(suffix.len());
@@ -1357,5 +1361,23 @@ z.csv (first 2+ rows; +2 more cols)
             rendered_matches,
             "big.csv [capped at 25 matches; more exist]\n  row 0: status=failed\n\nsmall.csv\n  row 0: status=failed\n[1 file hit max_matches_per_file=25; raise max_matches_per_file or use output_mode=\"count\" for exact totals]\n[scanned 0 files]"
         );
+    }
+
+    #[test]
+    fn truncate_bytes_utf8_handles_mid_char_boundary_with_prefer_newline() {
+        use super::truncate_bytes_utf8;
+
+        // "line1\nabc…xyz" -> '…' is 3 bytes starting at byte 9 (bytes 9..12).
+        let input = "line1\nabc…xyz";
+        assert!(!input.is_char_boundary(10));
+        assert!(!input.is_char_boundary(11));
+        assert_eq!(truncate_bytes_utf8(input, 10, true), "line1\n");
+        assert_eq!(truncate_bytes_utf8(input, 11, true), "line1\n");
+
+        // No newline before boundary: falls back cleanly without panicking.
+        let no_nl = "abc…xyz";
+        let truncated = truncate_bytes_utf8(no_nl, 4, true);
+        assert!(truncated.ends_with("…\n"));
+        assert!(truncated.len() <= 4 || truncated == "…\n");
     }
 }
