@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
 ### Added
 - **`ripgrep`-aligned CLI & MCP flags:** Added repeatable `-e`/`--regexp` (OR patterns, leading-dash safe), `-w`/`--word-regexp` (plus MCP `word_regexp`), `-g`/`--glob` / `--iglob` (include and `!negated` path globs; plus MCP `glob`), `-.`/`--hidden` (includes dot-directories like `.cache`/`.dvc` while skipping `.git`; plus MCP `hidden`), `-L`/`--follow` (CLI symlink following), `--max-depth` (plus MCP `max_depth`), `-q`/`--quiet`, `--no-messages`, and `--sort path`.
 - **CLI `--stats` & scan/skip coverage reporting:** Added opt-in `--stats` across search, `--where`, `--catalog`, `--head`, `-l`, and `--count` to print per-format scanned counts and skipped counts (opt-in `.json`, compressed archives/members, filtered files, and unsupported data extensions such as `.xls`, `.xlsb`, `.ods`, `.orc`, `.avro`, `.vortex`, `.rds`, `.rdata`, `.sav`, `.dta`, `.sas7bdat`, `.mat`, NetCDF-3 `.nc`, and unrecognized `.db`) to `stderr` in human mode or as a trailing `{"type":"summary",...}` NDJSON frame with `--json`.
