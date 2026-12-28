@@ -1,12 +1,16 @@
 //! Human-readable and NDJSON output printers for [`SearchEvent`].
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::model::{FileStats, Format, MatchKind, MatchSpan, SearchEvent, format_event_path};
+use crate::catalog::format_with_commas;
+use crate::model::{
+    DiscoveryStats, FileStats, Format, MatchKind, MatchSpan, SearchEvent, format_event_path,
+};
 
 pub(crate) const ANSI_RESET: &str = "\x1b[0m";
 pub(crate) const ANSI_PATH: &str = "\x1b[35m";
@@ -568,6 +572,159 @@ fn write_highlighted<W: Write>(
         write_single_line_slice(out, &raw[cursor..])?;
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct SummarySkipped<'a> {
+    opt_in_json: u64,
+    compressed_archives: u64,
+    compressed_members: u64,
+    filtered: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    unsupported: &'a BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+struct SummaryFrame<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    files_scanned: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows_scanned: Option<u64>,
+    warnings: u64,
+    scanned_by_format: &'a BTreeMap<String, u64>,
+    skipped: SummarySkipped<'a>,
+}
+
+/// Summary metrics emitted when `--stats` is passed on the CLI.
+pub(crate) struct StatsReport<'a> {
+    pub(crate) files_scanned: u64,
+    pub(crate) matches: Option<u64>,
+    pub(crate) rows_scanned: Option<u64>,
+    pub(crate) warnings: u64,
+    pub(crate) discovery: &'a DiscoveryStats,
+}
+
+/// Write human-readable `--stats` scan and skip coverage to `err` (stderr).
+pub(crate) fn write_stats_human<E: Write>(
+    err: &mut E,
+    report: &StatsReport<'_>,
+    color_err: bool,
+) -> io::Result<()> {
+    write_styled(err, "Stats:", ANSI_TAG, color_err)?;
+    writeln!(err)?;
+
+    let mut fmt_counts: Vec<(&str, u64)> = report
+        .discovery
+        .scanned_by_format
+        .iter()
+        .filter(|&(_, c)| *c > 0)
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    fmt_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    if fmt_counts.is_empty() {
+        writeln!(
+            err,
+            "  files scanned: {}",
+            format_with_commas(report.files_scanned)
+        )?;
+    } else {
+        let breakdown: Vec<String> = fmt_counts
+            .iter()
+            .map(|(f, c)| format!("{f}: {}", format_with_commas(*c)))
+            .collect();
+        writeln!(
+            err,
+            "  files scanned: {} ({})",
+            format_with_commas(report.files_scanned),
+            breakdown.join(", ")
+        )?;
+    }
+
+    if let Some(rows) = report.rows_scanned {
+        writeln!(err, "  rows scanned: {}", format_with_commas(rows))?;
+    }
+    if let Some(matches) = report.matches {
+        writeln!(err, "  matches: {}", format_with_commas(matches))?;
+    }
+    if report.warnings > 0 {
+        writeln!(err, "  warnings: {}", format_with_commas(report.warnings))?;
+    }
+
+    if report.discovery.has_skips() {
+        let mut parts = Vec::new();
+        if report.discovery.skipped_opt_in_json > 0 {
+            parts.push(format!(
+                "{} json (-t json)",
+                format_with_commas(report.discovery.skipped_opt_in_json)
+            ));
+        }
+        let compressed =
+            report.discovery.skipped_compressed_archives + report.discovery.skipped_compressed_members;
+        if compressed > 0 {
+            let word = if compressed == 1 {
+                "compressed archive"
+            } else {
+                "compressed archives"
+            };
+            parts.push(format!(
+                "{} {word} (-z)",
+                format_with_commas(compressed)
+            ));
+        }
+        if report.discovery.skipped_by_filter > 0 {
+            parts.push(format!(
+                "{} filtered",
+                format_with_commas(report.discovery.skipped_by_filter)
+            ));
+        }
+        if !report.discovery.skipped_unsupported.is_empty() {
+            let unsup_total: u64 = report.discovery.skipped_unsupported.values().sum();
+            let mut exts: Vec<(&str, u64)> = report
+                .discovery
+                .skipped_unsupported
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect();
+            exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let ext_list: Vec<String> = exts
+                .iter()
+                .map(|(e, c)| format!("{e}: {}", format_with_commas(*c)))
+                .collect();
+            parts.push(format!(
+                "{} unsupported ({})",
+                format_with_commas(unsup_total),
+                ext_list.join(", ")
+            ));
+        }
+        writeln!(err, "  skipped: {}", parts.join(", "))?;
+    }
+    err.flush()
+}
+
+/// Write a trailing NDJSON `{"type":"summary",...}` frame for `--json --stats`.
+pub(crate) fn write_stats_json<W: Write>(out: &mut W, report: &StatsReport<'_>) -> io::Result<()> {
+    let frame = SummaryFrame {
+        event_type: "summary",
+        files_scanned: report.files_scanned,
+        matches: report.matches,
+        rows_scanned: report.rows_scanned,
+        warnings: report.warnings,
+        scanned_by_format: &report.discovery.scanned_by_format,
+        skipped: SummarySkipped {
+            opt_in_json: report.discovery.skipped_opt_in_json,
+            compressed_archives: report.discovery.skipped_compressed_archives,
+            compressed_members: report.discovery.skipped_compressed_members,
+            filtered: report.discovery.skipped_by_filter,
+            unsupported: &report.discovery.skipped_unsupported,
+        },
+    };
+    serde_json::to_writer(&mut *out, &frame).map_err(io::Error::other)?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 #[cfg(test)]

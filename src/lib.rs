@@ -28,9 +28,9 @@ use crate::format::archive::{
 };
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery, TableFilter};
-use crate::model::{Format, SearchEvent, SearchSummary};
+use crate::model::{DiscoveryStats, Format, SearchEvent, SearchSummary, WarningCode};
 use crate::scheduler::{EngineBudget, effective_threads, run_parallel_search};
-use crate::walk::{TargetKind, WalkOptions, discover_targets};
+use crate::walk::{DiscoveredItem, TargetKind, WalkOptions, discover_items_with_stats};
 
 /// High-level configuration for running a search across files and directories.
 #[derive(Debug, Clone)]
@@ -126,7 +126,7 @@ fn run_single_file_cancellable(
     file_opts: &FileSearchOptions,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
-) -> (u64, u64) {
+) -> (u64, u64, u64, Option<usize>) {
     if sink(SearchEvent::Begin {
         path: path.to_path_buf(),
         archive_path: Vec::new(),
@@ -135,7 +135,7 @@ fn run_single_file_cancellable(
     .is_break()
     {
         cancel.store(true, Ordering::Release);
-        return (0, 0);
+        return (0, 0, 0, None);
     }
 
     let mut cancelled_by_sink = false;
@@ -154,12 +154,14 @@ fn run_single_file_cancellable(
     });
 
     if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
-        return (0, 0);
+        return (0, 0, 0, None);
     }
 
     match res {
         Ok(stats) => {
             let matches = stats.total_matches();
+            let rows_scanned = stats.rows_scanned;
+            let cols_scanned = stats.columns_scanned;
             if sink(SearchEvent::End {
                 path: path.to_path_buf(),
                 archive_path: Vec::new(),
@@ -169,7 +171,7 @@ fn run_single_file_cancellable(
             {
                 cancel.store(true, Ordering::Release);
             }
-            (matches, in_scan_warnings)
+            (matches, in_scan_warnings, rows_scanned, Some(cols_scanned))
         }
         Err(err) => {
             if sink(SearchEvent::Warning {
@@ -182,7 +184,7 @@ fn run_single_file_cancellable(
             {
                 cancel.store(true, Ordering::Release);
             }
-            (0, in_scan_warnings + 1)
+            (0, in_scan_warnings + 1, 0, None)
         }
     }
 }
@@ -256,7 +258,9 @@ pub(crate) fn search_paths_internal(
         if cancel.load(Ordering::Acquire) {
             return Ok(summary);
         }
-        let targets = discover_targets(&config.paths, &config.walk);
+        let mut walk_stats = DiscoveryStats::default();
+        let items = discover_items_with_stats(&config.paths, &config.walk, &mut walk_stats);
+        summary.discovery.merge_skips(&walk_stats);
         let archive_opts = ArchiveOptions {
             max_member_size: config
                 .max_archive_member_size
@@ -268,23 +272,47 @@ pub(crate) fn search_paths_internal(
         let engine_budget = EngineBudget::new(1);
         let spill_budget = TempSpillBudget::new(DEFAULT_MAX_CONCURRENT_TEMP_BYTES);
 
-        for target in targets {
+        for item in items {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
+            let target = match item {
+                DiscoveredItem::Target(t) => t,
+                DiscoveredItem::Warning(w) => {
+                    summary.warnings += 1;
+                    if sink(SearchEvent::Warning {
+                        path: w.path,
+                        archive_path: Vec::new(),
+                        code: w.code,
+                        message: w.message,
+                    })
+                    .is_break()
+                    {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    continue;
+                }
+            };
             match target.kind {
                 TargetKind::Data(format) => {
                     summary.files_searched += 1;
-                    let (matches, warnings) = run_single_file_cancellable(
-                        &target.path,
-                        format,
-                        &query,
-                        &file_opts,
-                        &cancel,
-                        sink,
-                    );
+                    summary.discovery.record_scanned(format);
+                    let (matches, warnings, rows_scanned, cols_scanned) =
+                        run_single_file_cancellable(
+                            &target.path,
+                            format,
+                            &query,
+                            &file_opts,
+                            &cancel,
+                            sink,
+                        );
                     summary.total_matches += matches;
                     summary.warnings += warnings;
+                    summary.discovery.rows_scanned += rows_scanned;
+                    if file_opts.scope.values && cols_scanned == Some(0) {
+                        summary.discovery.files_without_text_columns += 1;
+                    }
                 }
                 TargetKind::Archive {
                     kind,
@@ -307,13 +335,28 @@ pub(crate) fn search_paths_internal(
                             if cancel.load(Ordering::Relaxed) {
                                 return;
                             }
-                            if matches!(events.first(), Some(SearchEvent::Begin { .. })) {
+                            if let Some(SearchEvent::Begin { format, .. }) = events.first() {
                                 summary.files_searched += 1;
+                                summary.discovery.record_scanned(*format);
                             }
                             for ev in events {
                                 match &ev {
                                     SearchEvent::Match { .. } => summary.total_matches += 1,
-                                    SearchEvent::Warning { .. } => summary.warnings += 1,
+                                    SearchEvent::Warning { code, .. } => {
+                                        summary.warnings += 1;
+                                        if matches!(
+                                            code,
+                                            Some(WarningCode::CompressedArchiveSkipped)
+                                        ) {
+                                            summary.discovery.skipped_compressed_members += 1;
+                                        }
+                                    }
+                                    SearchEvent::End { stats, .. } => {
+                                        summary.discovery.rows_scanned += stats.rows_scanned;
+                                        if file_opts.scope.values && stats.columns_scanned == 0 {
+                                            summary.discovery.files_without_text_columns += 1;
+                                        }
+                                    }
                                     _ => {}
                                 }
                                 if sink(ev).is_break() {

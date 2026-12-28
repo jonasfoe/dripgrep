@@ -389,14 +389,15 @@ m_app.sqlite
 
 z_events.csv
   [schema] status (Utf8)
-  row 1: status=failed"
+  row 1: status=failed
+[scanned 3 files (2 csv, 1 sqlite)]"
     );
 
     // where merges matching columns on the same row
     let where_out = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         where_out,
-        "m_app.sqlite\n  payments:\n    row 0: status=failed | note=status failed on retry"
+        "m_app.sqlite\n  payments:\n    row 0: status=failed | note=status failed on retry\n[scanned 3 files (2 csv, 1 sqlite)]"
     );
 
     // tables filter works across catalog, search, and where (excluding refunds and CSVs)
@@ -435,7 +436,7 @@ z_events.csv
     let t_where = tbl_resps[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         t_where,
-        "m_app.sqlite\n  payments:\n    row 0: status=failed"
+        "m_app.sqlite\n  payments:\n    row 0: status=failed\n[scanned 3 files (2 csv, 1 sqlite)]"
     );
 }
 
@@ -504,7 +505,7 @@ fn mcp_head_tool_filters_caps_and_confinement() {
     let sq = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         sq,
-        "store.sqlite\n  orders (first 1+ rows):\n    order_id\tstatus\n    10\tfailed"
+        "store.sqlite\n  orders (first 1+ rows):\n    order_id\tstatus\n    10\tfailed\n[scanned 1 file (1 sqlite)]"
     );
 
     // 3. confinement rejects outside path
@@ -1320,13 +1321,204 @@ fn mcp_output_mode_files_and_count_and_instructions() {
     // 10. Parquet where output_mode: "count" uncapped returns exact 30
     assert_eq!(resps[9]["result"]["isError"], false);
     let pq_exact = resps[9]["result"]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(pq_exact, "events.parquet: 30");
+    assert_eq!(pq_exact, "events.parquet: 30\n[scanned 1 file (1 parquet)]");
 
     // 11. Parquet where output_mode: "count" capped at 10 returns >=10 + footer
     assert_eq!(resps[10]["result"]["isError"], false);
     let pq_cap = resps[10]["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         pq_cap,
-        "events.parquet: >=10\n[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]"
+        "events.parquet: >=10\n[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]\n[scanned 1 file (1 parquet)]"
     );
+}
+
+#[test]
+fn mcp_advertises_all_formats_enums_neutral_language_and_coverage() {
+    use dripgrep::model::{ArchiveKind, Format};
+
+    let ws = tempdir().expect("workspace tempdir");
+    fs::write(ws.path().join("users.csv"), "id,name\n1,alice\n").unwrap();
+    fs::write(
+        ws.path().join("items.json"),
+        r#"[{"id":20,"city":"berlin"},{"id":21,"city":"munich"}]"#,
+    )
+    .unwrap();
+    fs::write(ws.path().join("legacy.xls"), b"fake xls bytes").unwrap();
+
+    // Numeric-only parquet (no text columns)
+    let num_schema = Arc::new(Schema::new(vec![Field::new("code", DataType::Int64, false)]));
+    let num_batch = RecordBatch::try_new(
+        num_schema,
+        vec![Arc::new(Int64Array::from(vec![1001, 1002]))],
+    )
+    .unwrap();
+    write_parquet(&ws.path().join("nums.parquet"), &num_batch);
+
+    // Top-level compressed .tar.gz
+    {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let data = b"id,city\n1,berlin\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "inner.csv", &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_buf).unwrap();
+        fs::write(ws.path().join("bundle.tar.gz"), gz.finish().unwrap()).unwrap();
+    }
+
+    let reqs = vec![
+        // 0: tools/list
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+        // 1: directory walk search (skips .json, warns on .tar.gz with search_zip hint, reports .xls)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "alice" } }
+        })
+        .to_string(),
+        // 2: explicit .json auto-enables in search
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "berlin", "paths": ["items.json"] } }
+        })
+        .to_string(),
+        // 3: explicit .json auto-enables in catalog
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "paths": ["items.json"] } }
+        })
+        .to_string(),
+        // 4: explicit .json auto-enables in head
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "head", "arguments": { "paths": ["items.json"], "limit": 1 } }
+        })
+        .to_string(),
+        // 5: explicit .json auto-enables in where
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "where", "arguments": { "clauses": ["id:20"], "paths": ["items.json"] } }
+        })
+        .to_string(),
+        // 6: explicit unsupported .xls emits warning
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "anything", "paths": ["legacy.xls"] } }
+        })
+        .to_string(),
+        // 7: explicit filtered .csv with no_text emits MCP-translated warning
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "alice", "paths": ["users.csv"], "no_text": true } }
+        })
+        .to_string(),
+        // 8: numeric-only parquet 0-match pattern search emits all_types hint
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "1001", "paths": ["nums.parquet"] } }
+        })
+        .to_string(),
+        // 9: truncated catalog reports stopped early
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "max_files": 1 } }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+
+    // 1. Validate tools/list descriptions & enums
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    let expected_ids: Vec<&str> = Format::all_specs().iter().map(|s| s.id).collect();
+    assert_eq!(tools.len(), 4);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        assert!(
+            !desc.to_ascii_lowercase().contains("prefer over"),
+            "tool {name} should use neutral framing: {desc}"
+        );
+        for spec in Format::all_specs() {
+            for ext in spec.extensions {
+                assert!(
+                    desc.contains(ext),
+                    "tool {name} description missing extension {ext}: {desc}"
+                );
+            }
+        }
+        for ext in ArchiveKind::DEFAULT_EXTENSIONS
+            .iter()
+            .chain(ArchiveKind::COMPRESSED_EXTENSIONS.iter())
+        {
+            assert!(
+                desc.contains(ext),
+                "tool {name} description missing archive extension {ext}: {desc}"
+            );
+        }
+        for key in ["types", "exclude_types"] {
+            let enum_vals: Vec<&str> = tool["inputSchema"]["properties"][key]["items"]["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("tool {name}.{key} missing enum"))
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(enum_vals, expected_ids, "tool {name}.{key} enum mismatch");
+        }
+    }
+
+    // 2. Directory walk coverage footer & MCP-native compressed archive hint
+    let walk_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(walk_txt.contains("search_zip: true"), "missing search_zip hint: {walk_txt}");
+    assert!(walk_txt.contains("1 json (types:[\"json\"])"), "missing json skip: {walk_txt}");
+    assert!(walk_txt.contains("1 compressed archive (search_zip:true)"), "missing archive skip: {walk_txt}");
+    assert!(walk_txt.contains("1 unsupported (.xls: 1)"), "missing xls unsupported: {walk_txt}");
+
+    // 3. Explicit .json auto-enables across all 4 tools
+    assert!(resps[2]["result"]["content"][0]["text"].as_str().unwrap().contains("berlin"));
+    assert!(resps[3]["result"]["content"][0]["text"].as_str().unwrap().contains("items.json [json"));
+    assert!(resps[4]["result"]["content"][0]["text"].as_str().unwrap().contains("items.json"));
+    assert!(resps[5]["result"]["content"][0]["text"].as_str().unwrap().contains("id=20"));
+
+    // 4. Explicit unsupported .xls warns cleanly without CLI flags
+    let xls_txt = resps[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(xls_txt.contains("legacy.xls: unsupported file format"), "unexpected xls warning: {xls_txt}");
+    assert!(!xls_txt.contains("--type-list"), "CLI flag leaked into MCP warning: {xls_txt}");
+
+    // 5. Explicit filtered .csv translates --no-text -> no_text: true
+    let filt_txt = resps[7]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(filt_txt.contains("no_text: true"), "missing MCP param hint: {filt_txt}");
+    assert!(!filt_txt.contains("--no-text"), "CLI flag leaked into MCP warning: {filt_txt}");
+
+    // 6. Numeric-only parquet 0-match emits all_types hint
+    let num_txt = resps[8]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(num_txt.contains("No matches found."));
+    assert!(num_txt.contains("all_types: true"), "missing all_types hint: {num_txt}");
+
+    // 7. Truncated catalog marks stopped early
+    let trunc_cat = resps[9]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(trunc_cat.contains("stopped early"), "missing stopped early marker: {trunc_cat}");
 }

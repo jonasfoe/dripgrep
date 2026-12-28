@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::error::DripError;
 use crate::format::container::normalize_archive_member;
 use crate::model::ArchiveKind;
-use tools::{MCP_INSTRUCTIONS, handle_tools_call, tool_definitions};
+use tools::{handle_tools_call, mcp_instructions, tool_definitions};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -229,7 +229,7 @@ impl McpSession {
                             "name": "dripgrep",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": MCP_INSTRUCTIONS,
+                        "instructions": mcp_instructions(),
                     }),
                 ))
             }

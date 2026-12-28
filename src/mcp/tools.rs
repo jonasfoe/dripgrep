@@ -14,12 +14,12 @@ use crate::credentials::PasswordConfig;
 use crate::format::SearchScope;
 use crate::head::{HeadConfig, HeadEvent, head_paths_cancellable};
 use crate::matcher::MatcherOptions;
-use crate::model::{Format, MatchKind, SearchEvent, format_event_path};
+use crate::model::{ArchiveKind, Format, MatchKind, SearchEvent, format_event_path};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
 
 use super::render::{
-    CollectedMatch, MAX_CELL_CHARS, MAX_OUTPUT_BYTES, MAX_WARNINGS_COLLECTED,
+    CollectedMatch, CollectedWarning, MAX_CELL_CHARS, MAX_OUTPUT_BYTES, MAX_WARNINGS_COLLECTED,
     estimate_catalog_entry_bytes, render_catalog_response, render_count_response,
     render_files_response, render_head_response, render_search_response, truncate_chars,
 };
@@ -39,14 +39,49 @@ const MAX_HEAD_COLUMNS_LIMIT: usize = 200;
 const DEFAULT_HEAD_MAX_TABLES: usize = 10;
 const MAX_HEAD_TABLES_LIMIT: usize = 50;
 
-pub(super) const MCP_INSTRUCTIONS: &str = "ripgrep for structured data and schemas — fast, read-only, workspace-confined recursive search, schema discovery, and row previews across Parquet, Arrow/IPC/Feather, DuckDB, SQLite, Excel (.xlsx), HDF5/AnnData/NetCDF-4, CSV/TSV, JSONL/JSON, .gz/.zst streams, and .tar/.zip/.mzpeak/.tacozip archives.\n\
-Reach for these tools the same way you use `rg`/grep in a codebase — before writing ad-hoc Python or SQL scripts — to map unknown data folders, preview sample rows, find which table or file holds a column, and trace values or IDs across formats.\n\
+fn canonical_format_ids() -> Vec<&'static str> {
+    Format::all_specs().iter().map(|spec| spec.id).collect()
+}
+
+fn supported_formats_summary() -> String {
+    let mut default_parts = Vec::new();
+    let mut opt_in_parts = Vec::new();
+    for spec in Format::all_specs() {
+        let joined = spec.extensions.join("/");
+        if spec.default_enabled {
+            default_parts.push(joined);
+        } else {
+            opt_in_parts.push(joined);
+        }
+    }
+    let default_archives = ArchiveKind::DEFAULT_EXTENSIONS.join("/");
+    let compressed_archives = ArchiveKind::COMPRESSED_EXTENSIONS.join("/");
+    let opt_in_clause = if opt_in_parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", opt-in {} (auto-enabled on explicit file path, or via types:[\"json\"])",
+            opt_in_parts.join(", ")
+        )
+    };
+    format!(
+        "Formats: {}{opt_in_clause}, and archives {default_archives} (+ {compressed_archives} via search_zip:true or archive!/member).",
+        default_parts.join(", ")
+    )
+}
+
+pub(super) fn mcp_instructions() -> String {
+    format!(
+        "ripgrep (`rg`) for structured data files and schemas — read-only, workspace-confined schema discovery, row previews, regex search, and typed column:value lookups.\n\
+{formats}\n\
 Workflow:\n\
-1. Start with `catalog` to map files, tables/sheets, sizes, cheap row counts, and column names/types without scanning row data.\n\
-2. Use `head` to preview the first few rows (TSV, default 5) of a file or table to inspect value formats, prefixes, and sample data.\n\
-3. Use `search` (like `rg` across table names, schema columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across mixed numeric/bool/string types) to find exact hits. On large folders, use `output_mode: \"files\"` (matching paths only, stops after first hit) or `output_mode: \"count\"` (exact per-file match counts when `max_matches_per_file` is omitted).\n\
-Defaults: `.gitignore` is NOT respected by default; plain `.json` is off by default (pass `types: [\"json\"]`); compressed archives require `search_zip: true` unless you pass a virtual `archive!/member` (or `outer!/inner!/member`) path directly in `paths` (which targets only that member without scanning siblings); numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`.\n\
-Keep outputs focused with `paths`, `tables`, `columns`, `types`, `tables_only`, and small limits.";
+1. `catalog`: map files, tables/sheets, sizes, cheap row counts, and columns/types without scanning row data.\n\
+2. `head`: preview the first few rows (TSV, default 5) of a file or table.\n\
+3. `search` (regex/literal across table names, columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across numeric/bool/string types). Use `output_mode: \"files\"` or `\"count\"` on large folders.\n\
+Defaults: `.gitignore` is NOT respected by default; plain `.json` is skipped in directory walks (auto-enabled on explicit file paths, or pass `types: [\"json\"]`); compressed archives require `search_zip: true` (or direct `archive!/member` paths); numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`. Supported files that cannot be read emit warnings, and every response ends with a compact scan/skip coverage summary.",
+        formats = supported_formats_summary()
+    )
+}
 
 
 fn read_only_annotations() -> Value {
@@ -59,11 +94,19 @@ fn read_only_annotations() -> Value {
 }
 
 pub(super) fn tool_definitions() -> Value {
+    let formats = supported_formats_summary();
+    let format_ids = canonical_format_ids();
+    let paths_desc = "Optional files, directories, or virtual 'archive!/member' paths (nested 'outer!/inner!/member' supported) inside allowed workspace root(s). Virtual paths target only that member and implicitly enable compressed-archive access.";
+    let tables_desc = "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only; single-table files (CSV, Parquet, Arrow, JSONL) are skipped when set.";
+    let types_desc = "Include only these format IDs/aliases (plain JSON is off in directory walks by default).";
+
     json!([
         {
             "name": "catalog",
             "title": "Catalog Structured Data Files",
-            "description": "Schema-level map for data directories (no row scans): like `rg --files` plus table/column schemas across Parquet, Arrow/IPC, DuckDB, SQLite, Excel (.xlsx), HDF5, CSV/TSV, JSONL, optional JSON, and archives. Returns format, size, cheap row counts (Parquet/DuckDB/HDF5), tables/sheets, and columns/types (schema-less text formats like CSV/TSV report utf8 without type inference).",
+            "description": format!(
+                "Schema-level map for data directories without row scans (like `rg --files` with schemas). Returns format, size, cheap row counts (Parquet/DuckDB/HDF5), tables/sheets, and columns/types (CSV/TSV report utf8 without type inference). {formats} Supported files that fail to read emit warnings, and responses report scan/skip coverage."
+            ),
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
@@ -71,7 +114,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') relative to workspace root or absolute inside allowed roots; defaults to all workspace roots. Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
+                        "description": paths_desc
                     },
                     "tables_only": {
                         "type": "boolean",
@@ -80,7 +123,7 @@ pub(super) fn tool_definitions() -> Value {
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
+                        "description": tables_desc
                     },
                     "columns": {
                         "type": "array",
@@ -89,13 +132,13 @@ pub(super) fn tool_definitions() -> Value {
                     },
                     "types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Include only these format IDs/aliases (e.g. ['parquet', 'duckdb', 'json']). Plain JSON is off by default."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": types_desc
                     },
                     "exclude_types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Exclude these format IDs/aliases."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": "Exclude these format IDs."
                     },
                     "no_text": {
                         "type": "boolean",
@@ -103,7 +146,7 @@ pub(super) fn tool_definitions() -> Value {
                     },
                     "search_zip": {
                         "type": "boolean",
-                        "description": "Also inspect compressed archives (.zip Deflate/Zstd, .tar.gz, .tar.zst, .tar.bz2, .tar.xz, .7z)."
+                        "description": "Also inspect compressed archives (.tar.gz, .tgz, .tar.zst, .tzst, .tar.bz2, .tar.xz, .7z, Deflate/Zstd .zip)."
                     },
                     "no_archives": {
                         "type": "boolean",
@@ -135,7 +178,9 @@ pub(super) fn tool_definitions() -> Value {
         {
             "name": "head",
             "title": "Preview First Rows of Data Files",
-            "description": "Fast first-N-rows preview (like `head`) across Parquet, Arrow/IPC, DuckDB, SQLite, Excel (.xlsx), HDF5 tabular datasets, CSV/TSV, JSONL, optional JSON, and archives. Returns compact TSV tables grouped by file and table.",
+            "description": format!(
+                "First-N-rows preview (like `head`) returning compact TSV tables grouped by file and table. {formats} Supported files that fail to read emit warnings, and responses report scan/skip coverage."
+            ),
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
@@ -143,12 +188,12 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') within the allowed workspace root(s). Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
+                        "description": paths_desc
                     },
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
+                        "description": tables_desc
                     },
                     "columns": {
                         "type": "array",
@@ -175,13 +220,13 @@ pub(super) fn tool_definitions() -> Value {
                     },
                     "types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Include only these format IDs/aliases (pass ['json'] for plain .json)."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": types_desc
                     },
                     "exclude_types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Exclude these format IDs/aliases."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": "Exclude these format IDs."
                     },
                     "no_text": {
                         "type": "boolean",
@@ -209,7 +254,9 @@ pub(super) fn tool_definitions() -> Value {
         {
             "name": "search",
             "title": "Search Structured Data Files",
-            "description": "ripgrep (`rg`) for structured data and schemas: fast regex or literal search across table/sheet names, column/nested field names, text cell values, and file metadata in local data files and archives.",
+            "description": format!(
+                "ripgrep (`rg`) for structured data and schemas: regex or literal search across table/sheet names, column/nested field names, text cell values, and file metadata in one pass. {formats} Supported files that fail to read emit warnings, and responses report scan/skip coverage."
+            ),
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
@@ -221,7 +268,7 @@ pub(super) fn tool_definitions() -> Value {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') within the allowed workspace root(s). Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
+                        "description": paths_desc
                     },
                     "scope": {
                         "type": "array",
@@ -251,17 +298,17 @@ pub(super) fn tool_definitions() -> Value {
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
+                        "description": tables_desc
                     },
                     "types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Include only these format IDs/aliases (pass ['json'] for plain .json)."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": types_desc
                     },
                     "exclude_types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Exclude these format IDs/aliases."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": "Exclude these format IDs."
                     },
                     "no_text": {
                         "type": "boolean",
@@ -316,7 +363,9 @@ pub(super) fn tool_definitions() -> Value {
         {
             "name": "where",
             "title": "Trace Typed Column:Value Predicates",
-            "description": "Structured column:value grep across data files: typed COLUMN_GLOB:VALUE predicates (ANDed on the same row) matching numeric, boolean, and string columns. Use instead of Python/SQL scripts to trace IDs, foreign keys, and exact values.",
+            "description": format!(
+                "Structured column:value grep across data files: typed COLUMN_GLOB:VALUE predicates (ANDed on the same row) matching numeric, boolean, and string columns to trace IDs, foreign keys, and exact values. {formats} Supported files that fail to read emit warnings, and responses report scan/skip coverage."
+            ),
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
@@ -330,12 +379,12 @@ pub(super) fn tool_definitions() -> Value {
                     "tables": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only (e.g. ['Track', 'order*']). Single-table files (CSV, Parquet, Arrow, JSONL) have no internal table name and are skipped when set; omit `tables` and filter flat files via `paths`."
+                        "description": tables_desc
                     },
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional files, directories, or virtual 'archive!/member' paths (including nested 'outer!/inner!/member') within the allowed workspace root(s). Virtual archive paths inspect only the targeted member and implicitly enable compressed-archive access."
+                        "description": paths_desc
                     },
                     "ignore_case": {
                         "type": "boolean",
@@ -343,13 +392,13 @@ pub(super) fn tool_definitions() -> Value {
                     },
                     "types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Include only these format IDs/aliases."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": types_desc
                     },
                     "exclude_types": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Exclude these format IDs/aliases."
+                        "items": { "type": "string", "enum": format_ids },
+                        "description": "Exclude these format IDs."
                     },
                     "no_text": {
                         "type": "boolean",
@@ -567,7 +616,7 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let mut truncated_by_files = false;
     let mut truncated_by_early_bytes = false;
 
-    catalog_paths_cancellable(&cfg, cancel, &mut |ev| match ev {
+    let summary = catalog_paths_cancellable(&cfg, cancel, &mut |ev| match ev {
         CatalogEvent::Catalog(mut entry) => {
             if entries.len() >= max_files {
                 truncated_by_files = true;
@@ -585,16 +634,17 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         CatalogEvent::Warning {
             path,
             archive_path,
+            code,
             message,
-            ..
         } => {
             total_warnings += 1;
             if warnings.len() < MAX_WARNINGS_COLLECTED {
                 let rel = relativize_path(roots, &path);
-                warnings.push(format!(
-                    "{}: {message}",
-                    format_event_path(&rel, &archive_path)
-                ));
+                warnings.push(CollectedWarning {
+                    display_path: format_event_path(&rel, &archive_path),
+                    code,
+                    message,
+                });
             }
             ControlFlow::Continue(())
         }
@@ -610,6 +660,7 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         &warnings,
         total_warnings,
         !cfg.tables.is_empty(),
+        &summary.discovery,
     ))
 }
 
@@ -651,7 +702,7 @@ fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     let mut total_warnings = 0usize;
     let mut truncated_by_tables = false;
 
-    head_paths_cancellable(&cfg, cancel, &mut |ev| match ev {
+    let summary = head_paths_cancellable(&cfg, cancel, &mut |ev| match ev {
         HeadEvent::Head(mut entry) => {
             if tables_collected >= max_tables {
                 truncated_by_tables = true;
@@ -674,16 +725,17 @@ fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         HeadEvent::Warning {
             path,
             archive_path,
+            code,
             message,
-            ..
         } => {
             total_warnings += 1;
             if warnings.len() < MAX_WARNINGS_COLLECTED {
                 let rel = relativize_path(roots, &path);
-                warnings.push(format!(
-                    "{}: {message}",
-                    format_event_path(&rel, &archive_path)
-                ));
+                warnings.push(CollectedWarning {
+                    display_path: format_event_path(&rel, &archive_path),
+                    code,
+                    message,
+                });
             }
             ControlFlow::Continue(())
         }
@@ -698,6 +750,7 @@ fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         &warnings,
         total_warnings,
         !cfg.tables.is_empty(),
+        &summary.discovery,
     ))
 }
 
@@ -861,7 +914,7 @@ fn run_search_tool(
     let mut total_warnings = 0usize;
     let mut truncated_by_count = false;
 
-    search_paths_cancellable(cfg, cancel, &mut |ev| match ev {
+    let summary = search_paths_cancellable(cfg, cancel, &mut |ev| match ev {
         SearchEvent::Match {
             path,
             archive_path,
@@ -913,16 +966,17 @@ fn run_search_tool(
         SearchEvent::Warning {
             path,
             archive_path,
+            code,
             message,
-            ..
         } => {
             total_warnings += 1;
             if warnings.len() < MAX_WARNINGS_COLLECTED {
                 let rel = relativize_path(roots, &path);
-                warnings.push(format!(
-                    "{}: {message}",
-                    format_event_path(&rel, &archive_path)
-                ));
+                warnings.push(CollectedWarning {
+                    display_path: format_event_path(&rel, &archive_path),
+                    code,
+                    message,
+                });
             }
             ControlFlow::Continue(())
         }
@@ -952,6 +1006,7 @@ fn run_search_tool(
     })
     .map_err(|e| e.to_string())?;
 
+    let is_pattern_search = cfg.where_clauses.is_empty();
     Ok(match output_mode {
         McpSearchOutputMode::Matches => render_search_response(
             matches,
@@ -963,6 +1018,9 @@ fn run_search_tool(
             &warnings,
             total_warnings,
             !cfg.tables.is_empty(),
+            is_pattern_search,
+            cfg.all_types,
+            &summary.discovery,
         ),
         McpSearchOutputMode::Files => render_files_response(
             files,
@@ -972,6 +1030,9 @@ fn run_search_tool(
             &warnings,
             total_warnings,
             !cfg.tables.is_empty(),
+            is_pattern_search,
+            cfg.all_types,
+            &summary.discovery,
         ),
         McpSearchOutputMode::Count => render_count_response(
             counts,
@@ -982,6 +1043,9 @@ fn run_search_tool(
             &warnings,
             total_warnings,
             !cfg.tables.is_empty(),
+            is_pattern_search,
+            cfg.all_types,
+            &summary.discovery,
         ),
     })
 }

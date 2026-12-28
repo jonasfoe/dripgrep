@@ -68,7 +68,7 @@ cargo run --release -- "email" ./testdata
 
 ## Current Scope
 
-- **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), HDF5 (`.h5`/`.h5ad`/`.h5mu`/`.loom`/NetCDF-4 `.nc`), CSV / TSV / JSONL, and opt-in JSON (`-t json`), including `.gz` / `.zst` streams.
+- **Formats:** Parquet, Arrow IPC / Feather, DuckDB, SQLite, Excel (`.xlsx`), HDF5 (`.h5`/`.h5ad`/`.h5mu`/`.loom`/NetCDF-4 `.nc`), CSV / TSV / JSONL, and `.json` (explicit paths auto-enabled; `-t json` in directory walks), including `.gz` / `.zst` streams.
 - **Search targets:** Table/sheet names, schema column and nested field paths, file/container metadata, and text cell values (`--all-types` for scalars, `--binary-as-utf8` for raw binary/BLOB).
 - **Filters & predicates:** Full Rust `regex` (`-i`, `-S`, `-F`), composable `--scope`, nested column globs (`-c` / `--icolumn`), and typed `--where` predicates.
 - **Archives & encryption:** Zero-extraction reads for `.tar`, `Stored` `.zip`, `.mzpeak`, and `.tacozip`, opt-in compressed archives (`-z`), direct `archive!/member` targeting, and password support for encrypted `.zip`/`.7z`/`.xlsx`/`.duckdb`.
@@ -228,6 +228,7 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `--json` | Emit streaming NDJSON events |
 | `-l`, `--files-with-matches` | Print only paths of matching files or archive members (mutually exclusive with `--count`, `--catalog`, `--head`, `--mcp`, `--type-list`; NDJSON emits `type: "file"`) |
 | `--count` | Print `<path>:<count>` for each matching file or archive member (long-only, `-c` stays `--column`; NDJSON emits `type: "count"`) |
+| `--stats` | Print scan and skip coverage statistics (to `stderr` in human mode, or trailing `type: "summary"` frame with `--json`) |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
 | `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only |
 | `--all-types` | Also pattern-search non-text scalar values (numbers, booleans, dates, scalar `VARIANT`) |

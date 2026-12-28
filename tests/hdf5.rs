@@ -411,13 +411,14 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
     assert!(comp_stdout.contains("alpha_hit"));
     assert!(!comp_stdout.contains("beta_miss"));
 
-    // 2. NetCDF-4 (HDF5 magic .nc) works while classic NetCDF-3 (CDF\x01 .nc) is cleanly skipped
+    // 2. NetCDF-4 (HDF5 magic .nc) works; explicit NetCDF-3 emits UnsupportedFormat (never Corrupt)
+    // and directory walk skips NetCDF-3 silently while recording it in discovery.skipped_unsupported.
     let nc4_path = dir.path().join("climate_v4.nc");
     fs::write(&nc4_path, build_anndata_sample_bytes()).unwrap();
     let nc3_path = dir.path().join("climate_v3.nc");
     fs::write(&nc3_path, b"CDF\x01\x00\x00\x00\x00classic_netcdf3_bytes").unwrap();
 
-    let nc_evs = collect_events(&SearchConfig::new("berlin", vec![nc4_path.clone(), nc3_path]));
+    let nc_evs = collect_events(&SearchConfig::new("berlin", vec![nc4_path.clone(), nc3_path.clone()]));
     assert!(
         nc_evs.iter().any(|ev| matches!(
             ev,
@@ -427,11 +428,36 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
         "expected NetCDF-4 HDF5 match: {nc_evs:?}"
     );
     assert!(
-        !nc_evs
-            .iter()
-            .any(|ev| matches!(ev, SearchEvent::Warning { .. })),
-        "classic NetCDF-3 .nc should be skipped without corrupt warning: {nc_evs:?}"
+        nc_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning {
+                path,
+                code: Some(WarningCode::UnsupportedFormat),
+                ..
+            } if path == &nc3_path
+        )),
+        "explicit classic NetCDF-3 .nc should emit UnsupportedFormat warning: {nc_evs:?}"
     );
+    assert!(
+        !nc_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning {
+                path,
+                code: Some(WarningCode::Corrupt),
+                ..
+            } if path == &nc3_path
+        )),
+        "classic NetCDF-3 .nc must not emit Corrupt warning: {nc_evs:?}"
+    );
+
+    let nc_dir = tempfile::tempdir().unwrap();
+    fs::write(nc_dir.path().join("climate_v4.nc"), build_anndata_sample_bytes()).unwrap();
+    fs::write(nc_dir.path().join("climate_v3.nc"), b"CDF\x01\x00\x00\x00\x00classic_netcdf3_bytes").unwrap();
+    let nc_walk_cfg = SearchConfig::new("berlin", vec![nc_dir.path().to_path_buf()]);
+    let mut nc_walk_evs = Vec::new();
+    let nc_walk_sum = search_paths(&nc_walk_cfg, &mut |ev| nc_walk_evs.push(ev)).unwrap();
+    assert_eq!(nc_walk_sum.warnings, 0, "directory walk should skip classic NetCDF-3 silently: {nc_walk_evs:?}");
+    assert_eq!(nc_walk_sum.discovery.skipped_unsupported.get(".nc"), Some(&1));
 
     // 3. Corrupt .h5 emits non-fatal WarningCode::Corrupt
     let corrupt_path = dir.path().join("broken.h5");

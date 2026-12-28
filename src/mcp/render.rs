@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use crate::catalog::{CatalogEntry, CatalogEvent, CatalogPrinter};
 use crate::head::{HeadEntry, escape_tsv_cell, format_row_summary};
-use crate::model::{MatchKind, format_event_path};
+use crate::model::{DiscoveryStats, MatchKind, WarningCode, format_event_path};
 use crate::output::{OutputFormat, format_column_path, single_line};
 
 pub(super) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -14,6 +14,126 @@ const MAX_HEAD_CELL_CHARS: usize = 200;
 const MAX_WARNINGS_SHOWN: usize = 10;
 pub(super) const MAX_WARNINGS_COLLECTED: usize = 1000;
 const TABLE_FILTER_EMPTY_HINT: &str = " (Note: `tables` only matches internal tables/sheets/groups in multi-table containers like DuckDB, SQLite, Excel, and HDF5 — omit `tables` for single-table files like CSV, Parquet, Arrow, or JSONL.)";
+const NON_TEXT_EMPTY_HINT: &str = " (Note: non-text scalar columns are skipped by default; pass all_types: true or use the where tool for numeric/boolean/date values.)";
+
+/// Structured warning captured during an MCP tool call so hints can be rendered using MCP parameter names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CollectedWarning {
+    pub(super) display_path: String,
+    pub(super) code: Option<WarningCode>,
+    pub(super) message: String,
+}
+
+fn format_mcp_warning(w: &CollectedWarning) -> String {
+    let msg = match w.code {
+        Some(WarningCode::CompressedArchiveSkipped) => {
+            if w.message.contains("pass -z to search compressed archives") {
+                w.message.replace(
+                    "pass -z to search compressed archives",
+                    "pass search_zip: true (or target an archive!/member path directly)",
+                )
+            } else {
+                w.message.clone()
+            }
+        }
+        Some(WarningCode::DepthTruncated) => w
+            .message
+            .replace("use --max-field-depth to adjust", "use max_field_depth to adjust"),
+        Some(WarningCode::UnsupportedFormat) => w
+            .message
+            .replace(" (run --type-list to see supported formats)", ""),
+        Some(WarningCode::ExcludedByFilter) => w
+            .message
+            .replace("--no-archives", "no_archives: true")
+            .replace("--no-text", "no_text: true")
+            .replace("-T/--type-not", "exclude_types")
+            .replace("-t/--type", "types"),
+        Some(WarningCode::Encrypted) => {
+            if w.message.contains("password") {
+                "encrypted file or archive requires a password (MCP is read-only without password supply; decrypt or run `dripgrep --password-file` in the CLI)".to_owned()
+            } else {
+                w.message.clone()
+            }
+        }
+        _ => w.message.clone(),
+    };
+    format!("{}: {msg}", w.display_path)
+}
+
+pub(super) fn format_coverage_footer(discovery: &DiscoveryStats, stopped_early: bool) -> String {
+    let total = discovery.total_scanned();
+    let mut fmt_counts: Vec<(&str, u64)> = discovery
+        .scanned_by_format
+        .iter()
+        .filter(|&(_, c)| *c > 0)
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    fmt_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let file_word = if total == 1 && !stopped_early {
+        "file"
+    } else {
+        "files"
+    };
+    let count_str = if stopped_early {
+        format!("{total}+")
+    } else {
+        total.to_string()
+    };
+
+    let mut head = if fmt_counts.is_empty() {
+        if stopped_early {
+            format!("scanned {count_str} {file_word} (stopped early)")
+        } else {
+            format!("scanned {count_str} {file_word}")
+        }
+    } else {
+        let breakdown: Vec<String> = fmt_counts.iter().map(|(f, c)| format!("{c} {f}")).collect();
+        if stopped_early {
+            format!("scanned {count_str} {file_word} (stopped early; {})", breakdown.join(", "))
+        } else {
+            format!("scanned {count_str} {file_word} ({})", breakdown.join(", "))
+        }
+    };
+
+    let mut skips = Vec::new();
+    if discovery.skipped_opt_in_json > 0 {
+        skips.push(format!(
+            "{} json (types:[\"json\"])",
+            discovery.skipped_opt_in_json
+        ));
+    }
+    let compressed = discovery.skipped_compressed_archives + discovery.skipped_compressed_members;
+    if compressed > 0 {
+        let word = if compressed == 1 {
+            "compressed archive"
+        } else {
+            "compressed archives"
+        };
+        skips.push(format!("{compressed} {word} (search_zip:true)"));
+    }
+    if discovery.skipped_by_filter > 0 {
+        skips.push(format!("{} filtered", discovery.skipped_by_filter));
+    }
+    if !discovery.skipped_unsupported.is_empty() {
+        let unsup_total: u64 = discovery.skipped_unsupported.values().sum();
+        let mut exts: Vec<(&str, u64)> = discovery
+            .skipped_unsupported
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let ext_list: Vec<String> = exts.iter().map(|(e, c)| format!("{e}: {c}")).collect();
+        skips.push(format!("{unsup_total} unsupported ({})", ext_list.join(", ")));
+    }
+
+    if !skips.is_empty() {
+        head.push_str("; skipped: ");
+        head.push_str(&skips.join(", "));
+    }
+
+    format!("[{head}]")
+}
 
 pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.char_indices();
@@ -45,15 +165,15 @@ fn truncate_bytes_utf8(s: &str, max_bytes: usize, prefer_newline: bool) -> Strin
     out
 }
 
-fn format_warnings_footer(warnings: &[String], total_warnings: usize) -> String {
+fn format_warnings_footer(warnings: &[CollectedWarning], total_warnings: usize) -> String {
     if warnings.is_empty() {
         return String::new();
     }
-    let mut sorted: Vec<&str> = warnings.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let shown = sorted.len().min(MAX_WARNINGS_SHOWN);
+    let mut formatted: Vec<String> = warnings.iter().map(format_mcp_warning).collect();
+    formatted.sort_unstable();
+    let shown = formatted.len().min(MAX_WARNINGS_SHOWN);
     let mut out = String::from("\nWarnings:\n");
-    for w in &sorted[..shown] {
+    for w in &formatted[..shown] {
         out.push_str("- ");
         out.push_str(w);
         out.push('\n');
@@ -65,6 +185,14 @@ fn format_warnings_footer(warnings: &[String], total_warnings: usize) -> String 
         ));
     }
     out
+}
+
+fn append_coverage_footer(out: &mut String, discovery: &DiscoveryStats, stopped_early: bool) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format_coverage_footer(discovery, stopped_early));
+    out.push('\n');
 }
 
 pub(super) fn estimate_catalog_entry_bytes(entry: &CatalogEntry) -> usize {
@@ -91,9 +219,10 @@ pub(super) fn render_catalog_response(
     truncated_by_files: bool,
     truncated_by_early_bytes: bool,
     max_bytes: usize,
-    warnings: &[String],
+    warnings: &[CollectedWarning],
     total_warnings: usize,
     has_table_filter: bool,
+    discovery: &DiscoveryStats,
 ) -> String {
     entries.sort_by(|a, b| {
         let pa = format_event_path(&a.path, &a.archive_path);
@@ -167,18 +296,25 @@ pub(super) fn render_catalog_response(
         out.push('\n');
     }
     out.push_str(&format_warnings_footer(warnings, total_warnings));
+    append_coverage_footer(
+        &mut out,
+        discovery,
+        truncated_by_files || truncated_by_early_bytes,
+    );
     out.trim_end().to_owned()
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_head_response(
     mut entries: Vec<HeadEntry>,
     max_tables: usize,
     truncated_by_tables: bool,
     max_bytes: usize,
-    warnings: &[String],
+    warnings: &[CollectedWarning],
     total_warnings: usize,
     has_table_filter: bool,
+    discovery: &DiscoveryStats,
 ) -> String {
     entries.sort_by(|a, b| {
         let pa = format_event_path(&a.path, &a.archive_path);
@@ -294,6 +430,7 @@ pub(super) fn render_head_response(
         out.push('\n');
     }
     out.push_str(&format_warnings_footer(warnings, total_warnings));
+    append_coverage_footer(&mut out, discovery, truncated_by_tables);
     out.trim_end().to_owned()
 }
 
@@ -340,9 +477,12 @@ pub(super) fn render_search_response(
     max_bytes: usize,
     per_file_cap: Option<u64>,
     capped_files: &HashSet<String>,
-    warnings: &[String],
+    warnings: &[CollectedWarning],
     total_warnings: usize,
     has_table_filter: bool,
+    is_pattern_search: bool,
+    all_types: bool,
+    discovery: &DiscoveryStats,
 ) -> String {
     matches.sort_by(|a, b| match_sort_key(a).cmp(&match_sort_key(b)));
 
@@ -501,6 +641,8 @@ pub(super) fn render_search_response(
         out.push_str("No matches found.");
         if has_table_filter {
             out.push_str(TABLE_FILTER_EMPTY_HINT);
+        } else if is_pattern_search && !all_types && discovery.files_without_text_columns > 0 {
+            out.push_str(NON_TEXT_EMPTY_HINT);
         }
     }
     if capped_files_emitted > 0
@@ -527,17 +669,22 @@ pub(super) fn render_search_response(
         out.push('\n');
     }
     out.push_str(&format_warnings_footer(warnings, total_warnings));
+    append_coverage_footer(&mut out, discovery, truncated_by_count);
     out.trim_end().to_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_files_response(
     mut files: Vec<String>,
     max_total: usize,
     truncated_by_count: bool,
     max_bytes: usize,
-    warnings: &[String],
+    warnings: &[CollectedWarning],
     total_warnings: usize,
     has_table_filter: bool,
+    is_pattern_search: bool,
+    all_types: bool,
+    discovery: &DiscoveryStats,
 ) -> String {
     files.sort();
     files.dedup();
@@ -577,6 +724,8 @@ pub(super) fn render_files_response(
         out.push_str("No matches found.");
         if has_table_filter {
             out.push_str(TABLE_FILTER_EMPTY_HINT);
+        } else if is_pattern_search && !all_types && discovery.files_without_text_columns > 0 {
+            out.push_str(NON_TEXT_EMPTY_HINT);
         }
     }
     if let Some(reason) = truncated_reason {
@@ -587,6 +736,7 @@ pub(super) fn render_files_response(
         out.push('\n');
     }
     out.push_str(&format_warnings_footer(warnings, total_warnings));
+    append_coverage_footer(&mut out, discovery, truncated_by_count);
     out.trim_end().to_owned()
 }
 
@@ -597,9 +747,12 @@ pub(super) fn render_count_response(
     truncated_by_count: bool,
     max_bytes: usize,
     per_file_cap: Option<u64>,
-    warnings: &[String],
+    warnings: &[CollectedWarning],
     total_warnings: usize,
     has_table_filter: bool,
+    is_pattern_search: bool,
+    all_types: bool,
+    discovery: &DiscoveryStats,
 ) -> String {
     counts.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -648,6 +801,8 @@ pub(super) fn render_count_response(
         out.push_str("No matches found.");
         if has_table_filter {
             out.push_str(TABLE_FILTER_EMPTY_HINT);
+        } else if is_pattern_search && !all_types && discovery.files_without_text_columns > 0 {
+            out.push_str(NON_TEXT_EMPTY_HINT);
         }
     }
     if any_capped
@@ -669,6 +824,7 @@ pub(super) fn render_count_response(
         out.push('\n');
     }
     out.push_str(&format_warnings_footer(warnings, total_warnings));
+    append_coverage_footer(&mut out, discovery, truncated_by_count);
     out.trim_end().to_owned()
 }
 
@@ -676,12 +832,13 @@ pub(super) fn render_count_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        CollectedMatch, format_warnings_footer, render_catalog_response, render_head_response,
+        CollectedMatch, CollectedWarning, format_coverage_footer, format_mcp_warning,
+        format_warnings_footer, render_catalog_response, render_head_response,
         render_search_response,
     };
     use crate::catalog::{CatalogColumn, CatalogEntry, CatalogTable};
     use crate::head::{HeadEntry, HeadTable};
-    use crate::model::{Format, MatchKind};
+    use crate::model::{DiscoveryStats, Format, MatchKind, WarningCode};
     use std::path::PathBuf;
 
     #[test]
@@ -768,7 +925,8 @@ mod tests {
         ];
 
         let empty_caps = std::collections::HashSet::new();
-        let rendered = render_search_response(matches, 200, false, 64 * 1024, None, &empty_caps, &[], 0, false);
+        let empty_disc = DiscoveryStats::default();
+        let rendered = render_search_response(matches, 200, false, 64 * 1024, None, &empty_caps, &[], 0, false, true, false, &empty_disc);
         let expected = "\
 a.sqlite
   [table] items
@@ -779,7 +937,8 @@ a.sqlite
     row 0: user_id=101 | status=failed
 
 z.csv
-  row 2: b=line1\\nline2";
+  row 2: b=line1\\nline2
+[scanned 0 files]";
         assert_eq!(rendered, expected);
     }
 
@@ -813,8 +972,9 @@ z.csv
         ];
 
         let empty_caps = std::collections::HashSet::new();
+        let empty_disc = DiscoveryStats::default();
         // Fits "a.csv\n  row 0: k=v1\n" (20 bytes) but not b.sqlite's header+row.
-        let rendered = render_search_response(matches, 200, false, 30, None, &empty_caps, &[], 0, false);
+        let rendered = render_search_response(matches, 200, false, 30, None, &empty_caps, &[], 0, false, true, false, &empty_disc);
         assert!(rendered.starts_with("a.csv\n  row 0: k=v1\n"));
         assert!(!rendered.contains("b.sqlite"));
         assert!(!rendered.contains("orders:"));
@@ -833,7 +993,7 @@ z.csv
                 spans: vec![],
             },
         }];
-        let trunc_first = render_search_response(single, 200, false, 24, None, &empty_caps, &[], 0, false);
+        let trunc_first = render_search_response(single, 200, false, 24, None, &empty_caps, &[], 0, false, true, false, &empty_disc);
         let body = trunc_first.split("\n[truncated").next().unwrap();
         assert!(body.len() <= 24);
         assert!(trunc_first.contains("[truncated at 24 bytes after 1 matches;"));
@@ -891,7 +1051,8 @@ z.csv
             },
         ];
 
-        let full = render_catalog_response(entries.clone(), 200, false, false, 64 * 1024, &[], 0, false);
+        let empty_disc = DiscoveryStats::default();
+        let full = render_catalog_response(entries.clone(), 200, false, false, 64 * 1024, &[], 0, false, &empty_disc);
         let a_pos = full.find("a.sqlite [sqlite,").unwrap();
         let z_pos = full.find("z.csv [csv,").unwrap();
         assert!(a_pos < z_pos);
@@ -901,7 +1062,7 @@ z.csv
         assert!(users_pos < orders_pos);
 
         // First entry alone exceeds max_bytes -> line-aligned truncation.
-        let trunc = render_catalog_response(entries, 200, false, false, 40, &[], 0, false);
+        let trunc = render_catalog_response(entries, 200, false, false, 40, &[], 0, false, &empty_disc);
         assert!(trunc.starts_with("a.sqlite [sqlite,"));
         assert!(!trunc.contains("z.csv"));
         assert!(trunc.contains("[truncated at 40 bytes after 1 files;"));
@@ -909,15 +1070,62 @@ z.csv
 
     #[test]
     fn warnings_footer_sorts_before_capping() {
-        let warnings: Vec<String> = (0..12)
+        let warnings: Vec<CollectedWarning> = (0..12)
             .rev()
-            .map(|i| format!("file_{i:02}.parquet: bad"))
+            .map(|i| CollectedWarning {
+                display_path: format!("file_{i:02}.parquet"),
+                code: Some(WarningCode::Corrupt),
+                message: "bad".to_owned(),
+            })
             .collect();
         let footer = format_warnings_footer(&warnings, 15);
         assert!(footer.contains("- file_00.parquet: bad"));
         assert!(footer.contains("- file_09.parquet: bad"));
         assert!(!footer.contains("file_10.parquet"));
         assert!(footer.contains("(+5 more warning(s))"));
+    }
+
+    #[test]
+    fn mcp_warning_translation_and_coverage_footer() {
+        let w_zip = CollectedWarning {
+            display_path: "a.tar.gz".to_owned(),
+            code: Some(WarningCode::CompressedArchiveSkipped),
+            message: "compressed archive skipped; pass -z to search compressed archives".to_owned(),
+        };
+        assert!(format_mcp_warning(&w_zip).contains("search_zip: true"));
+
+        let w_depth = CollectedWarning {
+            display_path: "deep.parquet".to_owned(),
+            code: Some(WarningCode::DepthTruncated),
+            message: "skipped fields nested deeper than default max field depth (64); use --max-field-depth to adjust".to_owned(),
+        };
+        assert!(format_mcp_warning(&w_depth).contains("use max_field_depth to adjust"));
+
+        let w_unsup = CollectedWarning {
+            display_path: "old.xls".to_owned(),
+            code: Some(WarningCode::UnsupportedFormat),
+            message: "unsupported file format (run --type-list to see supported formats)".to_owned(),
+        };
+        assert_eq!(format_mcp_warning(&w_unsup), "old.xls: unsupported file format");
+
+        let mut disc = DiscoveryStats::default();
+        disc.record_scanned(Format::Parquet);
+        disc.record_scanned(Format::Parquet);
+        disc.record_scanned(Format::Csv);
+        disc.skipped_opt_in_json = 3;
+        disc.skipped_compressed_archives = 2;
+        disc.skipped_by_filter = 1;
+        disc.record_unsupported(".xls");
+        disc.record_unsupported(".xls");
+        disc.record_unsupported(".orc");
+        assert_eq!(
+            format_coverage_footer(&disc, false),
+            "[scanned 3 files (2 parquet, 1 csv); skipped: 3 json (types:[\"json\"]), 2 compressed archives (search_zip:true), 1 filtered, 3 unsupported (.xls: 2, .orc: 1)]"
+        );
+        assert_eq!(
+            format_coverage_footer(&disc, true),
+            "[scanned 3+ files (stopped early; 2 parquet, 1 csv); skipped: 3 json (types:[\"json\"]), 2 compressed archives (search_zip:true), 1 filtered, 3 unsupported (.xls: 2, .orc: 1)]"
+        );
     }
 
     #[test]
@@ -956,7 +1164,8 @@ z.csv
             },
         ];
 
-        let rendered = render_head_response(entries.clone(), 10, false, 64 * 1024, &[], 0, false);
+        let empty_disc = DiscoveryStats::default();
+        let rendered = render_head_response(entries.clone(), 10, false, 64 * 1024, &[], 0, false, &empty_disc);
         let expected = "\
 a.sqlite
   orders (showing 1 of 2 rows):
@@ -966,10 +1175,11 @@ a.sqlite
 z.csv (first 2+ rows; +2 more cols)
   id\tnote
   1\ta\\tb
-  2\tNULL";
+  2\tNULL
+[scanned 0 files]";
         assert_eq!(rendered, expected);
 
-        let trunc = render_head_response(entries, 10, false, 65, &[], 0, false);
+        let trunc = render_head_response(entries, 10, false, 65, &[], 0, false, &empty_disc);
         assert!(trunc.starts_with("a.sqlite\n  orders"));
         assert!(!trunc.contains("z.csv"));
         assert!(trunc.contains("[truncated at 65 bytes after 1 tables;"));
@@ -977,29 +1187,43 @@ z.csv (first 2+ rows; +2 more cols)
 
     #[test]
     fn empty_responses_include_table_filter_hint_only_when_filtered() {
-        let cat_plain = render_catalog_response(vec![], 200, false, false, 64 * 1024, &[], 0, false);
-        assert_eq!(cat_plain, "No matching data files found.");
-        let cat_hint = render_catalog_response(vec![], 200, false, false, 64 * 1024, &[], 0, true);
+        let empty_disc = DiscoveryStats::default();
+        let cat_plain = render_catalog_response(vec![], 200, false, false, 64 * 1024, &[], 0, false, &empty_disc);
+        assert_eq!(cat_plain, "No matching data files found.\n[scanned 0 files]");
+        let cat_hint = render_catalog_response(vec![], 200, false, false, 64 * 1024, &[], 0, true, &empty_disc);
         assert!(cat_hint.starts_with("No matching data files found."));
         assert!(cat_hint.contains("multi-table containers"));
 
-        let head_plain = render_head_response(vec![], 10, false, 64 * 1024, &[], 0, false);
-        assert_eq!(head_plain, "No matching data tables found.");
-        let head_hint = render_head_response(vec![], 10, false, 64 * 1024, &[], 0, true);
+        let head_plain = render_head_response(vec![], 10, false, 64 * 1024, &[], 0, false, &empty_disc);
+        assert_eq!(head_plain, "No matching data tables found.\n[scanned 0 files]");
+        let head_hint = render_head_response(vec![], 10, false, 64 * 1024, &[], 0, true, &empty_disc);
         assert!(head_hint.starts_with("No matching data tables found."));
         assert!(head_hint.contains("multi-table containers"));
 
         let empty_caps = std::collections::HashSet::new();
-        let search_plain = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, false);
-        assert_eq!(search_plain, "No matches found.");
-        let search_hint = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, true);
+        let search_plain = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, false, true, false, &empty_disc);
+        assert_eq!(search_plain, "No matches found.\n[scanned 0 files]");
+        let search_hint = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, true, true, false, &empty_disc);
         assert!(search_hint.starts_with("No matches found."));
         assert!(search_hint.contains("multi-table containers"));
+
+        let mut no_text_disc = DiscoveryStats::default();
+        no_text_disc.record_scanned(Format::Parquet);
+        no_text_disc.files_without_text_columns = 1;
+        let non_text_hint = render_search_response(vec![], 200, false, 64 * 1024, None, &empty_caps, &[], 0, false, true, false, &no_text_disc);
+        assert!(non_text_hint.contains("all_types: true"));
     }
 
     #[test]
     fn render_files_and_count_sort_truncate_and_warn() {
         use super::{render_count_response, render_files_response};
+
+        let empty_disc = DiscoveryStats::default();
+        let warn = [CollectedWarning {
+            display_path: "bad.parquet".to_owned(),
+            code: Some(WarningCode::Corrupt),
+            message: "corrupt".to_owned(),
+        }];
 
         let files = vec![
             "z.csv".to_owned(),
@@ -1011,21 +1235,24 @@ z.csv (first 2+ rows; +2 more cols)
             10,
             false,
             64 * 1024,
-            &["bad.parquet: corrupt".to_owned()],
+            &warn,
             1,
             false,
+            true,
+            false,
+            &empty_disc,
         );
         assert_eq!(
             rendered_files,
-            "a.zip!/inner.parquet\nz.csv\n\nWarnings:\n- bad.parquet: corrupt"
+            "a.zip!/inner.parquet\nz.csv\n\nWarnings:\n- bad.parquet: corrupt\n[scanned 0 files]"
         );
 
-        let files_trunc = render_files_response(files, 10, false, 22, &[], 0, false);
+        let files_trunc = render_files_response(files, 10, false, 22, &[], 0, false, true, false, &empty_disc);
         assert!(files_trunc.starts_with("a.zip!/inner.parquet\n"));
         assert!(!files_trunc.contains("z.csv"));
         assert!(files_trunc.contains("[truncated at 22 bytes after 1 files;"));
 
-        let files_empty_hint = render_files_response(vec![], 10, false, 64 * 1024, &[], 0, true);
+        let files_empty_hint = render_files_response(vec![], 10, false, 64 * 1024, &[], 0, true, true, false, &empty_disc);
         assert!(files_empty_hint.starts_with("No matches found."));
         assert!(files_empty_hint.contains("multi-table containers"));
 
@@ -1039,21 +1266,24 @@ z.csv (first 2+ rows; +2 more cols)
             false,
             64 * 1024,
             None,
-            &["bad.parquet: corrupt".to_owned()],
+            &warn,
             1,
             false,
+            true,
+            false,
+            &empty_disc,
         );
         assert_eq!(
             rendered_counts,
-            "a.zip!/inner.parquet: 42\nz.csv: 3\n\nWarnings:\n- bad.parquet: corrupt"
+            "a.zip!/inner.parquet: 42\nz.csv: 3\n\nWarnings:\n- bad.parquet: corrupt\n[scanned 0 files]"
         );
 
-        let counts_trunc = render_count_response(counts, 10, false, 26, None, &[], 0, false);
+        let counts_trunc = render_count_response(counts, 10, false, 26, None, &[], 0, false, true, false, &empty_disc);
         assert!(counts_trunc.starts_with("a.zip!/inner.parquet: 42\n"));
         assert!(!counts_trunc.contains("z.csv"));
         assert!(counts_trunc.contains("[truncated at 26 bytes after 1 files;"));
 
-        let counts_empty_hint = render_count_response(vec![], 10, false, 64 * 1024, None, &[], 0, true);
+        let counts_empty_hint = render_count_response(vec![], 10, false, 64 * 1024, None, &[], 0, true, true, false, &empty_disc);
         assert!(counts_empty_hint.starts_with("No matches found."));
         assert!(counts_empty_hint.contains("multi-table containers"));
     }
@@ -1062,21 +1292,22 @@ z.csv (first 2+ rows; +2 more cols)
     fn render_capped_counts_and_matches_mark_lower_bounds() {
         use super::render_count_response;
 
+        let empty_disc = DiscoveryStats::default();
         let capped_counts = vec![
             ("exact.csv".to_owned(), 10, false),
             ("big.parquet".to_owned(), 10, true),
         ];
-        let rendered = render_count_response(capped_counts, 200, false, 64 * 1024, Some(10), &[], 0, false);
+        let rendered = render_count_response(capped_counts, 200, false, 64 * 1024, Some(10), &[], 0, false, true, false, &empty_disc);
         assert_eq!(
             rendered,
-            "big.parquet: >=10\nexact.csv: 10\n[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]"
+            "big.parquet: >=10\nexact.csv: 10\n[counts marked '>=' hit max_matches_per_file=10; omit max_matches_per_file for exact counts]\n[scanned 0 files]"
         );
 
         let dropped_capped = vec![
             ("a.csv".to_owned(), 5, false),
             ("z_big.csv".to_owned(), 10, true),
         ];
-        let rendered_dropped = render_count_response(dropped_capped, 200, false, 12, Some(10), &[], 0, false);
+        let rendered_dropped = render_count_response(dropped_capped, 200, false, 12, Some(10), &[], 0, false, true, false, &empty_disc);
         assert!(!rendered_dropped.contains(">="));
         assert!(!rendered_dropped.contains("counts marked"));
 
@@ -1118,10 +1349,13 @@ z.csv (first 2+ rows; +2 more cols)
             &[],
             0,
             false,
+            true,
+            false,
+            &empty_disc,
         );
         assert_eq!(
             rendered_matches,
-            "big.csv [capped at 25 matches; more exist]\n  row 0: status=failed\n\nsmall.csv\n  row 0: status=failed\n[1 file hit max_matches_per_file=25; raise max_matches_per_file or use output_mode=\"count\" for exact totals]"
+            "big.csv [capped at 25 matches; more exist]\n  row 0: status=failed\n\nsmall.csv\n  row 0: status=failed\n[1 file hit max_matches_per_file=25; raise max_matches_per_file or use output_mode=\"count\" for exact totals]\n[scanned 0 files]"
         );
     }
 }

@@ -131,11 +131,15 @@ impl DripError {
             | Self::Xlsx(_)
             | Self::Hdf5(_)
             | Self::Archive(_) => Some(WarningCode::Corrupt),
+            Self::Io(err) if err.kind() == ErrorKind::PermissionDenied => {
+                Some(WarningCode::PermissionDenied)
+            }
             Self::Io(err)
                 if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
             {
                 Some(WarningCode::Corrupt)
             }
+            Self::UnsupportedFormat(_) => Some(WarningCode::UnsupportedFormat),
             Self::Encrypted(_) => Some(WarningCode::Encrypted),
             Self::MemberTooLarge(_) => Some(WarningCode::MemberTooLarge),
             Self::ArchiveDepthExceeded(_) => Some(WarningCode::ArchiveDepthExceeded),
@@ -144,7 +148,6 @@ impl DripError {
             | Self::InvalidArgument(_)
             | Self::Glob(_)
             | Self::Io(_)
-            | Self::UnsupportedFormat(_)
             | Self::UnknownFormat(_) => None,
         }
     }

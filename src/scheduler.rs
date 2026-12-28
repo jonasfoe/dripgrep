@@ -24,8 +24,11 @@ use crate::format::parquet::{
 };
 use crate::format::{FileSearchOptions, search_file_cancellable};
 use crate::matcher::SearchQuery;
-use crate::model::{ArchiveKind, EngineClass, FileStats, Format, SearchEvent, SearchSummary};
-use crate::walk::{DiscoveredTarget, TargetKind, discover_targets_streaming};
+use crate::model::{
+    ArchiveKind, DiscoveryStats, EngineClass, FileStats, Format, SearchEvent, SearchSummary,
+    WarningCode,
+};
+use crate::walk::{DiscoveredItem, DiscoveredTarget, TargetKind, discover_items_streaming_with_stats};
 
 /// Resolve the worker thread count (`0` = automatic based on hardware parallelism).
 pub(crate) fn effective_threads(requested: usize) -> usize {
@@ -334,16 +337,23 @@ struct FileOutcome {
     matches: u64,
     warnings: u64,
     has_begin: bool,
+    compressed_members_skipped: u64,
 }
 
 fn outcome_from_events(events: Vec<SearchEvent>) -> FileOutcome {
     let has_begin = matches!(events.first(), Some(SearchEvent::Begin { .. }));
     let mut matches = 0u64;
     let mut warnings = 0u64;
+    let mut compressed_members_skipped = 0u64;
     for ev in &events {
         match ev {
             SearchEvent::Match { .. } => matches += 1,
-            SearchEvent::Warning { .. } => warnings += 1,
+            SearchEvent::Warning { code, .. } => {
+                warnings += 1;
+                if matches!(code, Some(WarningCode::CompressedArchiveSkipped)) {
+                    compressed_members_skipped += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -352,6 +362,7 @@ fn outcome_from_events(events: Vec<SearchEvent>) -> FileOutcome {
         matches,
         warnings,
         has_begin,
+        compressed_members_skipped,
     }
 }
 
@@ -462,6 +473,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                     matches: 0,
                     warnings: 1,
                     has_begin: true,
+                    compressed_members_skipped: 0,
                 };
             }
             None => {
@@ -482,6 +494,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                     matches: 0,
                     warnings: 1,
                     has_begin: true,
+                    compressed_members_skipped: 0,
                 };
             }
         }
@@ -548,6 +561,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         matches: total_matches,
         warnings,
         has_begin: true,
+        compressed_members_skipped: 0,
     }
 }
 
@@ -597,6 +611,7 @@ fn process_open_data_file(
                     matches: stats.total_matches(),
                     warnings,
                     has_begin: true,
+                    compressed_members_skipped: 0,
                 })
             }
             Ok(ParquetPlan::FanOut {
@@ -643,6 +658,7 @@ fn process_open_data_file(
                 matches: 0,
                 warnings: 1,
                 has_begin: true,
+                compressed_members_skipped: 0,
             }),
         },
         Format::ArrowIpc
@@ -685,6 +701,7 @@ fn process_open_data_file(
                         matches: stats.total_matches(),
                         warnings,
                         has_begin: true,
+                        compressed_members_skipped: 0,
                     })
                 }
                 Err(err) => Some(FileOutcome {
@@ -704,6 +721,7 @@ fn process_open_data_file(
                     matches: 0,
                     warnings: 1,
                     has_begin: true,
+                    compressed_members_skipped: 0,
                 }),
             }
         }
@@ -734,21 +752,24 @@ pub(crate) fn run_parallel_search(
     };
     let next_file_id = AtomicU64::new(0);
 
-    let (disc_tx, disc_rx) = mpsc::sync_channel::<DiscoveredTarget>(512);
+    let (disc_tx, disc_rx) = mpsc::sync_channel::<DiscoveredItem>(512);
     let (out_tx, out_rx) = mpsc::sync_channel::<FileOutcome>((worker_threads * 8).max(32));
+    let walk_stats = Arc::new(Mutex::new(DiscoveryStats::default()));
 
     let mut summary = SearchSummary::default();
 
     std::thread::scope(|scope| {
         // Stage 1: Streaming parallel directory traversal.
         let walk_cancel = Arc::clone(cancel);
+        let walk_stats_tx = Arc::clone(&walk_stats);
         scope.spawn(move || {
-            discover_targets_streaming(
+            discover_items_streaming_with_stats(
                 &config.paths,
                 &config.walk,
                 walk_threads,
                 &walk_cancel,
                 disc_tx,
+                walk_stats_tx,
             );
         });
 
@@ -756,8 +777,12 @@ pub(crate) fn run_parallel_search(
         let queue_ref = &queue;
         let next_file_id_disp = &next_file_id;
         let disp_cancel = Arc::clone(cancel);
+        let disp_out = out_tx.clone();
+        let budget_disp = &budget;
+        let spill_disp = &spill_budget;
         scope.spawn(move || {
             let mut seen_paths: HashSet<(PathBuf, Option<Vec<String>>)> = HashSet::new();
+            let mut seen_warnings: HashSet<(PathBuf, Option<WarningCode>, String)> = HashSet::new();
             let mut stats = WorkloadStats::default();
             let mut pending_batch = Vec::with_capacity(64);
 
@@ -773,10 +798,42 @@ pub(crate) fn run_parallel_search(
                     }
                 }
 
-                for file in pending_batch.drain(..) {
+                for item in pending_batch.drain(..) {
                     if disp_cancel.load(Ordering::Acquire) {
                         break;
                     }
+                    let file = match item {
+                        DiscoveredItem::Target(t) => t,
+                        DiscoveredItem::Warning(w) => {
+                            let key = (w.path.clone(), w.code, w.message.clone());
+                            if !seen_warnings.insert(key) {
+                                continue;
+                            }
+                            let outcome = FileOutcome {
+                                events: vec![SearchEvent::Warning {
+                                    path: w.path,
+                                    archive_path: Vec::new(),
+                                    code: w.code,
+                                    message: w.message,
+                                }],
+                                matches: 0,
+                                warnings: 1,
+                                has_begin: false,
+                                compressed_members_skipped: 0,
+                            };
+                            if !send_outcome(
+                                &disp_out,
+                                outcome,
+                                &disp_cancel,
+                                queue_ref,
+                                budget_disp,
+                                spill_disp,
+                            ) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     let dedup_key = (
                         file.path.clone(),
                         file.member_path().map(<[String]>::to_vec),
@@ -796,6 +853,7 @@ pub(crate) fn run_parallel_search(
             }
 
             drop(disc_rx);
+            drop(disp_out);
             queue_ref.mark_discovery_done();
         });
 
@@ -1062,8 +1120,21 @@ pub(crate) fn run_parallel_search(
             }
             summary.total_matches += outcome.matches;
             summary.warnings += outcome.warnings;
+            summary.discovery.skipped_compressed_members += outcome.compressed_members_skipped;
             let mut stopped = false;
             for event in outcome.events {
+                match &event {
+                    SearchEvent::Begin { format, .. } => {
+                        summary.discovery.record_scanned(*format);
+                    }
+                    SearchEvent::End { stats, .. } => {
+                        summary.discovery.rows_scanned += stats.rows_scanned;
+                        if file_opts.scope.values && stats.columns_scanned == 0 {
+                            summary.discovery.files_without_text_columns += 1;
+                        }
+                    }
+                    _ => {}
+                }
                 if sink(event).is_break() {
                     cancel.store(true, Ordering::Release);
                     queue.notify_cancel();
@@ -1080,6 +1151,10 @@ pub(crate) fn run_parallel_search(
         // Explicitly drop receiver before scope joins workers so any blocked send() unblocks.
         drop(out_rx);
     });
+
+    if let Ok(guard) = walk_stats.lock() {
+        summary.discovery.merge_skips(&guard);
+    }
 
     Ok(summary)
 }

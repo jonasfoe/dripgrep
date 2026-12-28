@@ -1241,9 +1241,164 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
         vec!["--count", "--head", "."],
         vec!["-l", "--mcp"],
         vec!["--count", "--mcp"],
+        vec!["--stats", "--mcp"],
+        vec!["--stats", "--type-list"],
     ] {
         let out = Command::new(bin).args(&args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+    }
+}
+
+#[test]
+fn cli_stats_explicit_json_and_no_silent_drop_warnings() {
+    let bin = env!("CARGO_BIN_EXE_dripgrep");
+    let dir = tempdir().unwrap();
+
+    fs::write(dir.path().join("users.csv"), "id,city\n1,berlin\n").unwrap();
+    fs::write(
+        dir.path().join("items.json"),
+        r#"[{"id":20,"city":"berlin-json"}]"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("legacy.xls"), b"fake xls").unwrap();
+    fs::write(dir.path().join("notes.txt"), b"plain text").unwrap();
+
+    // 1. Human mode with --stats keeps stdout clean and writes Stats block to stderr
+    let stats_human = Command::new(bin)
+        .args(["-l", "--stats", "berlin"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(stats_human.status.success());
+    let stdout_str = String::from_utf8(stats_human.stdout).unwrap();
+    let stderr_str = String::from_utf8(stats_human.stderr).unwrap();
+    assert_eq!(stdout_str.lines().count(), 1);
+    assert!(stdout_str.contains("users.csv"));
+    assert!(stderr_str.contains("Stats:"));
+    assert!(stderr_str.contains("files scanned: 1 (csv: 1)"));
+    assert!(stderr_str.contains("1 json (-t json)"));
+    assert!(stderr_str.contains("1 unsupported (.xls: 1)"));
+
+    // 2. --json --stats emits trailing summary frame
+    let stats_json = Command::new(bin)
+        .args(["--json", "--stats", "berlin"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(stats_json.status.success());
+    let frames: Vec<Value> = String::from_utf8(stats_json.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let summary = frames.last().unwrap();
+    assert_eq!(summary["type"], "summary");
+    assert_eq!(summary["files_scanned"], 1);
+    assert_eq!(summary["matches"], 1);
+    assert_eq!(summary["scanned_by_format"]["csv"], 1);
+    assert_eq!(summary["skipped"]["opt_in_json"], 1);
+    assert_eq!(summary["skipped"]["unsupported"][".xls"], 1);
+
+    // 3. --catalog --stats and --head --stats emit summary frames without matches/rows_scanned
+    for flag in ["--catalog", "--head"] {
+        let out = Command::new(bin)
+            .args([flag, "--json", "--stats"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag} failed");
+        let last: Value = serde_json::from_str(
+            String::from_utf8(out.stdout).unwrap().lines().last().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last["type"], "summary");
+        assert!(last.get("matches").is_none());
+        assert!(last.get("rows_scanned").is_none());
+        assert_eq!(last["skipped"]["opt_in_json"], 1);
+    }
+
+    // 4. Explicit .json auto-enables in CLI search, --where, --catalog, --head
+    let json_path = dir.path().join("items.json");
+    let explicit_search = Command::new(bin)
+        .args(["--json", "berlin-json", json_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit_search.status.success());
+    assert!(String::from_utf8(explicit_search.stdout).unwrap().contains("items.json"));
+
+    let explicit_where = Command::new(bin)
+        .args(["--json", "--where", "id:20", json_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit_where.status.success());
+
+    let explicit_cat = Command::new(bin)
+        .args(["--json", "--catalog", json_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit_cat.status.success());
+
+    let explicit_head = Command::new(bin)
+        .args(["--json", "--head", json_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit_head.status.success());
+
+    // 5. Explicit unsupported file emits unsupported_format; explicit filtered file emits excluded_by_filter
+    let unsup_out = Command::new(bin)
+        .args(["--json", "anything", dir.path().join("notes.txt").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(unsup_out.status.code(), Some(1));
+    let unsup_ev: Value =
+        serde_json::from_str(String::from_utf8(unsup_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(unsup_ev["type"], "warning");
+    assert_eq!(unsup_ev["code"], "unsupported_format");
+
+    let filt_out = Command::new(bin)
+        .args([
+            "--json",
+            "--no-text",
+            "berlin",
+            dir.path().join("users.csv").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(filt_out.status.code(), Some(1));
+    let filt_ev: Value =
+        serde_json::from_str(String::from_utf8(filt_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(filt_ev["type"], "warning");
+    assert_eq!(filt_ev["code"], "excluded_by_filter");
+
+    // Explicit -T json overrides explicit .json auto-enable
+    let excl_json = Command::new(bin)
+        .args(["--json", "-T", "json", "berlin", json_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(excl_json.status.code(), Some(1));
+    let excl_ev: Value =
+        serde_json::from_str(String::from_utf8(excl_json.stdout).unwrap().trim()).unwrap();
+    assert_eq!(excl_ev["code"], "excluded_by_filter");
+
+    // 6. Permission denied warning on unreadable file (skipped if running as root)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("secret.db");
+        fs::write(&locked, b"SQLite format 3\0").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let can_still_read = std::fs::File::open(&locked).is_ok();
+        if !can_still_read {
+            let perm_out = Command::new(bin)
+                .args(["--json", "x", locked.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let perm_ev: Value =
+                serde_json::from_str(String::from_utf8(perm_out.stdout).unwrap().trim()).unwrap();
+            assert_eq!(perm_ev["type"], "warning");
+            assert_eq!(perm_ev["code"], "permission_denied");
+        }
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o644));
     }
 }
 

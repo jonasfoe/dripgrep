@@ -5,16 +5,19 @@
 //! opt in.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use ignore::{WalkBuilder, WalkState};
 
 use crate::error::DripError;
 use crate::format::container::normalize_archive_member;
-use crate::model::{ArchiveKind, Format};
+use crate::model::{
+    ArchiveKind, DiscoveryStats, Format, PathFormatProbe, WarningCode, probe_path_format,
+    unsupported_data_extension,
+};
 
 /// Options controlling recursive file discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,21 +162,461 @@ pub(crate) fn validate_virtual_paths(paths: &[PathBuf]) -> Result<(), DripError>
     Ok(())
 }
 
-fn accepted_target(path: &Path, opts: &WalkOptions, explicit_file: bool) -> Option<TargetKind> {
-    if let Some(fmt) = accepted_format(path, opts) {
-        return Some(TargetKind::Data(fmt));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WalkWarning {
+    pub path: PathBuf,
+    pub code: Option<WarningCode>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DiscoveredItem {
+    Target(DiscoveredTarget),
+    Warning(WalkWarning),
+}
+
+struct LocalStatsGuard {
+    shared: Arc<Mutex<DiscoveryStats>>,
+    local: DiscoveryStats,
+}
+
+impl LocalStatsGuard {
+    fn new(shared: Arc<Mutex<DiscoveryStats>>) -> Self {
+        Self {
+            shared,
+            local: DiscoveryStats::default(),
+        }
     }
-    if !opts.no_archives
-        && let Some(kind) = ArchiveKind::from_path(path)
-        && (!kind.is_compressed_container() || opts.search_zip || explicit_file)
-    {
-        return Some(TargetKind::Archive {
-            kind,
-            explicit_file,
-            member_path: None,
-        });
+}
+
+impl Drop for LocalStatsGuard {
+    fn drop(&mut self) {
+        if self.local.has_skips()
+            && let Ok(mut guard) = self.shared.lock()
+        {
+            guard.merge_skips(&self.local);
+        }
+    }
+}
+
+fn format_exclusion_reason(fmt: Format, opts: &WalkOptions) -> Option<String> {
+    if opts.exclude_types.contains(&fmt) {
+        return Some(format!(
+            "file excluded by -T/--type-not ({})",
+            fmt.id()
+        ));
+    }
+    if opts.no_text && fmt.is_text_format() {
+        return Some("text file excluded by --no-text".to_owned());
+    }
+    if !opts.include_types.is_empty() && !opts.include_types.contains(&fmt) {
+        let allowed: Vec<&str> = opts.include_types.iter().map(|f| f.id()).collect();
+        return Some(format!(
+            "file excluded by -t/--type filter (allowed: {})",
+            allowed.join(", ")
+        ));
     }
     None
+}
+
+fn io_error_warning(path: &Path, err: &std::io::Error) -> WalkWarning {
+    let code = match err.kind() {
+        ErrorKind::PermissionDenied => Some(WarningCode::PermissionDenied),
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => Some(WarningCode::Corrupt),
+        _ => None,
+    };
+    WalkWarning {
+        path: path.to_path_buf(),
+        code,
+        message: err.to_string(),
+    }
+}
+
+fn extract_ignore_error(err: &ignore::Error, fallback: &Path) -> (PathBuf, Option<WarningCode>, String) {
+    match err {
+        ignore::Error::WithPath { path, err: inner } => {
+            let (_, code, msg) = extract_ignore_error(inner, path);
+            (path.clone(), code, msg)
+        }
+        ignore::Error::WithDepth { err: inner, .. } => extract_ignore_error(inner, fallback),
+        ignore::Error::WithLineNumber { err: inner, .. } => extract_ignore_error(inner, fallback),
+        ignore::Error::Io(io_err) => {
+            let code = match io_err.kind() {
+                ErrorKind::PermissionDenied => Some(WarningCode::PermissionDenied),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof => Some(WarningCode::Corrupt),
+                _ => None,
+            };
+            (fallback.to_path_buf(), code, io_err.to_string())
+        }
+        ignore::Error::Partial(errs) => {
+            if let Some(first) = errs.first() {
+                extract_ignore_error(first, fallback)
+            } else {
+                (fallback.to_path_buf(), None, err.to_string())
+            }
+        }
+        other => (fallback.to_path_buf(), None, other.to_string()),
+    }
+}
+
+fn classify_target(
+    path: &Path,
+    opts: &WalkOptions,
+    explicit_file: bool,
+    size_bytes: u64,
+    stats: &mut DiscoveryStats,
+) -> Option<DiscoveredItem> {
+    if explicit_file {
+        match probe_path_format(path) {
+            PathFormatProbe::IoError(err) => {
+                return Some(DiscoveredItem::Warning(io_error_warning(path, &err)));
+            }
+            PathFormatProbe::Format(fmt) => {
+                if let Some(reason) = format_exclusion_reason(fmt, opts) {
+                    stats.skipped_by_filter += 1;
+                    return Some(DiscoveredItem::Warning(WalkWarning {
+                        path: path.to_path_buf(),
+                        code: Some(WarningCode::ExcludedByFilter),
+                        message: reason,
+                    }));
+                }
+                return Some(DiscoveredItem::Target(DiscoveredTarget {
+                    path: path.to_path_buf(),
+                    kind: TargetKind::Data(fmt),
+                    size_bytes,
+                }));
+            }
+            PathFormatProbe::NetCdf3 => {
+                stats.record_unsupported(".nc");
+                return Some(DiscoveredItem::Warning(WalkWarning {
+                    path: path.to_path_buf(),
+                    code: Some(WarningCode::UnsupportedFormat),
+                    message: "classic NetCDF-3 file is not supported (only NetCDF-4 / HDF5 .nc files are supported)".to_owned(),
+                }));
+            }
+            PathFormatProbe::UnrecognizedDb => {
+                stats.record_unsupported(".db");
+                return Some(DiscoveredItem::Warning(WalkWarning {
+                    path: path.to_path_buf(),
+                    code: Some(WarningCode::UnsupportedFormat),
+                    message: "unrecognized .db file (not SQLite or DuckDB)".to_owned(),
+                }));
+            }
+            PathFormatProbe::Unknown => {
+                if let Some(kind) = ArchiveKind::from_path(path) {
+                    if opts.no_archives {
+                        stats.skipped_by_filter += 1;
+                        return Some(DiscoveredItem::Warning(WalkWarning {
+                            path: path.to_path_buf(),
+                            code: Some(WarningCode::ExcludedByFilter),
+                            message: "archive skipped because archive traversal is disabled (--no-archives)".to_owned(),
+                        }));
+                    }
+                    return Some(DiscoveredItem::Target(DiscoveredTarget {
+                        path: path.to_path_buf(),
+                        kind: TargetKind::Archive {
+                            kind,
+                            explicit_file: true,
+                            member_path: None,
+                        },
+                        size_bytes,
+                    }));
+                }
+                if let Some(ext) = unsupported_data_extension(path) {
+                    stats.record_unsupported(ext);
+                }
+                return Some(DiscoveredItem::Warning(WalkWarning {
+                    path: path.to_path_buf(),
+                    code: Some(WarningCode::UnsupportedFormat),
+                    message: "unsupported file format (run --type-list to see supported formats)".to_owned(),
+                }));
+            }
+        }
+    }
+
+    // Directory walk: never warn on unrelated files or default-gated JSON.
+    match probe_path_format(path) {
+        PathFormatProbe::IoError(err) => {
+            Some(DiscoveredItem::Warning(io_error_warning(path, &err)))
+        }
+        PathFormatProbe::Format(fmt) => {
+            if format_exclusion_reason(fmt, opts).is_some() {
+                stats.skipped_by_filter += 1;
+                return None;
+            }
+            if opts.include_types.is_empty() && !fmt.default_enabled() {
+                stats.skipped_opt_in_json += 1;
+                return None;
+            }
+            Some(DiscoveredItem::Target(DiscoveredTarget {
+                path: path.to_path_buf(),
+                kind: TargetKind::Data(fmt),
+                size_bytes,
+            }))
+        }
+        PathFormatProbe::NetCdf3 => {
+            stats.record_unsupported(".nc");
+            None
+        }
+        PathFormatProbe::UnrecognizedDb => {
+            stats.record_unsupported(".db");
+            None
+        }
+        PathFormatProbe::Unknown => {
+            if let Some(kind) = ArchiveKind::from_path(path) {
+                if opts.no_archives {
+                    stats.skipped_by_filter += 1;
+                    return None;
+                }
+                if kind.is_compressed_container() && !opts.search_zip {
+                    stats.skipped_compressed_archives += 1;
+                    return Some(DiscoveredItem::Warning(WalkWarning {
+                        path: path.to_path_buf(),
+                        code: Some(WarningCode::CompressedArchiveSkipped),
+                        message: "compressed archive skipped; pass -z to search compressed archives".to_owned(),
+                    }));
+                }
+                return Some(DiscoveredItem::Target(DiscoveredTarget {
+                    path: path.to_path_buf(),
+                    kind: TargetKind::Archive {
+                        kind,
+                        explicit_file: false,
+                        member_path: None,
+                    },
+                    size_bytes,
+                }));
+            }
+            if let Some(ext) = unsupported_data_extension(path) {
+                stats.record_unsupported(ext);
+            }
+            None
+        }
+    }
+}
+
+/// Discover all supported data files, archive containers, and walk warnings under `paths`
+/// in deterministic order, populating skip counters in `stats`.
+pub(crate) fn discover_items_with_stats(
+    paths: &[PathBuf],
+    opts: &WalkOptions,
+    stats: &mut DiscoveryStats,
+) -> Vec<DiscoveredItem> {
+    let mut targets = Vec::new();
+    let mut warnings = Vec::new();
+
+    for root in paths {
+        if root.is_file() {
+            let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+            match classify_target(root, opts, true, size_bytes, stats) {
+                Some(DiscoveredItem::Target(t)) => targets.push(t),
+                Some(DiscoveredItem::Warning(w)) => warnings.push(w),
+                None => {}
+            }
+            continue;
+        }
+        match resolve_virtual_archive_path(root) {
+            ResolvedVirtualPath::ArchiveMember {
+                outer_path,
+                kind,
+                member_path,
+            } => {
+                if opts.no_archives {
+                    stats.skipped_by_filter += 1;
+                    warnings.push(WalkWarning {
+                        path: root.clone(),
+                        code: Some(WarningCode::ExcludedByFilter),
+                        message: "archive member skipped because archive traversal is disabled (--no-archives)".to_owned(),
+                    });
+                } else {
+                    let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
+                    targets.push(DiscoveredTarget {
+                        path: outer_path,
+                        kind: TargetKind::Archive {
+                            kind,
+                            explicit_file: true,
+                            member_path: Some(member_path),
+                        },
+                        size_bytes,
+                    });
+                }
+                continue;
+            }
+            ResolvedVirtualPath::InvalidMember { .. } => continue,
+            ResolvedVirtualPath::NotVirtual => {}
+        }
+
+        let mut builder = WalkBuilder::new(root);
+        configure_walk_builder(&mut builder, opts);
+
+        for result in builder.build() {
+            match result {
+                Ok(entry) => {
+                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        match classify_target(entry.path(), opts, false, size_bytes, stats) {
+                            Some(DiscoveredItem::Target(t)) => targets.push(t),
+                            Some(DiscoveredItem::Warning(w)) => warnings.push(w),
+                            None => {}
+                        }
+                    }
+                }
+                Err(err) => {
+                    let (path, code, message) = extract_ignore_error(&err, root);
+                    warnings.push(WalkWarning {
+                        path,
+                        code,
+                        message,
+                    });
+                }
+            }
+        }
+    }
+
+    targets.sort_by(|a, b| a.dedup_key().cmp(&b.dedup_key()));
+    targets.dedup_by(|a, b| a.dedup_key() == b.dedup_key());
+    warnings.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    warnings.dedup();
+
+    let mut out = Vec::with_capacity(targets.len() + warnings.len());
+    out.extend(targets.into_iter().map(DiscoveredItem::Target));
+    out.extend(warnings.into_iter().map(DiscoveredItem::Warning));
+    out
+}
+
+/// Stream supported data files, archive containers, and walk warnings under `paths`,
+/// merging skip counters into `stats` as each walker thread finishes.
+pub(crate) fn discover_items_streaming_with_stats(
+    paths: &[PathBuf],
+    opts: &WalkOptions,
+    walk_threads: usize,
+    cancel: &Arc<AtomicBool>,
+    tx: mpsc::SyncSender<DiscoveredItem>,
+    stats: Arc<Mutex<DiscoveryStats>>,
+) {
+    if paths.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut dirs = Vec::new();
+    {
+        let mut root_stats = LocalStatsGuard::new(Arc::clone(&stats));
+        for root in paths {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if root.is_file() {
+                let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+                if let Some(item) = classify_target(root, opts, true, size_bytes, &mut root_stats.local)
+                    && tx.send(item).is_err()
+                {
+                    return;
+                }
+            } else {
+                match resolve_virtual_archive_path(root) {
+                    ResolvedVirtualPath::ArchiveMember {
+                        outer_path,
+                        kind,
+                        member_path,
+                    } => {
+                        if opts.no_archives {
+                            root_stats.local.skipped_by_filter += 1;
+                            if tx
+                                .send(DiscoveredItem::Warning(WalkWarning {
+                                    path: root.clone(),
+                                    code: Some(WarningCode::ExcludedByFilter),
+                                    message: "archive member skipped because archive traversal is disabled (--no-archives)".to_owned(),
+                                }))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        } else {
+                            let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
+                            if tx
+                                .send(DiscoveredItem::Target(DiscoveredTarget {
+                                    path: outer_path,
+                                    kind: TargetKind::Archive {
+                                        kind,
+                                        explicit_file: true,
+                                        member_path: Some(member_path),
+                                    },
+                                    size_bytes,
+                                }))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    ResolvedVirtualPath::InvalidMember { .. } => {}
+                    ResolvedVirtualPath::NotVirtual => {
+                        dirs.push(root);
+                    }
+                }
+            }
+        }
+    }
+
+    if dirs.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut builder = WalkBuilder::new(dirs[0]);
+    for dir in &dirs[1..] {
+        builder.add(dir);
+    }
+    configure_walk_builder(&mut builder, opts);
+    builder.threads(walk_threads.clamp(1, 4));
+    let opts = opts.clone();
+    let fallback_root = dirs[0].clone();
+
+    builder.build_parallel().run(|| {
+        let tx = tx.clone();
+        let cancel = Arc::clone(cancel);
+        let opts = opts.clone();
+        let fallback_root = fallback_root.clone();
+        let mut local_stats = LocalStatsGuard::new(Arc::clone(&stats));
+        Box::new(move |result| {
+            if cancel.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            match result {
+                Ok(entry) => {
+                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        if let Some(item) = classify_target(
+                            entry.path(),
+                            &opts,
+                            false,
+                            size_bytes,
+                            &mut local_stats.local,
+                        ) && tx.send(item).is_err()
+                        {
+                            return WalkState::Quit;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let (path, code, message) = extract_ignore_error(&err, &fallback_root);
+                    if tx
+                        .send(DiscoveredItem::Warning(WalkWarning {
+                            path,
+                            code,
+                            message,
+                        }))
+                        .is_err()
+                    {
+                        return WalkState::Quit;
+                    }
+                }
+            }
+            WalkState::Continue
+        })
+    });
 }
 
 /// A discovered structured data file with format and size metadata.
@@ -292,175 +735,6 @@ pub fn discover_files_streaming(
                     .send(DiscoveredFile {
                         path: entry.into_path(),
                         format,
-                        size_bytes,
-                    })
-                    .is_err()
-                {
-                    return WalkState::Quit;
-                }
-            }
-            WalkState::Continue
-        })
-    });
-}
-
-/// Discover all supported data files and archive containers under `paths` in deterministic order.
-pub(crate) fn discover_targets(paths: &[PathBuf], opts: &WalkOptions) -> Vec<DiscoveredTarget> {
-    let mut results = Vec::new();
-
-    for root in paths {
-        if root.is_file() {
-            if let Some(kind) = accepted_target(root, opts, true) {
-                let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
-                results.push(DiscoveredTarget {
-                    path: root.clone(),
-                    kind,
-                    size_bytes,
-                });
-            }
-            continue;
-        }
-        match resolve_virtual_archive_path(root) {
-            ResolvedVirtualPath::ArchiveMember {
-                outer_path,
-                kind,
-                member_path,
-            } => {
-                if !opts.no_archives {
-                    let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
-                    results.push(DiscoveredTarget {
-                        path: outer_path,
-                        kind: TargetKind::Archive {
-                            kind,
-                            explicit_file: true,
-                            member_path: Some(member_path),
-                        },
-                        size_bytes,
-                    });
-                }
-                continue;
-            }
-            ResolvedVirtualPath::InvalidMember { .. } => continue,
-            ResolvedVirtualPath::NotVirtual => {}
-        }
-
-        let mut builder = WalkBuilder::new(root);
-        configure_walk_builder(&mut builder, opts);
-
-        for entry in builder.build().flatten() {
-            if entry.file_type().is_some_and(|ft| ft.is_file())
-                && let Some(kind) = accepted_target(entry.path(), opts, false)
-            {
-                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                results.push(DiscoveredTarget {
-                    path: entry.into_path(),
-                    kind,
-                    size_bytes,
-                });
-            }
-        }
-    }
-
-    results.sort_by(|a, b| a.dedup_key().cmp(&b.dedup_key()));
-    results.dedup_by(|a, b| a.dedup_key() == b.dedup_key());
-    results
-}
-
-/// Stream supported data files and archive containers discovered under `paths`.
-pub(crate) fn discover_targets_streaming(
-    paths: &[PathBuf],
-    opts: &WalkOptions,
-    walk_threads: usize,
-    cancel: &Arc<AtomicBool>,
-    tx: mpsc::SyncSender<DiscoveredTarget>,
-) {
-    if paths.is_empty() || cancel.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let mut dirs = Vec::new();
-    for root in paths {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        if root.is_file() {
-            if let Some(kind) = accepted_target(root, opts, true) {
-                let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
-                if tx
-                    .send(DiscoveredTarget {
-                        path: root.clone(),
-                        kind,
-                        size_bytes,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        } else {
-            match resolve_virtual_archive_path(root) {
-                ResolvedVirtualPath::ArchiveMember {
-                    outer_path,
-                    kind,
-                    member_path,
-                } => {
-                    if !opts.no_archives {
-                        let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
-                        if tx
-                            .send(DiscoveredTarget {
-                                path: outer_path,
-                                kind: TargetKind::Archive {
-                                    kind,
-                                    explicit_file: true,
-                                    member_path: Some(member_path),
-                                },
-                                size_bytes,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                ResolvedVirtualPath::InvalidMember { .. } => {}
-                ResolvedVirtualPath::NotVirtual => {
-                    dirs.push(root);
-                }
-            }
-        }
-    }
-
-    if dirs.is_empty() || cancel.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let mut builder = WalkBuilder::new(dirs[0]);
-    for dir in &dirs[1..] {
-        builder.add(dir);
-    }
-    configure_walk_builder(&mut builder, opts);
-    builder.threads(walk_threads.clamp(1, 4));
-    let opts = opts.clone();
-
-    builder.build_parallel().run(|| {
-        let tx = tx.clone();
-        let cancel = Arc::clone(cancel);
-        let opts = opts.clone();
-        Box::new(move |result| {
-            if cancel.load(Ordering::Relaxed) {
-                return WalkState::Quit;
-            }
-            let Ok(entry) = result else {
-                return WalkState::Continue;
-            };
-            if entry.file_type().is_some_and(|ft| ft.is_file())
-                && let Some(kind) = accepted_target(entry.path(), &opts, false)
-            {
-                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if tx
-                    .send(DiscoveredTarget {
-                        path: entry.into_path(),
-                        kind,
                         size_bytes,
                     })
                     .is_err()

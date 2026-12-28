@@ -19,7 +19,9 @@ use crate::head::{DEFAULT_HEAD_ROWS, HeadConfig, HeadPrinter, head_paths_cancell
 use crate::matcher::MatcherOptions;
 use crate::mcp::{McpRootPolicy, run_stdio_server_with_policy};
 use crate::model::Format;
-use crate::output::{OutputFormat, PrintMode, Printer};
+use crate::output::{
+    OutputFormat, PrintMode, Printer, StatsReport, write_stats_human, write_stats_json,
+};
 use crate::search_paths_cancellable;
 use crate::walk::WalkOptions;
 
@@ -185,6 +187,14 @@ pub struct Cli {
         conflicts_with_all = ["files_with_matches", "catalog", "head", "mcp", "type_list"]
     )]
     pub count: bool,
+
+    /// Print scan and skip coverage statistics (to stderr in human mode, or as a final summary frame with --json).
+    #[arg(
+        long = "stats",
+        help_heading = "Output",
+        conflicts_with_all = ["mcp", "type_list"]
+    )]
+    pub stats: bool,
 
     /// Print file paths above grouped matches (default when stdout is a terminal).
     #[arg(long, help_heading = "Output", overrides_with = "no_heading")]
@@ -495,7 +505,8 @@ pub fn run() -> ExitCode {
         eprintln!("dripgrep: --catalog only supports --scope schema, tables, or all");
         return ExitCode::from(2);
     }
-    let output_format = if cli.json {
+    let is_json = cli.json;
+    let output_format = if is_json {
         OutputFormat::Json
     } else {
         OutputFormat::Human
@@ -513,6 +524,7 @@ pub fn run() -> ExitCode {
     let color_err = !cli.json && resolve_color(cli.color, stderr.is_terminal());
     let is_catalog = cli.catalog;
     let is_head = cli.head;
+    let show_stats = cli.stats;
     let print_mode = if cli.files_with_matches {
         PrintMode::FilesWithMatches
     } else if cli.count {
@@ -559,6 +571,26 @@ pub fn run() -> ExitCode {
 
         return match res {
             Ok(summary) => {
+                if show_stats {
+                    let report = StatsReport {
+                        files_scanned: summary.discovery.total_scanned(),
+                        matches: None,
+                        rows_scanned: None,
+                        warnings: summary.warnings,
+                        discovery: &summary.discovery,
+                    };
+                    let stats_res = if is_json {
+                        write_stats_json(&mut io::stdout().lock(), &report)
+                    } else {
+                        write_stats_human(&mut io::stderr().lock(), &report, color_err)
+                    };
+                    if let Err(err) = stats_res
+                        && err.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        eprintln!("dripgrep: write error: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
                 if summary.files_sampled > 0 {
                     ExitCode::SUCCESS
                 } else {
@@ -617,6 +649,26 @@ pub fn run() -> ExitCode {
 
         return match res {
             Ok(summary) => {
+                if show_stats {
+                    let report = StatsReport {
+                        files_scanned: summary.discovery.total_scanned(),
+                        matches: None,
+                        rows_scanned: None,
+                        warnings: summary.warnings,
+                        discovery: &summary.discovery,
+                    };
+                    let stats_res = if is_json {
+                        write_stats_json(&mut io::stdout().lock(), &report)
+                    } else {
+                        write_stats_human(&mut io::stderr().lock(), &report, color_err)
+                    };
+                    if let Err(err) = stats_res
+                        && err.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        eprintln!("dripgrep: write error: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
                 if summary.files_cataloged > 0 {
                     ExitCode::SUCCESS
                 } else {
@@ -661,6 +713,26 @@ pub fn run() -> ExitCode {
 
     match res {
         Ok(summary) => {
+            if show_stats {
+                let report = StatsReport {
+                    files_scanned: summary.discovery.total_scanned(),
+                    matches: Some(summary.total_matches),
+                    rows_scanned: Some(summary.discovery.rows_scanned),
+                    warnings: summary.warnings,
+                    discovery: &summary.discovery,
+                };
+                let stats_res = if is_json {
+                    write_stats_json(&mut io::stdout().lock(), &report)
+                } else {
+                    write_stats_human(&mut io::stderr().lock(), &report, color_err)
+                };
+                if let Err(err) = stats_res
+                    && err.kind() != io::ErrorKind::BrokenPipe
+                {
+                    eprintln!("dripgrep: write error: {err}");
+                    return ExitCode::from(2);
+                }
+            }
             if summary.total_matches > 0 {
                 ExitCode::SUCCESS
             } else {

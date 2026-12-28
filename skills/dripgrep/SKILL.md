@@ -75,8 +75,9 @@ dripgrep --where "user_id*:10042" --where "status:failed" ./data
 ## Important Defaults & Flags
 
 - **`.gitignore` is NOT respected by default** (since datasets are often gitignored). Pass `--respect-gitignore` to opt in.
-- **Plain `.json` is skipped by default** (`.jsonl`/`.ndjson` are enabled). Pass `-t json` to include `.json`.
+- **Plain `.json` is skipped in directory walks by default** (`.jsonl`/`.ndjson` are enabled). Passing an explicit `.json` file path auto-enables it; pass `-t json` to include `.json` in directory walks.
 - **Format & table filters:** `-t <type>` / `-T <type>` (see `dripgrep --type-list`), `--table <GLOB>` (case-insensitive table/sheet/group filter across all modes; skips unnamed flat files), or `--no-text` to skip CSV/TSV/JSONL/JSON and search binary formats only.
+- **Scan coverage (`--stats`):** Pass `--stats` to print scanned format counts and skipped counts (`.json`, compressed archives, filtered files, and unsupported data formats like `.xls`/`.orc`) to `stderr` (or as a trailing `type: "summary"` frame with `--json`). Supported files that fail to read emit warnings, and explicit unsupported/excluded file paths always warn.
 - **Archives:** Uncompressed `.tar`, `Stored` `.zip`, `.mzpeak`, `.tacozip`, and `.gz`/`.zst` streams are searched by default. Pass `-z` to search compressed/encrypted archives (`.zip`, `.tar.gz`, `.tar.zst`, `.tar.bz2`, `.tar.xz`, `.7z`), pass a virtual `archive!/member` (or `outer!/inner!/member`) path directly to target one member without scanning siblings or passing `-z`, or pass `--no-archives` to skip all containers.
 - **Non-text values:** Regex/literal searches scan UTF-8 string columns by default. Pass `--all-types` to include numbers, booleans, dates, and scalar `VARIANT`; pass `--binary-as-utf8` to scan raw binary/BLOB columns as strict UTF-8.
 - **Output & exit codes:** Piped output defaults to compact `--no-heading` (`path:...` per line). Use `-l` / `--files-with-matches` for matching paths only, `--count` for `<path>:<count>` summaries (`-c` stays `--column`), or `--json` for streaming NDJSON. Exit codes: `0` = matches/files found, `1` = no matches, `2` = error.

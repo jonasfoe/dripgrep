@@ -207,9 +207,19 @@ fn archive_compressed_zip_tar_gz_tar_zst_and_single_file_zst() {
         fs::write(&tar_zst_path, zst.finish().unwrap()).unwrap();
     }
 
-    // Default directory scan: scans .csv.zst + .jsonl.zst, skips compressed archives, warns CompressedArchiveSkipped on compressed.zip
-    let default_cfg = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
-    let default_evs = collect_events(&default_cfg);
+    // Default directory scan: scans .csv.zst + .jsonl.zst, skips compressed archives, warns CompressedArchiveSkipped on compressed.zip AND top-level .tar.gz/.tar.zst
+    let mut default_cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
+    default_cfg_seq.threads = 1;
+    let mut default_evs = Vec::new();
+    let default_sum_seq = search_paths(&default_cfg_seq, &mut |ev| default_evs.push(ev)).unwrap();
+    let mut default_cfg_par = default_cfg_seq.clone();
+    default_cfg_par.threads = 4;
+    let mut default_evs_par = Vec::new();
+    let default_sum_par = search_paths(&default_cfg_par, &mut |ev| default_evs_par.push(ev)).unwrap();
+    assert_eq!(default_sum_seq.discovery, default_sum_par.discovery);
+    assert_eq!(default_sum_seq.discovery.skipped_compressed_archives, 2);
+    assert_eq!(default_sum_seq.discovery.skipped_compressed_members, 1);
+
     assert!(default_evs.iter().any(|ev| matches!(
         ev,
         SearchEvent::Begin { path, format: Format::Csv, .. } if path == &csv_zst_path
@@ -218,14 +228,19 @@ fn archive_compressed_zip_tar_gz_tar_zst_and_single_file_zst() {
         ev,
         SearchEvent::Begin { path, format: Format::Jsonl, .. } if path == &jsonl_zst_path
     )));
-    assert!(default_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Warning {
-            path,
-            code: Some(WarningCode::CompressedArchiveSkipped),
-            ..
-        } if path == &compressed_zip
-    )));
+    for expected_warn in [&compressed_zip, &tar_gz_path, &tar_zst_path] {
+        assert!(
+            default_evs.iter().any(|ev| matches!(
+                ev,
+                SearchEvent::Warning {
+                    path,
+                    code: Some(WarningCode::CompressedArchiveSkipped),
+                    ..
+                } if path == expected_warn
+            )),
+            "missing CompressedArchiveSkipped warning for {expected_warn:?}: {default_evs:?}"
+        );
+    }
     assert!(!default_evs.iter().any(|ev| matches!(
         ev,
         SearchEvent::Begin { path, .. } if path == &tar_gz_path || path == &tar_zst_path || path == &compressed_zip
@@ -687,11 +702,19 @@ fn archive_tar_bz2_and_tar_xz_with_z_and_explicit() {
             if archive_path == &vec!["data/store.sqlite".to_owned()]
     )));
 
-    // 5. --no-archives skips even explicit compressed archive arguments
+    // 5. --no-archives skips even explicit compressed archive arguments (and warns ExcludedByFilter)
     let mut no_arch_cfg = SearchConfig::new("berlin", vec![p_tar_bz2.clone()]);
     no_arch_cfg.walk.no_archives = true;
     let no_arch_evs = collect_events(&no_arch_cfg);
-    assert!(no_arch_evs.is_empty(), "expected no events with --no-archives: {no_arch_evs:?}");
+    assert_eq!(no_arch_evs.len(), 1, "expected single ExcludedByFilter warning: {no_arch_evs:?}");
+    assert!(matches!(
+        &no_arch_evs[0],
+        SearchEvent::Warning {
+            path,
+            code: Some(WarningCode::ExcludedByFilter),
+            ..
+        } if path == &p_tar_bz2
+    ));
 }
 
 #[test]

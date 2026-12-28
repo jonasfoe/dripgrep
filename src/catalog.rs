@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::SearchConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
-use crate::model::{Format, MatchKind, SearchEvent, WarningCode, format_event_path};
+use crate::model::{DiscoveryStats, Format, MatchKind, SearchEvent, WarningCode, format_event_path};
 use crate::output::{
     ANSI_PATH, ANSI_RESET, ANSI_TABLE, ANSI_TAG, ANSI_WARN, OutputFormat,
     format_column_path, write_styled, write_type_parens,
@@ -68,10 +68,11 @@ pub enum CatalogEvent {
 }
 
 /// Aggregate summary returned by [`catalog_paths_cancellable`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogSummary {
     pub files_cataloged: u64,
     pub warnings: u64,
+    pub discovery: DiscoveryStats,
 }
 
 struct PendingCatalog {
@@ -161,7 +162,7 @@ pub fn catalog_paths_cancellable(
     let mut summary = CatalogSummary::default();
     let mut pending: Option<PendingCatalog> = None;
 
-    search_paths_internal(&inner, true, cancel, &mut |event| match event {
+    let inner_summary = search_paths_internal(&inner, true, cancel, &mut |event| match event {
         SearchEvent::Begin {
             path,
             archive_path,
@@ -268,6 +269,7 @@ pub fn catalog_paths_cancellable(
         }
     })?;
 
+    summary.discovery = inner_summary.discovery;
     Ok(summary)
 }
 

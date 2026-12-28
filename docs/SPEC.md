@@ -30,11 +30,18 @@ If opening or parsing a file fails fatally, `begin` is followed directly by a `w
 | --- | --- |
 | `"depth_truncated"` | Nested fields exceeded the default `--max-field-depth` (`64`) safety cap |
 | `"locked"` | Database file is locked or busy (e.g., open writer lock on `.duckdb` / `.sqlite`) |
+| `"permission_denied"` | File or directory could not be read due to insufficient permissions |
+| `"unsupported_format"` | Explicitly targeted file has an unsupported format or unrecognized header (e.g. classic NetCDF-3 `.nc`, unrecognized `.db`) |
+| `"excluded_by_filter"` | Explicitly targeted file or archive was excluded by active filter flags (`--no-text`, `-t`/`-T`, `--no-archives`) |
 | `"corrupt"` | File or archive is unreadable, truncated, or corrupt |
 | `"encrypted"` | File or archive is encrypted and requires a password (or supplied passwords failed) |
-| `"compressed_archive_skipped"` | Archive contained supported compressed data members skipped in default uncompressed mode |
+| `"compressed_archive_skipped"` | Top-level compressed archive or compressed archive member skipped in default uncompressed mode (without `-z`) |
 | `"member_too_large"` | Archive member exceeded the configured member-size safety cap (`--max-archive-member-size`) |
 | `"archive_depth_exceeded"` | Nested archive exceeded the configured archive recursion depth cap (`--max-archive-depth`) |
+
+### Opt-In `--stats` Summary Frame
+When `--stats` is passed, human mode writes a scan/skip coverage block (`files scanned`, `rows scanned`, `matches`, `warnings`, `skipped`) to `stderr` while keeping `stdout` clean for pipes. With `--json --stats`, a trailing NDJSON summary frame is emitted on `stdout`:
+`{"type":"summary","files_scanned":N,"matches":M,"rows_scanned":R,"warnings":W,"scanned_by_format":{...},"skipped":{"opt_in_json":N,"compressed_archives":N,"compressed_members":N,"filtered":N,"unsupported":{...}}}` (`matches` and `rows_scanned` are omitted for `--catalog` and `--head`; `unsupported` tracks unambiguous tabular/scientific data extensions such as `.xls`, `.xlsb`, `.ods`, `.orc`, `.avro`, `.vortex`, `.rds`, `.rdata`, `.sav`, `.dta`, `.sas7bdat`, `.mat`, classic NetCDF-3 `.nc`, and unrecognized `.db`).
 
 ---
 
@@ -143,7 +150,7 @@ Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({ty
 | `xlsx` | `"sheet"` (`object_type: "sheet"`) | No (flat sheet cells) | No | Pure-Rust `calamine` |
 | `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` and `.zst` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
 | `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` and `.zst` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
-| `json` | `null` | Yes (`Object`, `Array`) | No | Off by default (`-t json`); supports `.gz` and `.zst` streams; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
+| `json` | `null` | Yes (`Object`, `Array`) | No | Off in directory walks by default (`-t json`); auto-enabled when passed as an explicit file path (unless excluded by `-T`/`--no-text`); supports `.gz` and `.zst` streams; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
 | `hdf5` | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`, `"dataset"`) | No (AnnData/MuData DataFrames, Compound & 1D datasets) | HDF5 attributes (`--metadata-only`) | Pure-Rust reader (`.h5`, `.hdf5`, `.h5ad`, `.h5mu`, `.loom`, NetCDF-4 `.nc`); handles Deflate/LZF chunks and AnnData categorical columns; dense 2D+ matrices skipped by default unless `--all-types` |
 
 *Note:* Future hierarchical formats (e.g., `zarr`) are reserved under the same normalized POSIX `/` `table` convention per §5. `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only.
