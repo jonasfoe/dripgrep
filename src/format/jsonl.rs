@@ -1,7 +1,7 @@
 //! Streaming JSONL / NDJSON and JSON (plain, `.gz`, and `.zst`) search adapter.
 
 use std::collections::HashSet;
-use std::io::BufRead;
+use std::io::{self, BufRead, Cursor, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,7 +13,31 @@ use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
 use crate::text::{format_full_column_path, join_field_path};
 
+const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 const SCHEMA_ONLY_SAMPLE_LINES: u64 = 1000;
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
+fn skip_optional_utf8_bom<R: Read>(mut reader: R) -> io::Result<impl Read> {
+    let mut prefix = [0u8; 3];
+    let mut read = 0usize;
+    while read < prefix.len() {
+        match reader.read(&mut prefix[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let replay = if read == 3 && &prefix == UTF8_BOM {
+        Vec::new()
+    } else {
+        prefix[..read].to_vec()
+    };
+    Ok(Cursor::new(replay).chain(reader))
+}
 
 fn json_type_label(val: &Value) -> &'static str {
     match val {
@@ -96,6 +120,7 @@ pub(crate) fn search_jsonl_reader<R: BufRead>(
 
     let mut line_buf = Vec::with_capacity(4096);
     let mut row_idx = 0u64;
+    let mut is_first_line = true;
     let mut seen_schema_paths: HashSet<String> = HashSet::new();
     let mut seen_top_cols: HashSet<String> = HashSet::new();
 
@@ -117,7 +142,13 @@ pub(crate) fn search_jsonl_reader<R: BufRead>(
         if bytes_read == 0 {
             break;
         }
-        let trimmed = trim_ascii_whitespace(&line_buf);
+        let slice = if is_first_line {
+            is_first_line = false;
+            strip_utf8_bom(&line_buf)
+        } else {
+            &line_buf
+        };
+        let trimmed = trim_ascii_whitespace(slice);
         if trimmed.is_empty() {
             continue;
         }
@@ -224,6 +255,7 @@ pub(crate) fn search_json_reader<R: BufRead>(
         return Ok(stats);
     }
 
+    let reader = skip_optional_utf8_bom(reader)?;
     let root: Value = serde_json::from_reader(reader)?;
     let mut seen_schema_paths: HashSet<String> = HashSet::new();
     let mut seen_top_cols: HashSet<String> = HashSet::new();
@@ -931,6 +963,7 @@ pub(crate) fn head_jsonl_reader<R: BufRead>(
     let mut records = Vec::with_capacity(sample_target.min(64));
     let mut has_more_rows = false;
     let mut line_buf = Vec::with_capacity(4096);
+    let mut is_first_line = true;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -941,7 +974,13 @@ pub(crate) fn head_jsonl_reader<R: BufRead>(
         if bytes_read == 0 {
             break;
         }
-        let trimmed = trim_ascii_whitespace(&line_buf);
+        let slice = if is_first_line {
+            is_first_line = false;
+            strip_utf8_bom(&line_buf)
+        } else {
+            &line_buf
+        };
+        let trimmed = trim_ascii_whitespace(slice);
         if trimmed.is_empty() {
             continue;
         }
@@ -984,6 +1023,7 @@ pub(crate) fn head_json_reader<R: BufRead>(
         return Ok(Vec::new());
     }
 
+    let reader = skip_optional_utf8_bom(reader)?;
     let root: Value = serde_json::from_reader(reader)?;
     let (records, total_rows, has_more_rows) = match root {
         Value::Array(items) => {

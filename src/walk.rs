@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 
 use crate::error::DripError;
@@ -23,13 +24,78 @@ use crate::model::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalkOptions {
     pub respect_gitignore: bool,
+    pub hidden: bool,
     pub follow_links: bool,
     pub max_depth: Option<usize>,
+    pub globs: Vec<String>,
+    pub iglobs: Vec<String>,
     pub no_text: bool,
     pub search_zip: bool,
     pub no_archives: bool,
     pub include_types: Vec<Format>,
     pub exclude_types: Vec<Format>,
+}
+
+fn build_overrides(root: &Path, opts: &WalkOptions) -> Result<Option<Override>, DripError> {
+    if opts.globs.is_empty() && opts.iglobs.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = OverrideBuilder::new(root);
+    if !opts.globs.is_empty() {
+        builder
+            .case_insensitive(false)
+            .map_err(|e| DripError::InvalidArgument(format!("invalid glob option: {e}")))?;
+        for glob in &opts.globs {
+            builder
+                .add(glob)
+                .map_err(|e| DripError::InvalidArgument(format!("invalid glob '{glob}': {e}")))?;
+        }
+    }
+    if !opts.iglobs.is_empty() {
+        builder
+            .case_insensitive(true)
+            .map_err(|e| DripError::InvalidArgument(format!("invalid iglob option: {e}")))?;
+        for glob in &opts.iglobs {
+            builder
+                .add(glob)
+                .map_err(|e| DripError::InvalidArgument(format!("invalid iglob '{glob}': {e}")))?;
+        }
+    }
+    let overrides = builder
+        .build()
+        .map_err(|e| DripError::InvalidArgument(format!("invalid glob pattern: {e}")))?;
+    Ok(Some(overrides))
+}
+
+/// Validate `-g` / `--iglob` patterns upfront so malformed globs fail before traversal begins.
+pub(crate) fn validate_walk_options(opts: &WalkOptions) -> Result<(), DripError> {
+    let _ = build_overrides(Path::new("."), opts)?;
+    Ok(())
+}
+
+/// Validate that explicit CLI paths exist (or resolve to valid virtual `archive!/member` paths).
+pub(crate) fn validate_explicit_paths(paths: &[PathBuf]) -> Result<(), DripError> {
+    for path in paths {
+        if path.exists() {
+            continue;
+        }
+        match resolve_virtual_archive_path(path) {
+            ResolvedVirtualPath::ArchiveMember { .. } => continue,
+            ResolvedVirtualPath::InvalidMember { raw_path, .. } => {
+                return Err(DripError::InvalidArgument(format!(
+                    "invalid archive member path in '{raw_path}' (empty segment or '..' traversal is not allowed)"
+                )));
+            }
+            ResolvedVirtualPath::NotVirtual => {
+                let err = fs::metadata(path).expect_err("non-existent path metadata must fail");
+                return Err(DripError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", path.display()),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn accepted_format(path: &Path, opts: &WalkOptions) -> Option<Format> {
@@ -446,7 +512,7 @@ pub(crate) fn discover_items_with_stats(
         }
 
         let mut builder = WalkBuilder::new(root);
-        configure_walk_builder(&mut builder, opts);
+        configure_walk_builder(&mut builder, root, opts);
 
         for result in builder.build() {
             match result {
@@ -565,58 +631,70 @@ pub(crate) fn discover_items_streaming_with_stats(
         return;
     }
 
-    let mut builder = WalkBuilder::new(dirs[0]);
-    for dir in &dirs[1..] {
-        builder.add(dir);
-    }
-    configure_walk_builder(&mut builder, opts);
-    builder.threads(walk_threads.clamp(1, 4));
-    let opts = opts.clone();
-    let fallback_root = dirs[0].clone();
+    let has_globs = !opts.globs.is_empty() || !opts.iglobs.is_empty();
+    let dir_groups: Vec<Vec<&PathBuf>> = if has_globs && dirs.len() > 1 {
+        dirs.into_iter().map(|d| vec![d]).collect()
+    } else {
+        vec![dirs]
+    };
 
-    builder.build_parallel().run(|| {
-        let tx = tx.clone();
-        let cancel = Arc::clone(cancel);
+    for group in dir_groups {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut builder = WalkBuilder::new(group[0]);
+        for dir in &group[1..] {
+            builder.add(dir);
+        }
+        configure_walk_builder(&mut builder, group[0], opts);
+        builder.threads(walk_threads.clamp(1, 4));
         let opts = opts.clone();
-        let fallback_root = fallback_root.clone();
-        let mut local_stats = LocalStatsGuard::new(Arc::clone(&stats));
-        Box::new(move |result| {
-            if cancel.load(Ordering::Relaxed) {
-                return WalkState::Quit;
-            }
-            match result {
-                Ok(entry) => {
-                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        if let Some(item) = classify_target(
-                            entry.path(),
-                            &opts,
-                            false,
-                            size_bytes,
-                            &mut local_stats.local,
-                        ) && tx.send(item).is_err()
+        let fallback_root = group[0].clone();
+
+        builder.build_parallel().run(|| {
+            let tx = tx.clone();
+            let cancel = Arc::clone(cancel);
+            let opts = opts.clone();
+            let fallback_root = fallback_root.clone();
+            let mut local_stats = LocalStatsGuard::new(Arc::clone(&stats));
+            Box::new(move |result| {
+                if cancel.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                match result {
+                    Ok(entry) => {
+                        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                            if let Some(item) = classify_target(
+                                entry.path(),
+                                &opts,
+                                false,
+                                size_bytes,
+                                &mut local_stats.local,
+                            ) && tx.send(item).is_err()
+                            {
+                                return WalkState::Quit;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let (path, code, message) = extract_ignore_error(&err, &fallback_root);
+                        if tx
+                            .send(DiscoveredItem::Warning(WalkWarning {
+                                path,
+                                code,
+                                message,
+                            }))
+                            .is_err()
                         {
                             return WalkState::Quit;
                         }
                     }
                 }
-                Err(err) => {
-                    let (path, code, message) = extract_ignore_error(&err, &fallback_root);
-                    if tx
-                        .send(DiscoveredItem::Warning(WalkWarning {
-                            path,
-                            code,
-                            message,
-                        }))
-                        .is_err()
-                    {
-                        return WalkState::Quit;
-                    }
-                }
-            }
-            WalkState::Continue
-        })
-    });
+                WalkState::Continue
+            })
+        });
+    }
 }
 
 /// A discovered structured data file with format and size metadata.
@@ -627,14 +705,25 @@ pub struct DiscoveredFile {
     pub size_bytes: u64,
 }
 
-fn configure_walk_builder(builder: &mut WalkBuilder, opts: &WalkOptions) {
+fn configure_walk_builder(builder: &mut WalkBuilder, root: &Path, opts: &WalkOptions) {
     builder
         .git_ignore(opts.respect_gitignore)
         .git_global(opts.respect_gitignore)
         .git_exclude(opts.respect_gitignore)
         .ignore(opts.respect_gitignore)
+        .hidden(!opts.hidden)
         .follow_links(opts.follow_links)
         .max_depth(opts.max_depth);
+    if opts.hidden {
+        builder.filter_entry(|entry| {
+            !(entry.depth() > 0
+                && entry.file_type().is_some_and(|ft| ft.is_dir())
+                && entry.file_name() == ".git")
+        });
+    }
+    if let Ok(Some(overrides)) = build_overrides(root, opts) {
+        builder.overrides(overrides);
+    }
 }
 
 /// Discover all supported data files under `paths` in deterministic order.
@@ -650,7 +739,7 @@ pub fn discover_files(paths: &[PathBuf], opts: &WalkOptions) -> Vec<(PathBuf, Fo
         }
 
         let mut builder = WalkBuilder::new(root);
-        configure_walk_builder(&mut builder, opts);
+        configure_walk_builder(&mut builder, root, opts);
 
         for entry in builder.build().flatten() {
             if entry.file_type().is_some_and(|ft| ft.is_file())
@@ -712,7 +801,7 @@ pub fn discover_files_streaming(
     for dir in &dirs[1..] {
         builder.add(dir);
     }
-    configure_walk_builder(&mut builder, opts);
+    configure_walk_builder(&mut builder, dirs[0], opts);
     builder.threads(walk_threads.clamp(1, 4));
     let opts = opts.clone();
 

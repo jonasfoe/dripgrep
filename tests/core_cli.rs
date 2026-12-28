@@ -1402,3 +1402,209 @@ fn cli_stats_explicit_json_and_no_silent_drop_warnings() {
     }
 }
 
+#[test]
+fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
+    let bin = env!("CARGO_BIN_EXE_dripgrep");
+    let dir = tempdir().unwrap();
+
+    // Visible files
+    fs::write(dir.path().join("alpha.csv"), "id,code,note\n1,US,Region: US\n2,AUSTRALIA,foo\n").unwrap();
+    fs::write(dir.path().join("beta_2025.csv"), "id,val,note\n1,-42,bar\n").unwrap();
+    fs::write(dir.path().join("BROKEN.parquet"), b"not parquet").unwrap();
+
+    // Nested directory (depth > 1)
+    let sub = dir.path().join("nested").join("deep");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("deep.csv"), "id,city\n1,tokyo\n").unwrap();
+
+    // Hidden file, hidden dir (.cache), and .git dir
+    fs::write(dir.path().join(".hidden.csv"), "id,city\n1,oslo\n").unwrap();
+    fs::create_dir_all(dir.path().join(".cache")).unwrap();
+    fs::write(dir.path().join(".cache").join("cached.csv"), "id,city\n1,vienna\n").unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git").join("ignored.csv"), "id,city\n1,gitsecret\n").unwrap();
+
+    // 1. Hidden files skipped by default; --hidden / -. includes .hidden.csv and .cache/cached.csv while skipping .git/
+    let def_hidden = Command::new(bin)
+        .args(["-l", "oslo|vienna|gitsecret"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(def_hidden.status.code(), Some(1));
+
+    let with_hidden = Command::new(bin)
+        .args(["-l", "--hidden", "--sort", "path", "oslo|vienna|gitsecret"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(with_hidden.status.success());
+    let hidden_out = String::from_utf8(with_hidden.stdout).unwrap();
+    assert!(hidden_out.contains(".hidden.csv"), "{hidden_out}");
+    assert!(hidden_out.contains("cached.csv"), "{hidden_out}");
+    assert!(!hidden_out.contains("ignored.csv"), ".git/ should be skipped: {hidden_out}");
+
+    // 2. --max-depth 1 skips nested/deep/deep.csv
+    let shallow = Command::new(bin)
+        .args(["-l", "--max-depth", "1", "tokyo"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(shallow.status.code(), Some(1));
+
+    let deep_ok = Command::new(bin)
+        .args(["-l", "--max-depth", "3", "tokyo"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(deep_ok.status.success());
+
+    // 3. -g / --glob and --iglob (include + negation + invalid glob exits 2)
+    let glob_out = Command::new(bin)
+        .args(["-l", "-g", "*2025*", "-g", "!BROKEN*", "bar"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(glob_out.status.success());
+    let glob_txt = String::from_utf8(glob_out.stdout).unwrap();
+    assert!(glob_txt.contains("beta_2025.csv"));
+    assert!(!glob_txt.contains("alpha.csv"));
+
+    let iglob_out = Command::new(bin)
+        .args(["-l", "--iglob", "ALPHA.CSV", "Region"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(iglob_out.status.success());
+    assert!(String::from_utf8(iglob_out.stdout).unwrap().contains("alpha.csv"));
+
+    let bad_glob = Command::new(bin)
+        .args(["-g", "[unclosed", "foo"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(bad_glob.status.code(), Some(2));
+
+    // 4. -L / --follow follows symlinked file and symlinked dir on Unix
+    #[cfg(unix)]
+    {
+        let ext_dir = tempdir().unwrap();
+        let target_csv = ext_dir.path().join("linked_target.csv");
+        fs::write(&target_csv, "id,city\n1,zurich\n").unwrap();
+        let sub_target = ext_dir.path().join("sub_linked");
+        fs::create_dir(&sub_target).unwrap();
+        fs::write(sub_target.join("in_dir.csv"), "id,city\n1,prague\n").unwrap();
+
+        std::os::unix::fs::symlink(&target_csv, dir.path().join("sym.csv")).unwrap();
+        std::os::unix::fs::symlink(&sub_target, dir.path().join("sym_dir")).unwrap();
+
+        let no_follow = Command::new(bin)
+            .args(["-l", "zurich|prague"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(no_follow.status.code(), Some(1));
+
+        let with_follow = Command::new(bin)
+            .args(["-l", "-L", "zurich|prague"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(with_follow.status.success());
+        let follow_txt = String::from_utf8(with_follow.stdout).unwrap();
+        assert!(follow_txt.contains("sym.csv"), "{follow_txt}");
+        assert!(follow_txt.contains("in_dir.csv"), "{follow_txt}");
+    }
+
+    // 5. Nonexistent explicit CLI path exits 2 across search, --where, --catalog, --head
+    let missing = dir.path().join("does_not_exist_dir");
+    for args in [
+        vec!["foo", missing.to_str().unwrap()],
+        vec!["--where", "id:1", missing.to_str().unwrap()],
+        vec!["--catalog", missing.to_str().unwrap()],
+        vec!["--head", missing.to_str().unwrap()],
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+    }
+
+    // 6. -e / --regexp (repeatable OR + leading-dash pattern with positional path)
+    let multi_e = Command::new(bin)
+        .args(["-l", "--all-types", "-e", "foo", "-e", "-42", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(multi_e.status.success());
+    let multi_txt = String::from_utf8(multi_e.stdout).unwrap();
+    assert!(multi_txt.contains("alpha.csv"), "{multi_txt}");
+    assert!(multi_txt.contains("beta_2025.csv"), "{multi_txt}");
+
+    // 7. -w / --word-regexp matches word boundaries only
+    let word_out = Command::new(bin)
+        .args(["--json", "--values-only", "-w", "US", dir.path().join("alpha.csv").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(word_out.status.success());
+    let word_matches: Vec<Value> = String::from_utf8(word_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &Value| v["type"] == "match")
+        .collect();
+    assert_eq!(word_matches.len(), 2); // code="US" and note="Region: US", NOT "AUSTRALIA"
+
+    // 8. -q / --quiet produces empty stdout and exits 0 on hit / 1 on miss
+    let q_hit = Command::new(bin)
+        .args(["-q", "Region", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(q_hit.status.code(), Some(0));
+    assert!(q_hit.stdout.is_empty());
+
+    let q_miss = Command::new(bin)
+        .args(["-q", "no_such_token_xyz", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(q_miss.status.code(), Some(1));
+    assert!(q_miss.stdout.is_empty());
+
+    // 9. --no-messages suppresses non-fatal warnings on stderr
+    let with_warn = Command::new(bin)
+        .args(["-l", "Region", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!with_warn.stderr.is_empty());
+
+    let no_msg = Command::new(bin)
+        .args(["-l", "--no-messages", "Region", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(no_msg.status.success());
+    assert!(no_msg.stderr.is_empty(), "expected empty stderr: {}", String::from_utf8_lossy(&no_msg.stderr));
+
+    // 10. --sort path produces deterministic sorted file order across search, --catalog, --head
+    let sort_search = Command::new(bin)
+        .args(["-l", "--sort", "path", "--no-messages", "id", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sort_search.status.success());
+    let sorted_lines: Vec<&str> = std::str::from_utf8(&sort_search.stdout).unwrap().lines().collect();
+    let mut expected_sorted = sorted_lines.clone();
+    expected_sorted.sort_unstable();
+    assert_eq!(sorted_lines, expected_sorted);
+
+    for flag in ["--catalog", "--head"] {
+        let out = Command::new(bin)
+            .args([flag, "--json", "--sort", "path", "--no-messages", "-g", "*.csv", dir.path().to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag} failed");
+        let paths: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["path"].as_str().unwrap().to_owned())
+            .collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted, "{flag} output not sorted");
+    }
+}
+

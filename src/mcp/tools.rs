@@ -78,7 +78,7 @@ Workflow:\n\
 1. `catalog`: map files, tables/sheets, sizes, cheap row counts, and columns/types without scanning row data.\n\
 2. `head`: preview the first few rows (TSV, default 5) of a file or table.\n\
 3. `search` (regex/literal across table names, columns, text values, and metadata) or `where` (typed COLUMN_GLOB:VALUE AND predicates across numeric/bool/string types). Use `output_mode: \"files\"` or `\"count\"` on large folders.\n\
-Defaults: `.gitignore` is NOT respected by default; plain `.json` is skipped in directory walks (auto-enabled on explicit file paths, or pass `types: [\"json\"]`); compressed archives require `search_zip: true` (or direct `archive!/member` paths); numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`. Supported files that cannot be read emit warnings, and every response ends with a compact scan/skip coverage summary.",
+Defaults: `.gitignore` is NOT respected by default; hidden files/dot-directories are skipped by default (pass `hidden: true`; `.git/` is always skipped during walks); plain `.json` is skipped in directory walks (auto-enabled on explicit file paths, or pass `types: [\"json\"]`); compressed archives require `search_zip: true` (or direct `archive!/member` paths); numeric/date/bool regex matches require `all_types: true`; binary/BLOB UTF-8 search requires `binary_as_utf8: true`. Supported files that cannot be read emit warnings, and every response ends with a compact scan/skip coverage summary.",
         formats = supported_formats_summary()
     )
 }
@@ -155,6 +155,20 @@ pub(super) fn tool_definitions() -> Value {
                     "respect_gitignore": {
                         "type": "boolean",
                         "description": "Respect .gitignore/.ignore rules (false by default so gitignored datasets are visible)."
+                    },
+                    "hidden": {
+                        "type": "boolean",
+                        "description": "Also search hidden files and dot-directories (e.g. .cache, .dvc; skips .git). False by default."
+                    },
+                    "glob": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional filename/path globs (rg -g syntax; prefix with '!' to exclude, e.g. ['*.parquet', '!*backup*'])."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional maximum directory traversal depth."
                     },
                     "max_columns_per_table": {
                         "type": "integer",
@@ -290,6 +304,10 @@ pub(super) fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "Treat pattern as a literal substring (like rg -F); use the where tool for exact typed cell equality."
                     },
+                    "word_regexp": {
+                        "type": "boolean",
+                        "description": "Match pattern only at word boundaries (like rg -w; wraps pattern in \\b(?:...)\\b)."
+                    },
                     "columns": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -333,6 +351,20 @@ pub(super) fn tool_definitions() -> Value {
                     "respect_gitignore": {
                         "type": "boolean",
                         "description": "Respect .gitignore/.ignore rules (false by default)."
+                    },
+                    "hidden": {
+                        "type": "boolean",
+                        "description": "Also search hidden files and dot-directories (e.g. .cache, .dvc; skips .git). False by default."
+                    },
+                    "glob": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional filename/path globs (rg -g syntax; prefix with '!' to exclude, e.g. ['*.parquet', '!*backup*'])."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional maximum directory traversal depth."
                     },
                     "max_matches_per_file": {
                         "type": "integer",
@@ -419,6 +451,20 @@ pub(super) fn tool_definitions() -> Value {
                     "respect_gitignore": {
                         "type": "boolean",
                         "description": "Respect .gitignore/.ignore rules (false by default)."
+                    },
+                    "hidden": {
+                        "type": "boolean",
+                        "description": "Also search hidden files and dot-directories (e.g. .cache, .dvc; skips .git). False by default."
+                    },
+                    "glob": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional filename/path globs (rg -g syntax; prefix with '!' to exclude, e.g. ['*.parquet', '!*backup*'])."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional maximum directory traversal depth."
                     },
                     "max_matches_per_file": {
                         "type": "integer",
@@ -559,8 +605,13 @@ fn no_env_passwords() -> PasswordConfig {
 fn build_walk_options(args: &Value) -> Result<WalkOptions, String> {
     let include_types = parse_formats(&get_string_array(args, "types")?, "types")?;
     let exclude_types = parse_formats(&get_string_array(args, "exclude_types")?, "exclude_types")?;
+    let globs = get_string_array(args, "glob")?;
+    let max_depth = get_u64(args, "max_depth")?.map(|n| n as usize);
     Ok(WalkOptions {
         respect_gitignore: get_bool(args, "respect_gitignore")?,
+        hidden: get_bool(args, "hidden")?,
+        max_depth,
+        globs,
         no_text: get_bool(args, "no_text")?,
         search_zip: get_bool(args, "search_zip")?,
         no_archives: get_bool(args, "no_archives")?,
@@ -586,6 +637,7 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
 
     let cfg = SearchConfig {
         pattern: String::new(),
+        patterns: Vec::new(),
         where_clauses: Vec::new(),
         paths,
         matcher: MatcherOptions::default(),
@@ -693,6 +745,7 @@ fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
         max_archive_member_size: None,
         max_archive_depth: None,
         passwords: no_env_passwords(),
+        sort_by_path: false,
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -812,12 +865,14 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
 
     let cfg = SearchConfig {
         pattern,
+        patterns: Vec::new(),
         where_clauses: Vec::new(),
         paths,
         matcher: MatcherOptions {
             ignore_case: get_bool(args, "ignore_case")?,
             smart_case: get_bool(args, "smart_case")?,
             fixed_strings: get_bool(args, "fixed_strings")?,
+            word_regexp: get_bool(args, "word_regexp")?,
         },
         walk,
         scope,
@@ -869,12 +924,14 @@ fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
 
     let cfg = SearchConfig {
         pattern: String::new(),
+        patterns: Vec::new(),
         where_clauses: clauses,
         paths,
         matcher: MatcherOptions {
             ignore_case: get_bool(args, "ignore_case")?,
             smart_case: false,
             fixed_strings: false,
+            word_regexp: false,
         },
         walk,
         scope: SearchScope::default(),

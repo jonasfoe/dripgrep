@@ -35,8 +35,10 @@ use crate::walk::{DiscoveredItem, TargetKind, WalkOptions, discover_items_with_s
 /// High-level configuration for running a search across files and directories.
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
-    /// Regex or literal pattern string (unused when `where_clauses` is non-empty).
+    /// Regex or literal pattern string (unused when `patterns` or `where_clauses` is non-empty).
     pub pattern: String,
+    /// Optional repeatable regex/literal patterns ORed together (`-e` / `--regexp`).
+    pub patterns: Vec<String>,
     /// Optional `COLUMN_GLOB:VALUE` typed predicates (`AND` semantics per row).
     pub where_clauses: Vec<String>,
     /// Paths to search (files and/or directories).
@@ -76,6 +78,7 @@ impl SearchConfig {
     pub fn new(pattern: impl Into<String>, paths: Vec<PathBuf>) -> Self {
         Self {
             pattern: pattern.into(),
+            patterns: Vec::new(),
             where_clauses: Vec::new(),
             paths,
             matcher: MatcherOptions::default(),
@@ -99,6 +102,7 @@ impl SearchConfig {
     pub fn new_where(where_clauses: Vec<String>, paths: Vec<PathBuf>) -> Self {
         Self {
             pattern: String::new(),
+            patterns: Vec::new(),
             where_clauses,
             paths,
             matcher: MatcherOptions::default(),
@@ -223,7 +227,12 @@ pub(crate) fn search_paths_internal(
     sink: &mut dyn FnMut(SearchEvent) -> ControlFlow<()>,
 ) -> Result<SearchSummary, DripError> {
     let query = if config.where_clauses.is_empty() {
-        SearchQuery::Pattern(Matcher::new(&config.pattern, config.matcher)?)
+        let matcher = if !config.patterns.is_empty() {
+            Matcher::new_many(&config.patterns, config.matcher)?
+        } else {
+            Matcher::new(&config.pattern, config.matcher)?
+        };
+        SearchQuery::Pattern(matcher)
     } else {
         let preds = config
             .where_clauses
@@ -233,6 +242,7 @@ pub(crate) fn search_paths_internal(
         SearchQuery::Where(preds)
     };
     crate::walk::validate_virtual_paths(&config.paths)?;
+    crate::walk::validate_walk_options(&config.walk)?;
     let compiled_column_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
     let compiled_table_filter = TableFilter::new(&config.tables)?;
     let password_store = Arc::new(PasswordStore::from_config(&config.passwords)?);

@@ -1207,3 +1207,51 @@ fn encrypted_duckdb_password_supply() {
     }
 }
 
+#[test]
+fn json_and_jsonl_strip_leading_utf8_bom() {
+    use dripgrep::catalog::catalog_paths;
+    use dripgrep::head::{HeadConfig, head_paths};
+
+    let dir = tempdir().unwrap();
+    let bom_json = dir.path().join("bom.json");
+    let bom_jsonl = dir.path().join("bom.jsonl");
+
+    let mut json_bytes = b"\xEF\xBB\xBF".to_vec();
+    json_bytes.extend_from_slice(br#"[{"id":1,"city":"berlin"},{"id":2,"city":"paris"}]"#);
+    fs::write(&bom_json, json_bytes).unwrap();
+
+    let mut jsonl_bytes = b"\xEF\xBB\xBF".to_vec();
+    jsonl_bytes.extend_from_slice(b"{\"id\":1,\"city\":\"berlin\"}\n{\"id\":2,\"city\":\"paris\"}\n");
+    fs::write(&bom_jsonl, jsonl_bytes).unwrap();
+
+    for path in [&bom_json, &bom_jsonl] {
+        // Search
+        let mut s_evs = Vec::new();
+        let s_sum = search_paths(&SearchConfig::new("berlin", vec![path.clone()]), &mut |ev| s_evs.push(ev)).unwrap();
+        assert_eq!(s_sum.warnings, 0, "unexpected warnings for {path:?}: {s_evs:?}");
+        assert_eq!(s_sum.total_matches, 1, "expected 1 match for {path:?}");
+
+        // --where
+        let mut w_evs = Vec::new();
+        let w_sum = search_paths(
+            &SearchConfig::new_where(vec!["id:2".to_owned()], vec![path.clone()]),
+            &mut |ev| w_evs.push(ev),
+        )
+        .unwrap();
+        assert_eq!(w_sum.warnings, 0, "unexpected where warnings for {path:?}: {w_evs:?}");
+        assert_eq!(w_sum.total_matches, 1);
+
+        // --catalog
+        let mut c_evs = Vec::new();
+        let c_sum = catalog_paths(&SearchConfig::new("", vec![path.clone()]), &mut |ev| c_evs.push(ev)).unwrap();
+        assert_eq!(c_sum.warnings, 0, "unexpected catalog warnings for {path:?}: {c_evs:?}");
+        assert_eq!(c_sum.files_cataloged, 1);
+
+        // --head
+        let mut h_evs = Vec::new();
+        let h_sum = head_paths(&HeadConfig::new(vec![path.clone()]), &mut |ev| h_evs.push(ev)).unwrap();
+        assert_eq!(h_sum.warnings, 0, "unexpected head warnings for {path:?}: {h_evs:?}");
+        assert_eq!(h_sum.files_sampled, 1);
+    }
+}
+

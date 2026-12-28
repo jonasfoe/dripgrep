@@ -74,7 +74,9 @@ dripgrep --where "user_id*:10042" --where "status:failed" ./data
 
 ## Important Defaults & Flags
 
-- **`.gitignore` is NOT respected by default** (since datasets are often gitignored). Pass `--respect-gitignore` to opt in.
+- **`.gitignore` is NOT respected by default** (since datasets are often gitignored). Pass `--respect-gitignore` to opt in. Hidden files/dot-directories are skipped by default; pass `-.`/`--hidden` to include them (`.git/` stays skipped).
+- **Traversal & filtering:** `-g`/`--glob` and `--iglob` filter paths (`!negation` supported), `-L`/`--follow` follows symlinks, and `--max-depth <N>` limits recursion.
+- **Matching & scripting:** `-e`/`--regexp` ORs repeatable patterns (and handles leading `-`), `-w`/`--word-regexp` matches word boundaries, `-q`/`--quiet` exits `0` on the first match with no stdout, `--no-messages` silences non-fatal warnings, and `--sort path` produces deterministic path ordering.
 - **Plain `.json` is skipped in directory walks by default** (`.jsonl`/`.ndjson` are enabled). Passing an explicit `.json` file path auto-enables it; pass `-t json` to include `.json` in directory walks.
 - **Format & table filters:** `-t <type>` / `-T <type>` (see `dripgrep --type-list`), `--table <GLOB>` (case-insensitive table/sheet/group filter across all modes; skips unnamed flat files), or `--no-text` to skip CSV/TSV/JSONL/JSON and search binary formats only.
 - **Scan coverage (`--stats`):** Pass `--stats` to print scanned format counts and skipped counts (`.json`, compressed archives, filtered files, and unsupported data formats like `.xls`/`.orc`) to `stderr` (or as a trailing `type: "summary"` frame with `--json`). Supported files that fail to read emit warnings, and explicit unsupported/excluded file paths always warn.

@@ -1522,3 +1522,88 @@ fn mcp_advertises_all_formats_enums_neutral_language_and_coverage() {
     let trunc_cat = resps[9]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(trunc_cat.contains("stopped early"), "missing stopped early marker: {trunc_cat}");
 }
+
+#[test]
+fn mcp_supports_glob_hidden_max_depth_and_word_regexp() {
+    let ws = tempdir().expect("workspace tempdir");
+    fs::write(ws.path().join("keep.csv"), "id,code,note\n1,US,Region: US\n2,AUSTRALIA,miss\n").unwrap();
+    fs::write(ws.path().join("skip.csv"), "id,code,note\n1,US,skipfile\n").unwrap();
+    fs::write(ws.path().join(".hidden.csv"), "id,city\n1,oslo\n").unwrap();
+    fs::create_dir_all(ws.path().join(".git")).unwrap();
+    fs::write(ws.path().join(".git").join("secret.csv"), "id,city\n1,gitsecret\n").unwrap();
+    fs::create_dir_all(ws.path().join("a").join("b")).unwrap();
+    fs::write(ws.path().join("a").join("b").join("deep.csv"), "id,city\n1,tokyo\n").unwrap();
+
+    let reqs = vec![
+        // 0: glob include + negate
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "US", "glob": ["*.csv", "!skip*"] } }
+        })
+        .to_string(),
+        // 1: hidden false skips .hidden.csv
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "oslo|gitsecret" } }
+        })
+        .to_string(),
+        // 2: hidden true includes .hidden.csv and still skips .git/
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "oslo|gitsecret", "hidden": true } }
+        })
+        .to_string(),
+        // 3: max_depth 1 excludes a/b/deep.csv
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "tokyo", "max_depth": 1 } }
+        })
+        .to_string(),
+        // 4: word_regexp matches US without matching AUSTRALIA
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "US", "word_regexp": true, "paths": ["keep.csv"] } }
+        })
+        .to_string(),
+        // 5: invalid glob returns isError: true
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "glob": ["[unclosed"] } }
+        })
+        .to_string(),
+    ];
+
+    let resps = send_requests(vec![ws.path().to_path_buf()], &reqs);
+
+    let g_txt = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(g_txt.contains("keep.csv"), "{g_txt}");
+    assert!(!g_txt.contains("skip.csv"), "{g_txt}");
+
+    let h_off = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(h_off.contains("No matches found."), "{h_off}");
+
+    let h_on = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(h_on.contains(".hidden.csv"), "{h_on}");
+    assert!(!h_on.contains("secret.csv"), ".git/ must remain skipped: {h_on}");
+
+    let depth_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(depth_txt.contains("No matches found."), "{depth_txt}");
+
+    let w_txt = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(w_txt.contains("code=US"), "{w_txt}");
+    assert!(!w_txt.contains("AUSTRALIA"), "{w_txt}");
+
+    assert_eq!(resps[5]["result"]["isError"], true);
+}

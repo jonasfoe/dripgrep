@@ -28,7 +28,10 @@ use crate::output::{
     ANSI_PATH, ANSI_RESET, ANSI_TABLE, ANSI_TAG, ANSI_TYPE, ANSI_WARN, OutputFormat, write_styled,
 };
 use crate::scheduler::{EngineBudget, effective_threads};
-use crate::walk::{DiscoveredItem, TargetKind, WalkOptions, discover_items_streaming_with_stats};
+use crate::walk::{
+    DiscoveredItem, TargetKind, WalkOptions, discover_items_streaming_with_stats,
+    discover_items_with_stats,
+};
 
 /// Default number of preview rows returned per table when `-m` / `limit` is omitted.
 pub const DEFAULT_HEAD_ROWS: usize = 5;
@@ -60,6 +63,8 @@ pub struct HeadConfig {
     pub max_archive_depth: Option<usize>,
     /// Password rules, password files, env vars, and opt-in defaults for encrypted files/archives.
     pub passwords: PasswordConfig,
+    /// When `true`, emit entries in deterministic sorted path order (`--sort path`).
+    pub sort_by_path: bool,
 }
 
 impl HeadConfig {
@@ -77,6 +82,7 @@ impl HeadConfig {
             max_archive_member_size: None,
             max_archive_depth: None,
             passwords: PasswordConfig::default(),
+            sort_by_path: false,
         }
     }
 }
@@ -362,6 +368,7 @@ pub fn head_paths_cancellable(
     sink: &mut dyn FnMut(HeadEvent) -> ControlFlow<()>,
 ) -> Result<HeadSummary, DripError> {
     crate::walk::validate_virtual_paths(&config.paths)?;
+    crate::walk::validate_walk_options(&config.walk)?;
     let col_filter = ColumnFilter::new(&config.columns, &config.icolumns)?;
     let table_filter = TableFilter::new(&config.tables)?;
     let passwords = if config.passwords.rules.is_empty()
@@ -394,147 +401,166 @@ pub fn head_paths_cancellable(
     let spill_budget = TempSpillBudget::new(DEFAULT_MAX_CONCURRENT_TEMP_BYTES);
 
     let mut summary = HeadSummary::default();
-    let (tx, rx) = mpsc::sync_channel(64);
-    let paths = config.paths.clone();
-    let walk = config.walk.clone();
-    let walk_cancel = Arc::clone(&cancel);
     let walk_stats = Arc::new(Mutex::new(DiscoveryStats::default()));
-    let walk_stats_tx = Arc::clone(&walk_stats);
-
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            discover_items_streaming_with_stats(
-                &paths,
-                &walk,
-                2,
-                &walk_cancel,
-                tx,
-                walk_stats_tx,
-            );
-        });
-
-        let mut seen_paths: HashSet<(PathBuf, Option<Vec<String>>)> = HashSet::new();
-        let mut seen_warnings: HashSet<(PathBuf, Option<WarningCode>, String)> = HashSet::new();
-        for item in rx {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let target = match item {
-                DiscoveredItem::Target(t) => t,
-                DiscoveredItem::Warning(w) => {
-                    let key = (w.path.clone(), w.code, w.message.clone());
-                    if !seen_warnings.insert(key) {
-                        continue;
-                    }
-                    summary.warnings += 1;
-                    if sink(HeadEvent::Warning {
-                        path: w.path,
-                        archive_path: Vec::new(),
-                        code: w.code,
-                        message: w.message,
-                    })
-                    .is_break()
-                    {
-                        cancel.store(true, Ordering::Release);
-                        break;
-                    }
-                    continue;
+    let mut handle_item = |item: DiscoveredItem, seen_paths: &mut HashSet<(PathBuf, Option<Vec<String>>)>, seen_warnings: &mut HashSet<(PathBuf, Option<WarningCode>, String)>| -> bool {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let target = match item {
+            DiscoveredItem::Target(t) => t,
+            DiscoveredItem::Warning(w) => {
+                let key = (w.path.clone(), w.code, w.message.clone());
+                if !seen_warnings.insert(key) {
+                    return false;
                 }
-            };
-            let dedup_key = (
-                target.path.clone(),
-                target.member_path().map(<[String]>::to_vec),
-            );
-            if !seen_paths.insert(dedup_key) {
-                continue;
+                summary.warnings += 1;
+                if sink(HeadEvent::Warning {
+                    path: w.path,
+                    archive_path: Vec::new(),
+                    code: w.code,
+                    message: w.message,
+                })
+                .is_break()
+                {
+                    cancel.store(true, Ordering::Release);
+                    return true;
+                }
+                return false;
             }
-            match target.kind {
-                TargetKind::Data(format) => {
-                    match head_file_cancellable(&target.path, format, &file_opts, &cancel) {
-                        Ok(tables) => {
-                            if tables.is_empty() {
-                                continue;
-                            }
-                            summary.files_sampled += 1;
-                            summary.discovery.record_scanned(format);
-                            if sink(HeadEvent::Head(HeadEntry {
-                                path: target.path,
-                                archive_path: Vec::new(),
-                                format,
-                                tables,
-                            }))
-                            .is_break()
-                            {
-                                cancel.store(true, Ordering::Release);
-                                break;
-                            }
+        };
+        let dedup_key = (
+            target.path.clone(),
+            target.member_path().map(<[String]>::to_vec),
+        );
+        if !seen_paths.insert(dedup_key) {
+            return false;
+        }
+        match target.kind {
+            TargetKind::Data(format) => {
+                match head_file_cancellable(&target.path, format, &file_opts, &cancel) {
+                    Ok(tables) => {
+                        if tables.is_empty() {
+                            return false;
                         }
-                        Err(err) => {
-                            summary.warnings += 1;
-                            if sink(HeadEvent::Warning {
-                                path: target.path,
-                                archive_path: Vec::new(),
-                                code: err.warning_code(),
-                                message: err.to_string(),
-                            })
-                            .is_break()
-                            {
-                                cancel.store(true, Ordering::Release);
-                                break;
-                            }
+                        summary.files_sampled += 1;
+                        summary.discovery.record_scanned(format);
+                        if sink(HeadEvent::Head(HeadEntry {
+                            path: target.path,
+                            archive_path: Vec::new(),
+                            format,
+                            tables,
+                        }))
+                        .is_break()
+                        {
+                            cancel.store(true, Ordering::Release);
+                            return true;
+                        }
+                    }
+                    Err(err) => {
+                        summary.warnings += 1;
+                        if sink(HeadEvent::Warning {
+                            path: target.path,
+                            archive_path: Vec::new(),
+                            code: err.warning_code(),
+                            message: err.to_string(),
+                        })
+                        .is_break()
+                        {
+                            cancel.store(true, Ordering::Release);
+                            return true;
                         }
                     }
                 }
-                TargetKind::Archive {
+            }
+            TargetKind::Archive {
+                kind,
+                explicit_file,
+                member_path,
+            } => {
+                let mut stopped = false;
+                head_archive_cancellable(
+                    &target.path,
                     kind,
                     explicit_file,
-                    member_path,
-                } => {
-                    let mut stopped = false;
-                    head_archive_cancellable(
-                        &target.path,
-                        kind,
-                        explicit_file,
-                        member_path.as_deref(),
-                        &config.walk,
-                        &file_opts,
-                        archive_opts,
-                        &engine_budget,
-                        &spill_budget,
-                        &cancel,
-                        &mut |ev| {
-                            if stopped || cancel.load(Ordering::Relaxed) {
-                                return;
+                    member_path.as_deref(),
+                    &config.walk,
+                    &file_opts,
+                    archive_opts,
+                    &engine_budget,
+                    &spill_budget,
+                    &cancel,
+                    &mut |ev| {
+                        if stopped || cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match &ev {
+                            HeadEvent::Head(entry) => {
+                                summary.files_sampled += 1;
+                                summary.discovery.record_scanned(entry.format);
                             }
-                            match &ev {
-                                HeadEvent::Head(entry) => {
-                                    summary.files_sampled += 1;
-                                    summary.discovery.record_scanned(entry.format);
-                                }
-                                HeadEvent::Warning { code, .. } => {
-                                    summary.warnings += 1;
-                                    if matches!(code, Some(WarningCode::CompressedArchiveSkipped)) {
-                                        summary.discovery.skipped_compressed_members += 1;
-                                    }
+                            HeadEvent::Warning { code, .. } => {
+                                summary.warnings += 1;
+                                if matches!(code, Some(WarningCode::CompressedArchiveSkipped)) {
+                                    summary.discovery.skipped_compressed_members += 1;
                                 }
                             }
-                            if sink(ev).is_break() {
-                                stopped = true;
-                                cancel.store(true, Ordering::Release);
-                            }
-                        },
-                    );
-                    if stopped || cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
+                        }
+                        if sink(ev).is_break() {
+                            stopped = true;
+                            cancel.store(true, Ordering::Release);
+                        }
+                    },
+                );
+                if stopped || cancel.load(Ordering::Relaxed) {
+                    return true;
                 }
             }
         }
-        // `rx` drops here before the scope joins the walker thread, unblocking any pending send.
-    });
+        false
+    };
 
-    if let Ok(guard) = walk_stats.lock() {
-        summary.discovery.merge_skips(&guard);
+    let mut seen_paths: HashSet<(PathBuf, Option<Vec<String>>)> = HashSet::new();
+    let mut seen_warnings: HashSet<(PathBuf, Option<WarningCode>, String)> = HashSet::new();
+
+    if config.sort_by_path {
+        let mut local_stats = DiscoveryStats::default();
+        let items = discover_items_with_stats(&config.paths, &config.walk, &mut local_stats);
+        for item in items {
+            if handle_item(item, &mut seen_paths, &mut seen_warnings) {
+                break;
+            }
+        }
+        summary.discovery.merge_skips(&local_stats);
+    } else {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let paths = config.paths.clone();
+        let walk = config.walk.clone();
+        let walk_cancel = Arc::clone(&cancel);
+        let walk_stats_tx = Arc::clone(&walk_stats);
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                discover_items_streaming_with_stats(
+                    &paths,
+                    &walk,
+                    2,
+                    &walk_cancel,
+                    tx,
+                    walk_stats_tx,
+                );
+            });
+
+            for item in rx {
+                if handle_item(item, &mut seen_paths, &mut seen_warnings) {
+                    break;
+                }
+            }
+            // `rx` drops here before the scope joins the walker thread, unblocking any pending send.
+        });
+
+        if let Ok(guard) = walk_stats.lock() {
+            summary.discovery.merge_skips(&guard);
+        }
     }
 
     Ok(summary)

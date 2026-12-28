@@ -208,6 +208,8 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `-i`, `--ignore-case` | Case-insensitive matching |
 | `-S`, `--smart-case` | Case-insensitive unless pattern has uppercase characters |
 | `-F`, `--fixed-strings` | Treat pattern as a literal string |
+| `-e`, `--regexp <PATTERN>` | Additional regex/literal pattern ORed with others (repeatable; supports patterns starting with `-`) |
+| `-w`, `--word-regexp` | Match pattern only at word boundaries (`\b(?:...)\b`) |
 | `--catalog` | Emit a metadata-fast schema catalog of files, tables, sizes, cheap row counts, and columns (no `<PATTERN>`; `-m` caps columns per table) |
 | `--head` | Preview the first rows of files/tables (default `5`; use `-m <N>` to override; no `<PATTERN>`) |
 | `--table <GLOB>` | Restrict search, `--where`, `--catalog`, or `--head` to tables/sheets/groups matching `GLOB` (case-insensitive; repeatable; skips unnamed flat files) |
@@ -229,7 +231,15 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `-l`, `--files-with-matches` | Print only paths of matching files or archive members (mutually exclusive with `--count`, `--catalog`, `--head`, `--mcp`, `--type-list`; NDJSON emits `type: "file"`) |
 | `--count` | Print `<path>:<count>` for each matching file or archive member (long-only, `-c` stays `--column`; NDJSON emits `type: "count"`) |
 | `--stats` | Print scan and skip coverage statistics (to `stderr` in human mode, or trailing `type: "summary"` frame with `--json`) |
+| `-q`, `--quiet` | Suppress stdout; exit `0` on first match, `1` if no matches, `2` on error |
+| `--no-messages` | Suppress non-fatal warnings on `stderr` |
+| `--sort <SORTBY>` | Sort output deterministically (`none` for parallel order, or `path`) |
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
+| `-.`, `--hidden` | Also search hidden files and dot-directories (skips `.git` subdirectories) |
+| `-L`, `--follow` | Follow symbolic links during directory traversal |
+| `--max-depth <NUM>` | Maximum directory traversal depth |
+| `-g`, `--glob <GLOB>` | Include/exclude files matching `GLOB` (case-sensitive; `!` to negate; repeatable) |
+| `--iglob <GLOB>` | Include/exclude files matching `GLOB` (case-insensitive; `!` to negate; repeatable) |
 | `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only |
 | `--all-types` | Also pattern-search non-text scalar values (numbers, booleans, dates, scalar `VARIANT`) |
 | `-t`, `--type <TYPE>` | Search only files matching `TYPE` (repeatable; e.g. `-t parquet`, `-t json`) |

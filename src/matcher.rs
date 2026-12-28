@@ -25,6 +25,7 @@ pub struct MatcherOptions {
     pub ignore_case: bool,
     pub smart_case: bool,
     pub fixed_strings: bool,
+    pub word_regexp: bool,
 }
 
 /// Compiled pattern matcher supporting full Rust regular expressions and literal mode.
@@ -34,16 +35,43 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// Compile `pattern` with `opts`.
+    /// Compile a single `pattern` with `opts`.
     pub fn new(pattern: &str, opts: MatcherOptions) -> Result<Self, DripError> {
-        let expr = if opts.fixed_strings {
-            regex::escape(pattern)
+        Self::new_many(&[pattern.to_owned()], opts)
+    }
+
+    /// Compile one or more OR-combined `patterns` with `opts` (matching `-e` / `--regexp`).
+    pub fn new_many(patterns: &[String], opts: MatcherOptions) -> Result<Self, DripError> {
+        if patterns.is_empty() {
+            return Self::new("", opts);
+        }
+        let escaped: Vec<Cow<'_, str>> = patterns
+            .iter()
+            .map(|p| {
+                if opts.fixed_strings {
+                    Cow::Owned(regex::escape(p))
+                } else {
+                    Cow::Borrowed(p.as_str())
+                }
+            })
+            .collect();
+
+        let mut expr = if escaped.len() == 1 {
+            escaped[0].to_string()
         } else {
-            pattern.to_owned()
+            escaped
+                .iter()
+                .map(|p| format!("(?:{p})"))
+                .collect::<Vec<_>>()
+                .join("|")
         };
 
-        let case_insensitive =
-            opts.ignore_case || (opts.smart_case && !pattern.chars().any(char::is_uppercase));
+        if opts.word_regexp {
+            expr = format!(r"\b(?:{expr})\b");
+        }
+
+        let case_insensitive = opts.ignore_case
+            || (opts.smart_case && !patterns.iter().any(|p| p.chars().any(char::is_uppercase)));
 
         let regex = RegexBuilder::new(&expr)
             .case_insensitive(case_insensitive)

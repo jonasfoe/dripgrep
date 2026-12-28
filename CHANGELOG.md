@@ -8,12 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`ripgrep`-aligned CLI & MCP flags:** Added repeatable `-e`/`--regexp` (OR patterns, leading-dash safe), `-w`/`--word-regexp` (plus MCP `word_regexp`), `-g`/`--glob` / `--iglob` (include and `!negated` path globs; plus MCP `glob`), `-.`/`--hidden` (includes dot-directories like `.cache`/`.dvc` while skipping `.git`; plus MCP `hidden`), `-L`/`--follow` (CLI symlink following), `--max-depth` (plus MCP `max_depth`), `-q`/`--quiet`, `--no-messages`, and `--sort path`.
 - **CLI `--stats` & scan/skip coverage reporting:** Added opt-in `--stats` across search, `--where`, `--catalog`, `--head`, `-l`, and `--count` to print per-format scanned counts and skipped counts (opt-in `.json`, compressed archives/members, filtered files, and unsupported data extensions such as `.xls`, `.xlsb`, `.ods`, `.orc`, `.avro`, `.vortex`, `.rds`, `.rdata`, `.sav`, `.dta`, `.sas7bdat`, `.mat`, NetCDF-3 `.nc`, and unrecognized `.db`) to `stderr` in human mode or as a trailing `{"type":"summary",...}` NDJSON frame with `--json`.
 - **No-silent-drop warning codes & guarantees:** Added `permission_denied`, `unsupported_format`, and `excluded_by_filter` warning codes. Explicit file paths that cannot be scanned (unsupported extensions, unrecognized `.db`, classic NetCDF-3 `.nc`, or files excluded by `--no-text`/`-t`/`-T`/`--no-archives`) now always warn, top-level compressed archives skipped in directory walks without `-z` emit `compressed_archive_skipped`, and directory-walk I/O errors (such as `EACCES`) are surfaced instead of swallowed.
 - **Self-advertising MCP tool definitions & coverage footers:** Generated exhaustive format/extension lists and canonical `types`/`exclude_types` JSON Schema `enum` values directly from `FORMAT_SPECS` and `ArchiveKind` in every MCP tool description (`catalog`, `head`, `search`, `where`), translated warning hints to MCP parameter names (`search_zip: true`, `max_field_depth`), appended a compact scan/skip coverage footer to every MCP response, and added a 0-match `all_types: true` hint when scanned files had no text columns.
 
 ### Changed
 - **Explicit `.json` file paths auto-enable JSON:** Passing a `.json`, `.json.gz`, or `.json.zst` file path explicitly (CLI `<PATHS>...` or MCP `paths`) now searches it automatically (matching explicit compressed archives) unless excluded by `-T json` or `--no-text`; directory walks still skip plain `.json` by default and report it in `--stats` / MCP coverage.
+
+### Fixed
+- **Nonexistent explicit CLI paths exit `2`:** Passing a nonexistent file or directory path on the CLI now reports an error on `stderr` and exits `2` (matching `ripgrep`) instead of exiting `1` like zero matches.
+- **UTF-8 BOM handling in JSON and JSONL:** Stripped optional leading UTF-8 BOMs (`0xEF 0xBB 0xBF`) in `.json` and `.jsonl` readers across search, `--where`, `--catalog`, and `--head` to match CSV/TSV handling.
 
 ## [0.7.1] - 2026-12-21
 

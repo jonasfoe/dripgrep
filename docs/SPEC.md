@@ -8,7 +8,7 @@ Canonical specification for `dripgrep`'s `--json` NDJSON event streams, human ou
 
 - **`--json` (NDJSON)** is the machine-parseable contract. One JSON object is emitted per line; optional fields marked `skip_serializing_if` are omitted rather than emitted as `null` (except `table`, which is always present on `match` frames as `string | null`).
 - **Human output** (`--heading` / `--no-heading`) is optimized for terminal readability and ad-hoc Unix piping (`grep`, `awk`, `cut`, `wc -l`), mirroring `ripgrep`. Archive targets render using the `!/` separator (`backups/q4.zip!/analytics/app.sqlite`, or `outer.tar!/inner.zip!/data.parquet` when nested), keeping `:` field splitting clean in `--no-heading` output. Embedded newlines (`\n`, `\r`) in values/metadata keys are escaped as `\n`/`\r` so every match stays on one line, while colons (`:`) or dots (`.`) inside paths, table names, or field names are **not** escaped into a formal grammar.
-- **Exit codes** (matching `ripgrep`): `0` = matches/files found (or clean `BrokenPipe`), `1` = no matches/files found, `2` = invalid arguments/pattern/flag conflicts or fatal I/O error.
+- **Exit codes** (matching `ripgrep`): `0` = matches/files found (or clean `BrokenPipe`), `1` = no matches/files found, `2` = invalid arguments/pattern/flag conflicts, nonexistent explicit CLI path, or fatal I/O error.
 - **Format registry (`--type-list --json`):** Emits the canonical JSON array of `FormatSpec` objects (`id`, `label`, `aliases`, `extensions`, `hasPlainText`, `defaultEnabled`).
 
 ---
@@ -149,8 +149,8 @@ Human output renders `  [{object_type}] {table}`, `  {table}:[schema] {col} ({ty
 | `sqlite` | `"table"` (`object_type: "table"`) | No (flat SQL columns) | No | Automatic `?mode=ro&immutable=1` fallback on busy locks |
 | `xlsx` | `"sheet"` (`object_type: "sheet"`) | No (flat sheet cells) | No | Pure-Rust `calamine` |
 | `csv` / `tsv` | `null` | No (flat headers/cells) | No | Supports `.gz` and `.zst` streams; flexible extra columns named `column_<idx>`; skipped by `--no-text` everywhere |
-| `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` and `.zst` streams; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
-| `json` | `null` | Yes (`Object`, `Array`) | No | Off in directory walks by default (`-t json`); auto-enabled when passed as an explicit file path (unless excluded by `-T`/`--no-text`); supports `.gz` and `.zst` streams; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
+| `jsonl` | `null` | Yes (`Object`, `Array`) | No | Supports `.gz` and `.zst` streams; strips optional leading UTF-8 BOM; `--schema-only` samples up to first `1000` records; skipped by `--no-text` everywhere |
+| `json` | `null` | Yes (`Object`, `Array`) | No | Off in directory walks by default (`-t json`); auto-enabled when passed as an explicit file path (unless excluded by `-T`/`--no-text`); supports `.gz` and `.zst` streams; strips optional leading UTF-8 BOM; top-level array → rows, single object → row `0`; `--schema-only` samples up to `1000` array items; skipped by `--no-text` everywhere |
 | `hdf5` | Normalized POSIX `/` path (`"obs"`, `"mod/rna/obs"`, `"dataset"`) | No (AnnData/MuData DataFrames, Compound & 1D datasets) | HDF5 attributes (`--metadata-only`) | Pure-Rust reader (`.h5`, `.hdf5`, `.h5ad`, `.h5mu`, `.loom`, NetCDF-4 `.nc`); handles Deflate/LZF chunks and AnnData categorical columns; dense 2D+ matrices skipped by default unless `--all-types` |
 
 *Note:* Future hierarchical formats (e.g., `zarr`) are reserved under the same normalized POSIX `/` `table` convention per §5. `--no-text` skips all plain-text serialized formats (`csv`, `tsv`, `jsonl`, `json` — i.e., `Format::is_text_format()`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only.
@@ -209,3 +209,8 @@ CLI `<PATHS>...` and MCP `paths` accept virtual `archive!/member` paths (and nes
   - **Human output** (identical under `--heading` and `--no-heading`, no blank lines): `{display_path}:{count}\n` for each target with `stats.total_matches() > 0` (zero-match targets and fatal errors without `end` frames are omitted). Respects `-m <N>` per-file caps.
   - **NDJSON (`--json`):** One `{"type":"count","path":"...","archive_path":[...],"format":"...","count":N,"stats":{"schema_matches":...,"value_matches":...,"metadata_matches":...,"rows_scanned":...,"columns_scanned":...}}` frame per matching target (`archive_path` omitted when empty; `count == stats.total_matches() >= 1`), plus standard `{"type":"warning",...}` frames.
 - **Exit codes:** Follow §1 (`0` if any target matched or clean `BrokenPipe`, `1` if zero matches, `2` on invalid flags/conflicts or fatal error).
+
+### Additional `ripgrep`-Aligned Flags
+- **Matching:** `-e`/`--regexp <PATTERN>` (repeatable OR patterns; positional arguments become paths) and `-w`/`--word-regexp` (word-boundary wrap `\b(?:...)\b`).
+- **Traversal:** `-.`/`--hidden` (includes hidden files and dot-directories while skipping `.git` subdirectories during walks), `-L`/`--follow` (CLI symlink following; intentionally disabled in MCP for confinement), `--max-depth <NUM>`, and `-g`/`--glob` / `--iglob` (`OverrideBuilder` syntax with `!` negation; MCP exposes `glob`, `hidden`, and `max_depth`).
+- **Output & control:** `-q`/`--quiet` (no stdout, stops on first match, exits `0`/`1`/`2`), `--no-messages` (suppresses non-fatal warnings on `stderr`), and `--sort path` (deterministic sorted path order).
