@@ -1657,6 +1657,12 @@ fn mcp_multi_root_round_trip_duplicate_basenames_and_uniform_outside_error() {
         .to_string(),
         // 5: tools/list includes hidden, glob, max_depth on head
         json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }).to_string(),
+        // 6: initialize lists both pinned root labels in instructions
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+        })
+        .to_string(),
     ];
 
     let resps = send_requests(vec![root_a, root_b], &reqs);
@@ -1685,6 +1691,11 @@ fn mcp_multi_root_round_trip_duplicate_basenames_and_uniform_outside_error() {
     assert!(props.contains_key("hidden"));
     assert!(props.contains_key("glob"));
     assert!(props.contains_key("max_depth"));
+
+    let instructions = resps[6]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("workspace-confined"), "got: {instructions}");
+    assert!(instructions.contains("proj-a/data"), "got: {instructions}");
+    assert!(instructions.contains("proj-b/data"), "got: {instructions}");
 }
 
 #[test]
@@ -1697,12 +1708,18 @@ fn mcp_allow_any_path_permits_explicit_outside_paths_while_defaulting_to_root() 
 
     let input = [
         json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+        })
+        .to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": { "name": "search", "arguments": { "pattern": "marker" } }
         })
         .to_string(),
         json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": { "name": "search", "arguments": { "pattern": "marker", "paths": [ext_csv] } }
         })
         .to_string(),
@@ -1727,11 +1744,24 @@ fn mcp_allow_any_path_permits_explicit_outside_paths_while_defaulting_to_root() 
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
 
-    let def_txt = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let instructions = resps[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("any readable filesystem path"), "got: {instructions}");
+    assert!(!instructions.contains("workspace-confined"), "got: {instructions}");
+
+    let tools = resps[1]["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let paths_desc = tool["inputSchema"]["properties"]["paths"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(paths_desc.contains("any readable path"), "tool {}: {paths_desc}", tool["name"]);
+        assert!(!paths_desc.contains("inside allowed workspace root"), "tool {}: {paths_desc}", tool["name"]);
+    }
+
+    let def_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(def_txt.contains("in_marker"), "default omitted paths should stay at root: {def_txt}");
     assert!(!def_txt.contains("out_marker"));
 
-    let ext_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let ext_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(ext_txt.contains("out_marker"), "explicit outside path should work with allow_any_path: {ext_txt}");
 }
 

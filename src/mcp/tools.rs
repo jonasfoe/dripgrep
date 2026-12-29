@@ -23,7 +23,10 @@ use super::render::{
     estimate_catalog_entry_bytes, render_catalog_response, render_count_response,
     render_files_response, render_head_response, render_search_response, truncate_chars,
 };
-use super::{json_error, json_result, relativize_path, resolve_confined_paths, tool_error};
+use super::{
+    build_root_labels, json_error, json_result, relativize_path, resolve_confined_paths,
+    tool_error,
+};
 
 const DEFAULT_MAX_FILES: usize = 200;
 const MAX_FILES_LIMIT: usize = 1000;
@@ -70,9 +73,26 @@ fn supported_formats_summary() -> String {
     )
 }
 
-pub(super) fn mcp_instructions() -> String {
+pub(super) fn mcp_instructions(allow_any_path: bool, pinned_roots: Option<&[PathBuf]>) -> String {
+    let intro = if allow_any_path {
+        "ripgrep (`rg`) for structured data files and schemas — read-only schema discovery, row previews, regex search, and typed column:value lookups. Omitted paths default to the workspace root(s); explicit paths may reference any readable filesystem path."
+    } else {
+        "ripgrep (`rg`) for structured data files and schemas — read-only, workspace-confined schema discovery, row previews, regex search, and typed column:value lookups."
+    };
+    let roots_line = match pinned_roots {
+        Some(roots) if roots.len() > 1 => {
+            let labels = build_root_labels(roots);
+            let entries: Vec<String> = labels
+                .iter()
+                .zip(roots.iter())
+                .map(|(label, root)| format!("{label} ({})", root.display()))
+                .collect();
+            format!("\nConfigured roots: {}.", entries.join(", "))
+        }
+        _ => String::new(),
+    };
     format!(
-        "ripgrep (`rg`) for structured data files and schemas — read-only, workspace-confined schema discovery, row previews, regex search, and typed column:value lookups.\n\
+        "{intro}{roots_line}\n\
 {formats}\n\
 Workflow:\n\
 1. `catalog`: map files, tables/sheets, sizes, cheap row counts, and columns/types without scanning row data.\n\
@@ -93,10 +113,14 @@ fn read_only_annotations() -> Value {
     })
 }
 
-pub(super) fn tool_definitions() -> Value {
+pub(super) fn tool_definitions(allow_any_path: bool) -> Value {
     let formats = supported_formats_summary();
     let format_ids = canonical_format_ids();
-    let paths_desc = "Optional files, directories, or virtual 'archive!/member' paths (nested 'outer!/inner!/member' supported) inside allowed workspace root(s). Virtual paths target only that member and implicitly enable compressed-archive access.";
+    let paths_desc = if allow_any_path {
+        "Optional files, directories, or virtual 'archive!/member' paths (nested 'outer!/inner!/member' supported). Omitted paths default to workspace root(s); explicit paths may reference any readable path on the filesystem. Virtual paths target only that member and implicitly enable compressed-archive access."
+    } else {
+        "Optional files, directories, or virtual 'archive!/member' paths (nested 'outer!/inner!/member' supported) inside allowed workspace root(s). Virtual paths target only that member and implicitly enable compressed-archive access."
+    };
     let tables_desc = "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only; single-table files (CSV, Parquet, Arrow, JSONL) are skipped when set.";
     let types_desc = "Include only these format IDs/aliases (plain JSON is off in directory walks by default).";
 

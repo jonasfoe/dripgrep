@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`.geoparquet` file discovery:** Recognized `.geoparquet` files as Parquet across directory walks, archive members, and CLI/MCP tooling.
-- **`--mcp-allow-any-path` flag:** Opt-in `--mcp` mode flag for externally sandboxed agents so explicit tool `paths` may access any filesystem path while omitted `paths` still default to configured roots/`cwd`.
+- **`--mcp-allow-any-path` flag:** Opt-in `--mcp` mode flag for externally sandboxed agents so explicit tool `paths` may access any filesystem path while omitted `paths` still default to configured roots/`cwd`. `initialize` instructions and `tools/list` schemas reflect `--mcp-allow-any-path` and list configured root labels when multiple roots are pinned.
 
 ### Security
 - **Enforced `--max-archive-member-size` on inflated text members:** Bounded post-decompression bytes for `.gz` and `.zst` text members inside archives so highly compressible payloads cannot bypass the size cap.

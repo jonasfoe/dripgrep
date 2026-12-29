@@ -264,12 +264,18 @@ impl McpSession {
                             "name": "dripgrep",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": mcp_instructions(),
+                        "instructions": mcp_instructions(
+                            self.allow_any_path,
+                            self.pinned.then_some(self.fallback_roots.as_slice()),
+                        ),
                     }),
                 ))
             }
             "ping" => Some(json_result(id, json!({}))),
-            "tools/list" => Some(json_result(id, json!({ "tools": tool_definitions() }))),
+            "tools/list" => Some(json_result(
+                id,
+                json!({ "tools": tool_definitions(self.allow_any_path) }),
+            )),
             "tools/call" => match self.effective_roots() {
                 Ok(roots) => Some(handle_tools_call(roots, self.allow_any_path, id, params)),
                 Err(err) => Some(json_result(id, tool_error(err))),
