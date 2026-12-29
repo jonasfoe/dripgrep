@@ -804,17 +804,26 @@ fn search_compound_dataset(
                 return Ok(());
             }
 
-            let selected_indices: Vec<usize> = members
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    col_filter.matches_flat(&m.name)
-                        && (opts.all_types || is_text_like_datatype(&m.datatype))
-                })
-                .map(|(i, _)| i)
-                .collect();
+            let mut decodable_indices = Vec::new();
+            let mut vlen_cols = Vec::new();
+            for (idx, member) in members.iter().enumerate() {
+                if !col_filter.matches_flat(&member.name)
+                    || (!opts.all_types && !is_text_like_datatype(&member.datatype))
+                {
+                    continue;
+                }
+                if matches!(member.datatype, Datatype::VariableLength(_)) {
+                    vlen_cols.push(member.name.as_str());
+                } else {
+                    decodable_indices.push(idx);
+                }
+            }
 
-            if selected_indices.is_empty() {
+            if !vlen_cols.is_empty() {
+                emit_compound_vlen_warning(path, archive_path, &ds.table, &vlen_cols, sink);
+            }
+
+            if decodable_indices.is_empty() {
                 return Ok(());
             }
 
@@ -823,7 +832,7 @@ fn search_compound_dataset(
                 .read_raw()
                 .map_err(|e| DripError::Hdf5(e.to_string()))?;
             let row_count = raw.len() / elem_size;
-            stats.columns_scanned += selected_indices.len();
+            stats.columns_scanned += decodable_indices.len();
 
             for row_idx in 0..row_count {
                 let row_num = row_idx as u64;
@@ -837,7 +846,7 @@ fn search_compound_dataset(
                     break;
                 }
                 let record = &raw[row_idx * elem_size..(row_idx + 1) * elem_size];
-                for &col_idx in &selected_indices {
+                for &col_idx in &decodable_indices {
                     if opts
                         .max_count
                         .is_some_and(|limit| stats.total_matches() >= limit)
@@ -891,6 +900,19 @@ fn search_compound_dataset(
                     return Ok(());
                 }
                 per_pred_cols.push(matched);
+            }
+
+            let vlen_cols: Vec<&str> = members
+                .iter()
+                .enumerate()
+                .filter(|(idx, member)| {
+                    unique_cols.contains(idx)
+                        && matches!(member.datatype, Datatype::VariableLength(_))
+                })
+                .map(|(_, member)| member.name.as_str())
+                .collect();
+            if !vlen_cols.is_empty() {
+                emit_compound_vlen_warning(path, archive_path, &ds.table, &vlen_cols, sink);
             }
 
             let raw = ds
@@ -1096,6 +1118,24 @@ fn emit_metadata_entries(
             });
         }
     }
+}
+
+fn emit_compound_vlen_warning(
+    path: &Path,
+    archive_path: &[String],
+    table: &str,
+    cols: &[&str],
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    sink(SearchEvent::Warning {
+        path: path.to_path_buf(),
+        archive_path: archive_path.to_vec(),
+        code: Some(WarningCode::UnsupportedFormat),
+        message: format!(
+            "skipped HDF5 compound variable-length member(s) in {table}: {} (embedded vlen decoding is not supported)",
+            cols.join(", ")
+        ),
+    });
 }
 
 fn emit_matrix_cap_warning(

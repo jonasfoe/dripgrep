@@ -1,5 +1,6 @@
 use hdf5_pure::{
     CompoundMember, DType, Dataset, Datatype, DatatypeByteOrder, EnumMember, StringPadding,
+    VariableLengthType,
 };
 
 use crate::error::DripError;
@@ -353,7 +354,9 @@ pub(super) fn is_text_like_dtype(dtype: &DType) -> bool {
 pub(super) fn is_text_like_datatype(dt: &Datatype) -> bool {
     matches!(
         dt,
-        Datatype::String { .. } | Datatype::Enumeration { .. } | Datatype::VariableLength { .. }
+        Datatype::String { .. }
+            | Datatype::Enumeration { .. }
+            | Datatype::VariableLength(VariableLengthType::String(_))
     )
 }
 
@@ -393,10 +396,14 @@ pub(super) fn format_datatype(dt: &Datatype) -> String {
             format!("{sign}{}", fp.size().get() * 8)
         }
         Datatype::FloatingPoint(fp) => format!("float{}", fp.size().get() * 8),
-        Datatype::String { .. } | Datatype::VariableLength { .. } => "string".to_owned(),
+        Datatype::String { .. } | Datatype::VariableLength(VariableLengthType::String(_)) => {
+            "string".to_owned()
+        }
         Datatype::Enumeration { .. } => "enum".to_owned(),
         Datatype::Compound { .. } => "compound".to_owned(),
-        Datatype::Array { .. } => "array".to_owned(),
+        Datatype::Array { .. } | Datatype::VariableLength(VariableLengthType::Sequence { .. }) => {
+            "array".to_owned()
+        }
         _ => "other".to_owned(),
     }
 }

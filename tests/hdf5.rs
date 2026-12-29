@@ -582,4 +582,132 @@ fn hdf5_group_depth_cap_emits_depth_truncated_warning() {
     );
 }
 
+#[test]
+fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
+    use hdf5_pure::{
+        CharacterSet, CompoundTypeBuilder, Datatype, FileBuilder, FixedPointType, StringPadding,
+        VariableLengthType,
+    };
+
+    let vlen_str_dt =
+        Datatype::VariableLength(VariableLengthType::string(
+            StringPadding::NullTerminate,
+            CharacterSet::Utf8,
+        ));
+    let vlen_seq_dt = Datatype::VariableLength(VariableLengthType::sequence(
+        Datatype::FixedPoint(FixedPointType::i32()),
+    ));
+    let dt = CompoundTypeBuilder::new()
+        .i64_field("id")
+        .field(
+            "label",
+            Datatype::String {
+                size: 16,
+                padding: StringPadding::NullPad,
+                charset: CharacterSet::Utf8,
+            },
+        )
+        .field("notes", vlen_str_dt)
+        .field("tags", vlen_seq_dt)
+        .build()
+        .unwrap();
+
+    // Fixed-width slots: 8 (i64) + 16 (fixed string) + 16 (vlen string ref) + 16 (vlen seq ref) = 56 bytes
+    let mut record = vec![0u8; 56];
+    record[0..8].copy_from_slice(&42i64.to_le_bytes());
+    let label = b"alpha_hit";
+    record[8..8 + label.len()].copy_from_slice(label);
+
+    let mut fb = FileBuilder::new();
+    fb.create_dataset("events").with_compound_data(dt, record, 1);
+    let bytes = fb.finish().unwrap();
+
+    let dir = tempdir().unwrap();
+    let h5_path = dir.path().join("compound_vlen.h5");
+    fs::write(&h5_path, bytes).unwrap();
+
+    // 1. Schema search classifies vlen string as "string" and vlen sequence as "array"
+    let mut schema_cfg = SearchConfig::new("notes|tags", vec![h5_path.clone()]);
+    schema_cfg.scope = SearchScope::schema_only();
+    let schema_evs = collect_events(&schema_cfg);
+    assert!(
+        schema_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Schema { column, data_type, .. },
+                ..
+            } if column == "notes" && data_type == "string"
+        )),
+        "expected vlen string schema type 'string': {schema_evs:?}"
+    );
+    assert!(
+        schema_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Schema { column, data_type, .. },
+                ..
+            } if column == "tags" && data_type == "array"
+        )),
+        "expected vlen sequence schema type 'array': {schema_evs:?}"
+    );
+
+    // 2. Default pattern search still finds sibling fixed string and warns on notes (not tags)
+    let default_evs = collect_events(&SearchConfig::new("alpha_hit", vec![h5_path.clone()]));
+    assert!(
+        default_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                kind: MatchKind::Value { column, value, .. },
+                ..
+            } if column == "label" && value == "alpha_hit"
+        )),
+        "expected sibling label match: {default_evs:?}"
+    );
+    assert!(
+        default_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning {
+                code: Some(WarningCode::UnsupportedFormat),
+                message,
+                ..
+            } if message.contains("notes") && !message.contains("tags")
+        )),
+        "expected UnsupportedFormat warning for notes only by default: {default_evs:?}"
+    );
+
+    // 3. --all-types warns on both notes and tags
+    let mut all_cfg = SearchConfig::new("alpha_hit", vec![h5_path.clone()]);
+    all_cfg.all_types = true;
+    let all_evs = collect_events(&all_cfg);
+    assert!(
+        all_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning {
+                code: Some(WarningCode::UnsupportedFormat),
+                message,
+                ..
+            } if message.contains("notes") && message.contains("tags")
+        )),
+        "expected UnsupportedFormat warning for both notes and tags with --all-types: {all_evs:?}"
+    );
+
+    // 4. --where notes:foo warns instead of silently dropping
+    let where_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
+        .args([
+            "--where",
+            "notes:foo",
+            "--json",
+            h5_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(where_out.status.code(), Some(1));
+    let where_stdout = String::from_utf8(where_out.stdout).unwrap();
+    assert!(
+        where_stdout.contains("unsupported_format") && where_stdout.contains("notes"),
+        "expected unsupported_format warning for --where notes:foo: {where_stdout}"
+    );
+}
+
+
 
