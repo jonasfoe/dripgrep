@@ -136,18 +136,18 @@ pub fn run_mcp_server_with_options<R: BufRead, W: Write>(
             continue;
         }
 
-        let response = match serde_json::from_str::<Value>(trimmed) {
+        let responses = match serde_json::from_str::<Value>(trimmed) {
             Ok(msg) => session.handle_message(&msg),
-            Err(err) => Some(json_error(Value::Null, -32700, format!("Parse error: {err}"))),
+            Err(err) => vec![json_error(Value::Null, -32700, format!("Parse error: {err}"))],
         };
 
-        if let Some(resp) = response
-            && let Err(err) = write_json_line(&mut writer, &resp)
-        {
-            if err.kind() == io::ErrorKind::BrokenPipe {
-                return Ok(());
+        for resp in responses {
+            if let Err(err) = write_json_line(&mut writer, &resp) {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(DripError::Io(err));
             }
-            return Err(DripError::Io(err));
         }
     }
 
@@ -162,6 +162,7 @@ struct McpSession {
     active_roots: Option<Result<Vec<PathBuf>, String>>,
     next_request_id: u64,
     pending_roots_id: Option<String>,
+    deferred_tool_calls: Vec<(Value, Value)>,
 }
 
 impl McpSession {
@@ -179,6 +180,7 @@ impl McpSession {
             active_roots: None,
             next_request_id: 0,
             pending_roots_id: None,
+            deferred_tool_calls: Vec::new(),
         })
     }
 
@@ -204,7 +206,7 @@ impl McpSession {
         })
     }
 
-    fn handle_message(&mut self, msg: &Value) -> Option<Value> {
+    fn handle_message(&mut self, msg: &Value) -> Vec<Value> {
         let method = msg.get("method").and_then(Value::as_str);
 
         // Client responses to server-initiated requests carry no `method`.
@@ -214,13 +216,26 @@ impl McpSession {
             {
                 self.pending_roots_id = None;
                 self.active_roots = Some(parse_roots_list_response(msg));
-                return None;
+                let deferred = std::mem::take(&mut self.deferred_tool_calls);
+                let mut responses = Vec::with_capacity(deferred.len());
+                for (req_id, req_params) in deferred {
+                    let resp = match self.effective_roots() {
+                        Ok(roots) => {
+                            handle_tools_call(roots, self.allow_any_path, req_id, &req_params)
+                        }
+                        Err(err) => json_result(req_id, tool_error(err)),
+                    };
+                    responses.push(resp);
+                }
+                return responses;
             }
             if msg.get("result").is_some() || msg.get("error").is_some() {
-                return None;
+                return Vec::new();
             }
-            let id = msg.get("id").cloned()?;
-            return Some(json_error(id, -32600, "Invalid Request: missing method"));
+            let Some(id) = msg.get("id").cloned() else {
+                return Vec::new();
+            };
+            return vec![json_error(id, -32600, "Invalid Request: missing method")];
         }
 
         let method = method.unwrap_or_default();
@@ -236,9 +251,9 @@ impl McpSession {
                     "notifications/initialized" | "notifications/roots/list_changed"
                 )
             {
-                return Some(self.make_roots_list_request());
+                return vec![self.make_roots_list_request()];
             }
-            return None;
+            return Vec::new();
         };
 
         match method {
@@ -253,7 +268,7 @@ impl McpSession {
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-                Some(json_result(
+                vec![json_result(
                     id,
                     json!({
                         "protocolVersion": protocol_version,
@@ -269,22 +284,29 @@ impl McpSession {
                             self.pinned.then_some(self.fallback_roots.as_slice()),
                         ),
                     }),
-                ))
+                )]
             }
-            "ping" => Some(json_result(id, json!({}))),
-            "tools/list" => Some(json_result(
+            "ping" => vec![json_result(id, json!({}))],
+            "tools/list" => vec![json_result(
                 id,
                 json!({ "tools": tool_definitions(self.allow_any_path) }),
-            )),
-            "tools/call" => match self.effective_roots() {
-                Ok(roots) => Some(handle_tools_call(roots, self.allow_any_path, id, params)),
-                Err(err) => Some(json_result(id, tool_error(err))),
-            },
-            _ => Some(json_error(
+            )],
+            "tools/call" => {
+                if self.pending_roots_id.is_some() {
+                    self.deferred_tool_calls.push((id, params.clone()));
+                    return Vec::new();
+                }
+                let resp = match self.effective_roots() {
+                    Ok(roots) => handle_tools_call(roots, self.allow_any_path, id, params),
+                    Err(err) => json_result(id, tool_error(err)),
+                };
+                vec![resp]
+            }
+            _ => vec![json_error(
                 id,
                 -32601,
                 format!("Method not found: {method}"),
-            )),
+            )],
         }
     }
 }

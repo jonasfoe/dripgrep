@@ -338,35 +338,13 @@ impl WorkQueue {
 
 struct FileOutcome {
     events: Vec<SearchEvent>,
-    matches: u64,
-    warnings: u64,
-    has_begin: bool,
-    compressed_members_skipped: u64,
+    from_discovery: bool,
 }
 
 fn outcome_from_events(events: Vec<SearchEvent>) -> FileOutcome {
-    let has_begin = matches!(events.first(), Some(SearchEvent::Begin { .. }));
-    let mut matches = 0u64;
-    let mut warnings = 0u64;
-    let mut compressed_members_skipped = 0u64;
-    for ev in &events {
-        match ev {
-            SearchEvent::Match { .. } => matches += 1,
-            SearchEvent::Warning { code, .. } => {
-                warnings += 1;
-                if matches!(code, Some(WarningCode::CompressedArchiveSkipped)) {
-                    compressed_members_skipped += 1;
-                }
-            }
-            _ => {}
-        }
-    }
     FileOutcome {
         events,
-        matches,
-        warnings,
-        has_begin,
-        compressed_members_skipped,
+        from_discovery: false,
     }
 }
 
@@ -474,10 +452,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                             message: err.to_string(),
                         },
                     ],
-                    matches: 0,
-                    warnings: 1,
-                    has_begin: true,
-                    compressed_members_skipped: 0,
+                    from_discovery: false,
                 };
             }
             None => {
@@ -495,10 +470,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
                             message: "incomplete row-group results".to_owned(),
                         },
                     ],
-                    matches: 0,
-                    warnings: 1,
-                    has_begin: true,
-                    compressed_members_skipped: 0,
+                    from_discovery: false,
                 };
             }
         }
@@ -544,16 +516,13 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
         }
     }
 
-    let mut warnings = 0u64;
     if let Some(mut warn_ev) = depth_warning {
         if !coord.archive_path.is_empty() {
             warn_ev.set_archive_path(coord.archive_path.clone());
         }
-        warnings = 1;
         events.push(warn_ev);
     }
 
-    let total_matches = stats.total_matches();
     events.push(SearchEvent::End {
         path: coord.path.clone(),
         archive_path: coord.archive_path.clone(),
@@ -562,10 +531,7 @@ fn assemble_parquet_outcome(coord: &ParquetFileCoordinator) -> FileOutcome {
 
     FileOutcome {
         events,
-        matches: total_matches,
-        warnings,
-        has_begin: true,
-        compressed_members_skipped: 0,
+        from_discovery: false,
     }
 }
 
@@ -600,9 +566,7 @@ fn process_open_data_file(
                     format,
                 });
                 events.extend(inner_events);
-                let mut warnings = 0u64;
                 if let Some(warn_ev) = depth_warning {
-                    warnings = 1;
                     events.push(warn_ev);
                 }
                 events.push(SearchEvent::End {
@@ -612,10 +576,7 @@ fn process_open_data_file(
                 });
                 Some(FileOutcome {
                     events,
-                    matches: stats.total_matches(),
-                    warnings,
-                    has_begin: true,
-                    compressed_members_skipped: 0,
+                    from_discovery: false,
                 })
             }
             Ok(ParquetPlan::FanOut {
@@ -659,10 +620,7 @@ fn process_open_data_file(
                         message: err.to_string(),
                     },
                 ],
-                matches: 0,
-                warnings: 1,
-                has_begin: true,
-                compressed_members_skipped: 0,
+                from_discovery: false,
             }),
         },
         Format::ArrowIpc
@@ -684,10 +642,6 @@ fn process_open_data_file(
                 &mut |ev| match_events.push(ev),
             ) {
                 Ok(stats) => {
-                    let warnings = match_events
-                        .iter()
-                        .filter(|e| matches!(e, SearchEvent::Warning { .. }))
-                        .count() as u64;
                     let mut events = Vec::with_capacity(match_events.len() + 2);
                     events.push(SearchEvent::Begin {
                         path: path.clone(),
@@ -702,10 +656,7 @@ fn process_open_data_file(
                     });
                     Some(FileOutcome {
                         events,
-                        matches: stats.total_matches(),
-                        warnings,
-                        has_begin: true,
-                        compressed_members_skipped: 0,
+                        from_discovery: false,
                     })
                 }
                 Err(err) => Some(FileOutcome {
@@ -722,10 +673,7 @@ fn process_open_data_file(
                             message: err.to_string(),
                         },
                     ],
-                    matches: 0,
-                    warnings: 1,
-                    has_begin: true,
-                    compressed_members_skipped: 0,
+                    from_discovery: false,
                 }),
             }
         }
@@ -820,10 +768,7 @@ pub(crate) fn run_parallel_search(
                                     code: w.code,
                                     message: w.message,
                                 }],
-                                matches: 0,
-                                warnings: 1,
-                                has_begin: false,
-                                compressed_members_skipped: 0,
+                                from_discovery: true,
                             };
                             if !send_outcome(
                                 &disp_out,
@@ -1136,17 +1081,23 @@ pub(crate) fn run_parallel_search(
                 spill_budget.notify_cancel();
                 break;
             }
-            if outcome.has_begin {
-                summary.files_searched += 1;
-            }
-            summary.total_matches += outcome.matches;
-            summary.warnings += outcome.warnings;
-            summary.discovery.skipped_compressed_members += outcome.compressed_members_skipped;
             let mut stopped = false;
             for event in outcome.events {
                 match &event {
                     SearchEvent::Begin { format, .. } => {
+                        summary.files_searched += 1;
                         summary.discovery.record_scanned(*format);
+                    }
+                    SearchEvent::Match { .. } => {
+                        summary.total_matches += 1;
+                    }
+                    SearchEvent::Warning { code, .. } => {
+                        summary.warnings += 1;
+                        if !outcome.from_discovery
+                            && matches!(code, Some(WarningCode::CompressedArchiveSkipped))
+                        {
+                            summary.discovery.skipped_compressed_members += 1;
+                        }
                     }
                     SearchEvent::End { stats, .. } => {
                         summary.discovery.rows_scanned += stats.rows_scanned;
@@ -1154,7 +1105,6 @@ pub(crate) fn run_parallel_search(
                             summary.discovery.files_without_text_columns += 1;
                         }
                     }
-                    _ => {}
                 }
                 if sink(event).is_break() {
                     cancel.store(true, Ordering::Release);

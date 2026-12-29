@@ -300,3 +300,78 @@ fn catalog_cli_modes_and_exit_codes() {
     assert!(!search_out.contains("\"rows\""));
     assert!(!search_out.contains("\"rows_total\""));
 }
+
+#[test]
+fn catalog_clears_patterns_preserves_metadata_with_column_filter_and_tables_only() {
+    let dir = build_mixed_catalog_dir();
+    let root = dir.path();
+
+    // 1. `patterns` must be cleared in catalog mode
+    let mut cfg_pat = SearchConfig::new("ignored_pattern", vec![root.join("users.parquet")]);
+    cfg_pat.patterns = vec!["also_ignored_pattern".to_owned()];
+    let mut pat_entries = Vec::new();
+    catalog_paths(&cfg_pat, &mut |ev| {
+        if let CatalogEvent::Catalog(e) = ev {
+            pat_entries.push(e);
+        }
+    })
+    .expect("catalog with patterns");
+    assert_eq!(pat_entries.len(), 1);
+    assert!(!pat_entries[0].tables[0].columns.is_empty());
+
+    // 2. Single-table Parquet with `-c` preserves `rows: Some(4)`
+    let mut cfg_pq = SearchConfig::new("", vec![root.join("users.parquet")]);
+    cfg_pq.columns = vec!["em*".to_owned()];
+    let mut pq_entries = Vec::new();
+    catalog_paths(&cfg_pq, &mut |ev| {
+        if let CatalogEvent::Catalog(e) = ev {
+            pq_entries.push(e);
+        }
+    })
+    .expect("catalog parquet with -c");
+    assert_eq!(pq_entries.len(), 1);
+    assert_eq!(pq_entries[0].tables.len(), 1);
+    assert_eq!(pq_entries[0].tables[0].rows, Some(4));
+    assert_eq!(pq_entries[0].tables[0].columns.len(), 1);
+    assert_eq!(pq_entries[0].tables[0].columns[0].column, "email");
+
+    // 3. Multi-table SQLite with `-c` preserves `object_type` and drops non-matching tables
+    let mut cfg_db = SearchConfig::new("", vec![root.join("app.sqlite")]);
+    cfg_db.columns = vec!["email".to_owned()];
+    let mut db_entries = Vec::new();
+    catalog_paths(&cfg_db, &mut |ev| {
+        if let CatalogEvent::Catalog(e) = ev {
+            db_entries.push(e);
+        }
+    })
+    .expect("catalog sqlite with -c");
+    assert_eq!(db_entries.len(), 1);
+    assert_eq!(db_entries[0].tables.len(), 1);
+    assert_eq!(db_entries[0].tables[0].name.as_deref(), Some("accounts"));
+    assert_eq!(
+        db_entries[0].tables[0].object_type.as_deref(),
+        Some("table")
+    );
+    assert_eq!(db_entries[0].tables[0].columns.len(), 1);
+    assert_eq!(db_entries[0].tables[0].columns[0].column, "email");
+
+    // 4. `--scope tables` combined with `-c` keeps matching tables with empty `columns`
+    let mut cfg_tables = SearchConfig::new("", vec![root.join("app.sqlite")]);
+    cfg_tables.scope = SearchScope::tables_only();
+    cfg_tables.columns = vec!["email".to_owned()];
+    let mut tbl_entries = Vec::new();
+    catalog_paths(&cfg_tables, &mut |ev| {
+        if let CatalogEvent::Catalog(e) = ev {
+            tbl_entries.push(e);
+        }
+    })
+    .expect("catalog sqlite tables_only with -c");
+    assert_eq!(tbl_entries.len(), 1);
+    assert_eq!(tbl_entries[0].tables.len(), 1);
+    assert_eq!(tbl_entries[0].tables[0].name.as_deref(), Some("accounts"));
+    assert_eq!(
+        tbl_entries[0].tables[0].object_type.as_deref(),
+        Some("table")
+    );
+    assert!(tbl_entries[0].tables[0].columns.is_empty());
+}

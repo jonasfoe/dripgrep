@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP multi-root round-tripping, schema, and confinement hardening:** Disambiguated duplicate root basenames (`<parent>/<name>` / `#N`), round-tripped displayed `<label>/...` paths in tool calls, rejected outside-root paths uniformly before canonicalization, verified `capabilities.roots` is an object, advertised `hidden`/`glob`/`max_depth` on `head`, and rejected `max_columns_per_table: 0` in `catalog`.
 - **MCP 64 KiB truncation UTF-8 panic:** Clamped byte limits to valid UTF-8 character boundaries before searching for newlines when truncating oversized MCP output.
 - **Parallel cancellation and nested-archive spill deadlocks:** Fixed external cancellation deadlocks in `WorkQueue`/`EngineBudget` (and added periodic cancellation polling in the parallel receiver loop) and prevented re-entrant `TempSpillBudget` deadlocks on nested archives.
+- **Catalog filtering and metadata preservation:** Cleared `-e` patterns in `--catalog`, preserved table `object_type` and single-table row counts when filtering with `-c`/`--icolumn`, kept matching tables when combining `--scope tables` with `-c`, and retained pending entries across non-fatal in-scan warnings.
+- **`--where` fixed-string and scope handling:** Treated `*` and `?` literally in `--where` when `-F`/`--fixed-strings` is set, and rejected `--where` combined with scopes that exclude values (`--schema-only`, `--metadata-only`, or `--scope` without `values`).
+- **Early cancellation counts and path validation:** Reconciled single-threaded and parallel summary counts with delivered events on early cancellation, and replaced a TOCTOU path-existence check with a single metadata lookup.
+- **MCP pipelined tool calls during dynamic root discovery:** Queued `tools/call` requests arriving while a `roots/list` request is in flight and executed them in order once the client's roots response arrives.
 
 ## [0.8.0] - 2026-12-28
 

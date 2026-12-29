@@ -143,13 +143,16 @@ fn run_single_file_cancellable(
     }
 
     let mut cancelled_by_sink = false;
-    let mut in_scan_warnings = 0u64;
+    let mut delivered_matches = 0u64;
+    let mut delivered_warnings = 0u64;
     let res = search_file_cancellable(path, format, query, file_opts, cancel, &mut |ev| {
         if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
             return;
         }
-        if matches!(ev, SearchEvent::Warning { .. }) {
-            in_scan_warnings += 1;
+        match &ev {
+            SearchEvent::Match { .. } => delivered_matches += 1,
+            SearchEvent::Warning { .. } => delivered_warnings += 1,
+            _ => {}
         }
         if sink(ev).is_break() {
             cancelled_by_sink = true;
@@ -158,12 +161,11 @@ fn run_single_file_cancellable(
     });
 
     if cancelled_by_sink || cancel.load(Ordering::Relaxed) {
-        return (0, 0, 0, None);
+        return (delivered_matches, delivered_warnings, 0, None);
     }
 
     match res {
         Ok(stats) => {
-            let matches = stats.total_matches();
             let rows_scanned = stats.rows_scanned;
             let cols_scanned = stats.columns_scanned;
             if sink(SearchEvent::End {
@@ -175,9 +177,15 @@ fn run_single_file_cancellable(
             {
                 cancel.store(true, Ordering::Release);
             }
-            (matches, in_scan_warnings, rows_scanned, Some(cols_scanned))
+            (
+                delivered_matches,
+                delivered_warnings,
+                rows_scanned,
+                Some(cols_scanned),
+            )
         }
         Err(err) => {
+            delivered_warnings += 1;
             if sink(SearchEvent::Warning {
                 path: path.to_path_buf(),
                 archive_path: Vec::new(),
@@ -188,7 +196,7 @@ fn run_single_file_cancellable(
             {
                 cancel.store(true, Ordering::Release);
             }
-            (0, in_scan_warnings + 1, 0, None)
+            (delivered_matches, delivered_warnings, 0, None)
         }
     }
 }

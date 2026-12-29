@@ -144,7 +144,12 @@ pub struct Cli {
     pub tables: Vec<String>,
 
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
-    #[arg(long = "where", value_name = "COL:VALUE", help_heading = "Modes")]
+    #[arg(
+        long = "where",
+        value_name = "COL:VALUE",
+        help_heading = "Modes",
+        conflicts_with_all = ["schema_only", "metadata_only"]
+    )]
     pub where_clauses: Vec<String>,
 
     /// Regular expression (or literal string with -F) followed by optional paths, or paths only with --where, --catalog, or --head.
@@ -419,6 +424,12 @@ impl Cli {
         } else {
             SearchScope::default()
         };
+
+        if !self.where_clauses.is_empty() && !scope.values {
+            return Err(DripError::InvalidArgument(
+                "--where requires a scope that includes values (cannot be combined with --schema-only, --metadata-only, or --scope without values)".to_owned(),
+            ));
+        }
 
         let (pattern, paths) =
             if self.catalog || self.head || !self.where_clauses.is_empty() || !self.patterns.is_empty()

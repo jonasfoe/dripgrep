@@ -76,9 +76,10 @@ pub(crate) fn validate_walk_options(opts: &WalkOptions) -> Result<(), DripError>
 /// Validate that explicit CLI paths exist (or resolve to valid virtual `archive!/member` paths).
 pub(crate) fn validate_explicit_paths(paths: &[PathBuf]) -> Result<(), DripError> {
     for path in paths {
-        if path.exists() {
-            continue;
-        }
+        let err = match fs::metadata(path) {
+            Ok(_) => continue,
+            Err(err) => err,
+        };
         match resolve_virtual_archive_path(path) {
             ResolvedVirtualPath::ArchiveMember { .. } => continue,
             ResolvedVirtualPath::InvalidMember { raw_path, .. } => {
@@ -87,7 +88,6 @@ pub(crate) fn validate_explicit_paths(paths: &[PathBuf]) -> Result<(), DripError
                 )));
             }
             ResolvedVirtualPath::NotVirtual => {
-                let err = fs::metadata(path).expect_err("non-existent path metadata must fail");
                 return Err(DripError::Io(std::io::Error::new(
                     err.kind(),
                     format!("{}: {err}", path.display()),
@@ -908,6 +908,27 @@ mod tests {
                 "expected InvalidMember for {bad}"
             );
             assert!(validate_virtual_paths(&[p]).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_explicit_paths_handles_existing_missing_and_virtual() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("ok.csv");
+        let zip_path = dir.path().join("arc.zip");
+        fs::write(&plain, "a\n1\n").unwrap();
+        fs::write(&zip_path, b"").unwrap();
+
+        assert!(validate_explicit_paths(&[plain]).is_ok());
+
+        let virtual_path = PathBuf::from(format!("{}!/data.csv", zip_path.display()));
+        assert!(validate_explicit_paths(&[virtual_path]).is_ok());
+
+        let missing = dir.path().join("does_not_exist.csv");
+        let err = validate_explicit_paths(&[missing]).expect_err("missing path must fail");
+        match err {
+            DripError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected DripError::Io(NotFound), got {other:?}"),
         }
     }
 }

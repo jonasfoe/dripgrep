@@ -1674,6 +1674,63 @@ fn duckdb_where_exact_64bit_int_and_mixed_nested_decimal_variant() {
     );
 }
 
+#[test]
+fn where_respects_fixed_strings_and_rejects_non_value_scopes() {
+    use dripgrep::matcher::{FieldPredicate, MatcherOptions};
+
+    let fixed_opts = MatcherOptions {
+        fixed_strings: true,
+        ..MatcherOptions::default()
+    };
+    let pred = FieldPredicate::parse("code:a*b", fixed_opts).expect("parse fixed predicate");
+    assert!(pred.matches_str("a*b"));
+    assert!(!pred.matches_str("axxxb"));
+    assert_eq!(pred.case_sensitive_prefix(), Some("a*b"));
+
+    let dir = tempdir().expect("tempdir");
+    let csv = dir.path().join("items.csv");
+    fs::write(&csv, "code\na*b\naxxxb\n").expect("write csv");
+
+    let mut cfg = SearchConfig::new_where(vec!["code:a*b".to_owned()], vec![csv.clone()]);
+    cfg.matcher.fixed_strings = true;
+    let evs = collect_events(&cfg);
+    let hits: Vec<&str> = evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { value, .. },
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hits, vec!["a*b"]);
+
+    // CLI rejects --where combined with non-value scopes
+    let bin = env!("CARGO_BIN_EXE_dripgrep");
+    for extra in [
+        vec!["--schema-only"],
+        vec!["--metadata-only"],
+        vec!["--scope", "schema"],
+        vec!["--scope", "tables,metadata"],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(["--where", "code:a*b"])
+            .args(&extra)
+            .arg(&csv)
+            .output()
+            .expect("run dripgrep");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {extra:?}, got {:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 
 
 

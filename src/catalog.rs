@@ -80,6 +80,7 @@ struct PendingCatalog {
     archive_path: Vec<String>,
     format: Format,
     tables: Vec<CatalogTable>,
+    matched_tables: Vec<bool>,
     table_indices: HashMap<Option<String>, usize>,
 }
 
@@ -90,16 +91,17 @@ impl PendingCatalog {
             archive_path,
             format,
             tables: Vec::new(),
+            matched_tables: Vec::new(),
             table_indices: HashMap::new(),
         }
     }
 
-    fn ensure_table(
+    fn ensure_table_idx(
         &mut self,
         name: Option<String>,
         object_type: Option<String>,
         rows: Option<u64>,
-    ) -> &mut CatalogTable {
+    ) -> usize {
         if let Some(&idx) = self.table_indices.get(&name) {
             let tbl = &mut self.tables[idx];
             if tbl.object_type.is_none() && object_type.is_some() {
@@ -108,7 +110,7 @@ impl PendingCatalog {
             if tbl.rows.is_none() && rows.is_some() {
                 tbl.rows = rows;
             }
-            return tbl;
+            return idx;
         }
         let idx = self.tables.len();
         self.table_indices.insert(name.clone(), idx);
@@ -119,7 +121,8 @@ impl PendingCatalog {
             columns: Vec::new(),
             columns_truncated: None,
         });
-        &mut self.tables[idx]
+        self.matched_tables.push(false);
+        idx
     }
 }
 
@@ -148,16 +151,25 @@ pub fn catalog_paths_cancellable(
 ) -> Result<CatalogSummary, DripError> {
     let mut inner = config.clone();
     inner.pattern = String::new();
+    inner.patterns.clear();
     inner.where_clauses.clear();
-    inner.scope = if config.scope.tables && !config.scope.schema {
+    let col_filter = crate::matcher::ColumnFilter::new(&config.columns, &config.icolumns)?;
+    let tables_only = config.scope.tables && !config.scope.schema;
+    let has_col_filter = !col_filter.is_empty();
+    inner.scope = if tables_only && !has_col_filter {
         SearchScope::tables_only()
     } else {
         SearchScope::schema_only()
     };
+    if has_col_filter {
+        // Filter columns in the catalog collector instead of inside adapters so
+        // multi-table adapters still emit table `object_type` and `rows` metadata.
+        inner.columns.clear();
+        inner.icolumns.clear();
+    }
     let max_cols_per_table = config.max_count.map(|n| n as usize);
     inner.max_count = None;
 
-    let has_col_filter = !config.columns.is_empty() || !config.icolumns.is_empty();
     let has_table_filter = !config.tables.is_empty();
     let mut summary = CatalogSummary::default();
     let mut pending: Option<PendingCatalog> = None;
@@ -177,7 +189,7 @@ pub fn catalog_paths_cancellable(
                     MatchKind::Table {
                         object_type, rows, ..
                     } => {
-                        cur.ensure_table(table, Some(object_type), rows);
+                        cur.ensure_table_idx(table, Some(object_type), rows);
                     }
                     MatchKind::Schema {
                         column,
@@ -185,17 +197,27 @@ pub fn catalog_paths_cancellable(
                         data_type,
                         ..
                     } => {
-                        let tbl = cur.ensure_table(table, None, None);
-                        if let Some(limit) = max_cols_per_table
-                            && tbl.columns.len() >= limit
-                        {
-                            *tbl.columns_truncated.get_or_insert(0) += 1;
-                        } else {
-                            tbl.columns.push(CatalogColumn {
-                                column,
-                                field_path,
-                                data_type,
-                            });
+                        if has_col_filter {
+                            let full_path = format_column_path(&column, field_path.as_deref());
+                            if !col_filter.matches_path(full_path.as_ref()) {
+                                return ControlFlow::Continue(());
+                            }
+                        }
+                        let idx = cur.ensure_table_idx(table, None, None);
+                        cur.matched_tables[idx] = true;
+                        if !tables_only {
+                            let tbl = &mut cur.tables[idx];
+                            if let Some(limit) = max_cols_per_table
+                                && tbl.columns.len() >= limit
+                            {
+                                *tbl.columns_truncated.get_or_insert(0) += 1;
+                            } else {
+                                tbl.columns.push(CatalogColumn {
+                                    column,
+                                    field_path,
+                                    data_type,
+                                });
+                            }
                         }
                     }
                     MatchKind::Value { .. } | MatchKind::Metadata { .. } => {}
@@ -209,16 +231,9 @@ pub fn catalog_paths_cancellable(
             code,
             message,
         } => {
-            // Fatal per-file warnings arrive directly after Begin with no End.
-            // Keep pending state for non-fatal warnings like `depth_truncated`
-            // (which are emitted right before End).
-            if !matches!(code, Some(WarningCode::DepthTruncated))
-                && pending
-                    .as_ref()
-                    .is_some_and(|p| p.path == path && p.archive_path == archive_path)
-            {
-                pending = None;
-            }
+            // Fatal per-file warnings emit no `End` event and the next `Begin`
+            // replaces `pending`, so keep `pending` intact for non-fatal in-scan
+            // warnings (e.g. `depth_truncated` or a broken virtual table).
             summary.warnings += 1;
             sink(CatalogEvent::Warning {
                 path,
@@ -232,7 +247,12 @@ pub fn catalog_paths_cancellable(
                 return ControlFlow::Continue(());
             };
             if has_col_filter {
-                cur.tables.retain(|t| !t.columns.is_empty() || t.columns_truncated.is_some());
+                cur.tables = cur
+                    .tables
+                    .into_iter()
+                    .zip(cur.matched_tables)
+                    .filter_map(|(tbl, matched)| matched.then_some(tbl))
+                    .collect();
                 if cur.tables.is_empty() {
                     return ControlFlow::Continue(());
                 }
@@ -246,7 +266,8 @@ pub fn catalog_paths_cancellable(
                     columns: Vec::new(),
                     columns_truncated: None,
                 });
-            } else if cur.tables.len() == 1
+            }
+            if cur.tables.len() == 1
                 && cur.tables[0].name.is_none()
                 && cur.tables[0].rows.is_none()
             {

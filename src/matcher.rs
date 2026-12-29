@@ -144,7 +144,7 @@ impl FieldPredicate {
         let case_insensitive =
             opts.ignore_case || (opts.smart_case && !val.chars().any(char::is_uppercase));
 
-        let string_glob = if val.contains('*') || val.contains('?') {
+        let string_glob = if !opts.fixed_strings && (val.contains('*') || val.contains('?')) {
             Some(
                 GlobBuilder::new(val)
                     .case_insensitive(case_insensitive)
@@ -344,6 +344,9 @@ impl FieldPredicate {
     pub fn case_sensitive_prefix(&self) -> Option<&str> {
         if self.case_insensitive {
             return None;
+        }
+        if self.string_glob.is_none() {
+            return (!self.raw_value.is_empty()).then_some(self.raw_value.as_str());
         }
         let cutoff = self
             .raw_value

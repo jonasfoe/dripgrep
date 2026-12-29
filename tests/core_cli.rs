@@ -1608,3 +1608,54 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
     }
 }
 
+#[test]
+fn early_cancel_summary_matches_delivered_events_single_and_multi_thread() {
+    use std::ops::ControlFlow;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use dripgrep::search_paths_cancellable;
+
+    let dir = tempdir().unwrap();
+    for i in 0..4 {
+        let mut body = String::from("val\n");
+        for r in 0..10 {
+            body.push_str(&format!("hit_{i}_{r}\n"));
+        }
+        fs::write(dir.path().join(format!("f{i}.csv")), body).unwrap();
+    }
+
+    for threads in [1, 4] {
+        let mut cfg = SearchConfig::new("hit_", vec![dir.path().to_path_buf()]);
+        cfg.threads = threads;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut seen_matches = 0u64;
+        let mut seen_begins = 0u64;
+        let summary = search_paths_cancellable(&cfg, cancel, &mut |ev| match ev {
+            SearchEvent::Begin { .. } => {
+                seen_begins += 1;
+                ControlFlow::Continue(())
+            }
+            SearchEvent::Match { .. } => {
+                seen_matches += 1;
+                if seen_matches >= 3 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .expect("cancellable search succeeds");
+
+        assert_eq!(seen_matches, 3, "threads={threads}");
+        assert_eq!(
+            summary.total_matches, seen_matches,
+            "summary.total_matches diverged from delivered matches (threads={threads})"
+        );
+        assert_eq!(
+            summary.files_searched, seen_begins,
+            "summary.files_searched diverged from delivered Begin events (threads={threads})"
+        );
+    }
+}
+

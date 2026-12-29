@@ -1798,3 +1798,57 @@ fn mcp_initialize_requires_roots_capability_to_be_object() {
     assert_eq!(lines.len(), 1, "unexpected roots/list request: {lines:?}");
 }
 
+#[test]
+fn mcp_defers_pipelined_tools_call_until_roots_list_response() {
+    let fallback = tempdir().expect("fallback tempdir");
+    let client_root = tempdir().expect("client root tempdir");
+    fs::write(fallback.path().join("fallback.csv"), "k\nfallback_marker\n").unwrap();
+    fs::write(client_root.path().join("client.csv"), "k\nclient_marker\n").unwrap();
+
+    let client_uri = path_to_file_uri(client_root.path());
+    let input = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": { "roots": {} } }
+        })
+        .to_string(),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+        // Pipelined tools/call arrives BEFORE the client replies to `roots/list`.
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "marker" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": "dripgrep-roots-1",
+            "result": { "roots": [{ "uri": client_uri, "name": "client" }] }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut out = Vec::new();
+    run_mcp_server_with_policy(
+        McpRootPolicy::Dynamic {
+            fallback_cwd: fallback.path().to_path_buf(),
+        },
+        Cursor::new(input.into_bytes()),
+        &mut out,
+    )
+    .expect("mcp loop succeeds");
+
+    let msgs: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(msgs.len(), 3, "expected initialize, roots/list, deferred tools/call: {msgs:?}");
+    assert_eq!(msgs[0]["id"], 1);
+    assert_eq!(msgs[1]["method"], "roots/list");
+    assert_eq!(msgs[2]["id"], 2);
+    let txt = msgs[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt.contains("client_marker"), "expected match from dynamic client root: {txt}");
+    assert!(!txt.contains("fallback_marker"), "must not search fallback cwd: {txt}");
+}
+
