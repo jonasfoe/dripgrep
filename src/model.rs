@@ -51,7 +51,7 @@ pub const FORMAT_SPECS: &[FormatSpec] = &[
         id: "parquet",
         label: "Parquet",
         aliases: &["pq"],
-        extensions: &[".parquet"],
+        extensions: &[".parquet", ".geoparquet"],
         has_plain_text: false,
         default_enabled: true,
     },
@@ -453,7 +453,7 @@ impl Format {
             return None;
         }
         match ext {
-            "parquet" => Some(Self::Parquet),
+            "parquet" | "geoparquet" => Some(Self::Parquet),
             "arrow" | "arrows" | "ipc" | "feather" => Some(Self::ArrowIpc),
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),

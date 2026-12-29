@@ -189,6 +189,7 @@ impl FieldPredicate {
             DataType::UInt32 => self.value_u64.is_some_and(|v| u32::try_from(v).is_ok()),
             DataType::UInt64 => self.value_u64.is_some(),
             DataType::Float32 | DataType::Float64 => self.value_f64.is_some(),
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => true,
             DataType::Boolean => self.value_bool.is_some(),
             _ => false,
         }
@@ -232,17 +233,15 @@ impl FieldPredicate {
         if trimmed != cell && self.matches_str(trimmed) {
             return true;
         }
-        if let Some(target) = self.value_i64
-            && trimmed.parse::<i64>().ok() == Some(target)
-        {
-            return true;
-        }
-        if let Some(target) = self.value_u64
-            && trimmed.parse::<u64>().ok() == Some(target)
-        {
-            return true;
-        }
-        if let Some(target) = self.value_f64
+        if let Ok(v) = trimmed.parse::<i64>() {
+            if self.matches_i64(v) {
+                return true;
+            }
+        } else if let Ok(v) = trimmed.parse::<u64>() {
+            if self.matches_u64(v) {
+                return true;
+            }
+        } else if let Some(target) = self.value_f64
             && trimmed
                 .parse::<f64>()
                 .ok()
@@ -267,10 +266,14 @@ impl FieldPredicate {
         match val {
             serde_json::Value::String(s) => self.matches_str(s).then(|| s.clone()),
             serde_json::Value::Number(n) => {
-                let matched = n.as_i64().is_some_and(|v| self.value_i64 == Some(v))
-                    || n.as_u64().is_some_and(|v| self.value_u64 == Some(v))
-                    || n.as_f64()
-                        .is_some_and(|v| v.is_finite() && self.value_f64 == Some(v));
+                let matched = if let Some(v) = n.as_i64() {
+                    self.matches_i64(v)
+                } else if let Some(v) = n.as_u64() {
+                    self.matches_u64(v)
+                } else {
+                    n.as_f64()
+                        .is_some_and(|v| v.is_finite() && self.value_f64 == Some(v))
+                };
                 matched.then(|| n.to_string())
             }
             serde_json::Value::Bool(b) => (self.value_bool == Some(*b)).then(|| b.to_string()),
@@ -299,14 +302,52 @@ impl FieldPredicate {
         (!self.case_insensitive && self.string_glob.is_none()).then_some(self.raw_value.as_str())
     }
 
-    /// Return a non-empty literal prefix before any `*` or `?` wildcard when case-sensitive.
+    /// Match a signed 64-bit integer without losing precision above 2^53.
+    pub fn matches_i64(&self, v: i64) -> bool {
+        if self.value_i64 == Some(v) {
+            return true;
+        }
+        if v >= 0 && self.value_u64 == Some(v as u64) {
+            return true;
+        }
+        if self.value_i64.is_none()
+            && self.value_u64.is_none()
+            && v.unsigned_abs() <= (1u64 << 53)
+            && let Some(f) = self.value_f64
+        {
+            return f == v as f64;
+        }
+        false
+    }
+
+    /// Match an unsigned 64-bit integer without losing precision above 2^53.
+    pub fn matches_u64(&self, v: u64) -> bool {
+        if self.value_u64 == Some(v) {
+            return true;
+        }
+        if let Ok(iv) = i64::try_from(v)
+            && self.value_i64 == Some(iv)
+        {
+            return true;
+        }
+        if self.value_i64.is_none()
+            && self.value_u64.is_none()
+            && v <= (1u64 << 53)
+            && let Some(f) = self.value_f64
+        {
+            return f == v as f64;
+        }
+        false
+    }
+
+    /// Return a non-empty literal prefix before any glob metacharacter when case-sensitive.
     pub fn case_sensitive_prefix(&self) -> Option<&str> {
         if self.case_insensitive {
             return None;
         }
         let cutoff = self
             .raw_value
-            .find(['*', '?'])
+            .find(['*', '?', '[', ']', '{', '}', '\\'])
             .unwrap_or(self.raw_value.len());
         let prefix = &self.raw_value[..cutoff];
         (!prefix.is_empty()).then_some(prefix)

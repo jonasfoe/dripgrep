@@ -159,7 +159,7 @@ pub struct PasswordStore {
     global_fallbacks: Vec<String>,
     try_default_passwords: bool,
     max_attempts: usize,
-    archive_cache: Mutex<HashMap<PathBuf, String>>,
+    archive_cache: Mutex<HashMap<(PathBuf, Vec<String>), String>>,
 }
 
 impl fmt::Debug for PasswordStore {
@@ -252,19 +252,19 @@ impl PasswordStore {
             && !self.try_default_passwords
     }
 
-    /// Cache a working password for `archive_path` in memory for the current search run.
-    pub fn cache_archive_password(&self, archive_path: &Path, password: &str) {
+    /// Cache a working password for `archive_path` (at nested `chain`) in memory for the current run.
+    pub fn cache_archive_password(&self, archive_path: &Path, chain: &[String], password: &str) {
         if let Ok(mut guard) = self.archive_cache.lock() {
-            guard.insert(archive_path.to_path_buf(), password.to_owned());
+            guard.insert((archive_path.to_path_buf(), chain.to_vec()), password.to_owned());
         }
     }
 
-    /// Retrieve a previously cached working password for `archive_path`, if any.
-    pub fn cached_archive_password(&self, archive_path: &Path) -> Option<String> {
+    /// Retrieve a previously cached working password for `archive_path` (at nested `chain`), if any.
+    pub fn cached_archive_password(&self, archive_path: &Path, chain: &[String]) -> Option<String> {
         self.archive_cache
             .lock()
             .ok()
-            .and_then(|guard| guard.get(archive_path).cloned())
+            .and_then(|guard| guard.get(&(archive_path.to_path_buf(), chain.to_vec())).cloned())
     }
 
     /// Resolve ordered, deduplicated candidate passwords for `target`, capped by `max_attempts`.
@@ -293,7 +293,7 @@ impl PasswordStore {
             .map(|n| n.to_string_lossy().into_owned());
 
         if target.archive_path.is_empty() {
-            if let Some(cached) = self.cached_archive_password(target.path)
+            if let Some(cached) = self.cached_archive_password(target.path, &[])
                 && !push_candidate(&cached)
             {
                 return out;
@@ -351,11 +351,45 @@ impl PasswordStore {
                 }
             }
 
-            // Tier 2: cached working password of the enclosing archive
-            if let Some(cached) = self.cached_archive_password(target.path)
-                && !push_candidate(&cached)
-            {
-                return out;
+            // Tier 2a: cached working password of the enclosing archive chain (innermost to outer)
+            for depth in (0..target.archive_path.len()).rev() {
+                if let Some(cached) =
+                    self.cached_archive_password(target.path, &target.archive_path[..depth])
+                    && !push_candidate(&cached)
+                {
+                    return out;
+                }
+            }
+
+            // Tier 2b: rules matching an enclosing archive path/basename
+            for depth in (1..target.archive_path.len()).rev() {
+                let prefix = target.archive_path[..depth].join("!/");
+                let enc_full = format!("{norm_path}!/{prefix}");
+                let enc_base = basename.as_deref().map(|b| format!("{b}!/{prefix}"));
+                for rule in &self.glob_rules {
+                    if !rule.has_archive_sep {
+                        continue;
+                    }
+                    let matched = rule.matcher.is_match(&enc_full)
+                        || enc_base
+                            .as_deref()
+                            .is_some_and(|b| rule.matcher.is_match(b));
+                    if matched && !push_candidate(&rule.password) {
+                        return out;
+                    }
+                }
+            }
+            for rule in &self.glob_rules {
+                if rule.has_archive_sep {
+                    continue;
+                }
+                let matched = rule.matcher.is_match(&norm_path)
+                    || basename
+                        .as_deref()
+                        .is_some_and(|b| rule.matcher.is_match(b));
+                if matched && !push_candidate(&rule.password) {
+                    return out;
+                }
             }
         }
 
@@ -478,7 +512,7 @@ mod tests {
         .unwrap();
 
         // Simulate having already unlocked the enclosing archive
-        store.cache_archive_password(Path::new("backups/q4.zip"), "zip_pw");
+        store.cache_archive_password(Path::new("backups/q4.zip"), &[], "zip_pw");
 
         // Top-level archive lookup uses cached archive password first without duplicates
         let archive_cands = store.candidates(CredentialTarget::file(Path::new("backups/q4.zip")));
@@ -512,5 +546,48 @@ mod tests {
         })
         .unwrap_err();
         assert!(!err.to_string().contains("super_secret_pw"));
+    }
+
+    #[test]
+    fn archive_member_fallback_and_nested_cache_isolation() {
+        let store = PasswordStore::from_config(&PasswordConfig {
+            rules: vec![
+                "outer.zip:outer_pw".to_owned(),
+                "outer.zip!/inner.zip:inner_pw".to_owned(),
+            ],
+            files: Vec::new(),
+            try_default_passwords: false,
+            read_env: false,
+        })
+        .unwrap();
+
+        let inner_chain = vec!["inner.zip".to_owned()];
+        let sibling_chain = vec!["sibling.zip".to_owned()];
+        let deep_member = vec!["inner.zip".to_owned(), "data.csv".to_owned()];
+        let sibling_member = vec!["sibling.zip".to_owned(), "data.csv".to_owned()];
+
+        store.cache_archive_password(Path::new("dir/outer.zip"), &inner_chain, "cached_inner");
+
+        let deep_cands = store.candidates(CredentialTarget::archive_member(
+            Path::new("dir/outer.zip"),
+            &deep_member,
+        ));
+        assert_eq!(deep_cands, vec!["cached_inner", "inner_pw", "outer_pw"]);
+
+        let sib_cands = store.candidates(CredentialTarget::archive_member(
+            Path::new("dir/outer.zip"),
+            &sibling_member,
+        ));
+        assert!(!sib_cands.contains(&"cached_inner".to_owned()));
+        assert!(!sib_cands.contains(&"inner_pw".to_owned()));
+        assert_eq!(sib_cands, vec!["outer_pw"]);
+
+        let outer_cands = store.candidates(CredentialTarget::file(Path::new("dir/outer.zip")));
+        assert_eq!(outer_cands, vec!["outer_pw"]);
+
+        assert_eq!(
+            store.cached_archive_password(Path::new("dir/outer.zip"), &sibling_chain),
+            None
+        );
     }
 }

@@ -124,19 +124,11 @@ fn is_variant_text_like(variant_type: &str) -> bool {
 }
 
 fn matches_i64_pred(pred: &FieldPredicate, v: i64) -> Option<String> {
-    let matched = pred.value_i64() == Some(v)
-        || (v >= 0 && pred.value_u64() == Some(v as u64))
-        || pred.value_f64().is_some_and(|f| f == v as f64);
-    matched.then(|| v.to_string())
+    pred.matches_i64(v).then(|| v.to_string())
 }
 
 fn matches_u64_pred(pred: &FieldPredicate, v: u64) -> Option<String> {
-    let matched = pred.value_u64() == Some(v)
-        || i64::try_from(v)
-            .ok()
-            .is_some_and(|iv| pred.value_i64() == Some(iv))
-        || pred.value_f64().is_some_and(|f| f == v as f64);
-    matched.then(|| v.to_string())
+    pred.matches_u64(v).then(|| v.to_string())
 }
 
 fn matches_duckdb_value(
@@ -837,7 +829,69 @@ fn search_duckdb_table_where(
             }
             stats.rows_scanned += row_offset;
             return Ok(());
-        } else if preds.len() == 1 {
+        } else {
+            // Try projecting non-nested unstreamable columns (e.g. VARIANT/DECIMAL) as VARCHAR
+            // alongside nested columns so multi-clause `--where` still streams via Arrow.
+            let mixed_select = ordered_indices
+                .iter()
+                .map(|&idx| {
+                    let name = cols[idx].name.as_str();
+                    let quoted = quote_duckdb_ident(name);
+                    if arrow_nested.contains_key(name)
+                        || can_stream_duckdb_arrow_cols(conn, qualified_table, &[name])
+                    {
+                        quoted
+                    } else {
+                        format!("CAST({quoted} AS VARCHAR) AS {quoted}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let probe_sql = format!("SELECT {mixed_select} FROM {qualified_table} LIMIT 0");
+            let can_mixed_stream = conn
+                .prepare(&probe_sql)
+                .and_then(|mut stmt| stmt.stream_arrow([]).map(|_| ()))
+                .is_ok();
+            if can_mixed_stream {
+                stats.columns_scanned += ordered_indices.len();
+                let sql = format!("SELECT {mixed_select} FROM {qualified_table}");
+                let mut stmt = conn.prepare(&sql)?;
+                let stream = stmt.stream_arrow([])?;
+                let mut row_offset = 0u64;
+                let mut dummy_truncated = false;
+                for batch_res in stream {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let batch = batch_res?;
+                    let batch_rows = batch.num_rows() as u64;
+                    let remaining = opts
+                        .max_count
+                        .map(|limit| limit.saturating_sub(stats.total_matches()));
+                    stats.value_matches += search_record_batch_where_filtered(
+                        path,
+                        Some(table_label),
+                        &batch,
+                        row_offset,
+                        preds,
+                        col_filter,
+                        scan,
+                        &mut dummy_truncated,
+                        remaining,
+                        sink,
+                    );
+                    row_offset += batch_rows;
+                    if let Some(limit) = opts.max_count
+                        && stats.total_matches() >= limit
+                    {
+                        break;
+                    }
+                }
+                stats.rows_scanned += row_offset;
+                return Ok(());
+            }
+        }
+        if preds.len() == 1 {
             // Fall back to Arrow-only for nested columns and SQL for remaining columns.
             let mut arrow_names = Vec::new();
             let mut sql_indices = Vec::new();

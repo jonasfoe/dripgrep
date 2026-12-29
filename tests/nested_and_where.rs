@@ -1508,5 +1508,172 @@ fn parquet_row_group_minmax_bloom_dictionary_pruning_and_fallback() {
     );
 }
 
+#[test]
+fn where_exact_64bit_ints_parquet_glob_prefix_and_geoparquet() {
+    let dir = tempdir().unwrap();
+
+    // 1. Exact 64-bit integer matching above 2^53 across CSV, JSONL, and SQLite
+    let csv_path = dir.path().join("big_ids.csv");
+    fs::write(
+        &csv_path,
+        "id,label\n9007199254740992,exact\n9007199254740993,neighbor\n",
+    )
+    .unwrap();
+    let jsonl_path = dir.path().join("big_ids.jsonl");
+    fs::write(
+        &jsonl_path,
+        "{\"id\":9007199254740992,\"label\":\"exact\"}\n{\"id\":9007199254740993,\"label\":\"neighbor\"}\n",
+    )
+    .unwrap();
+    let sqlite_path = dir.path().join("big_ids.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER, label TEXT);
+             INSERT INTO t VALUES (9007199254740992, 'exact'), (9007199254740993, 'neighbor');",
+        )
+        .unwrap();
+    }
+
+    for path in [&csv_path, &jsonl_path, &sqlite_path] {
+        let evs = collect_events(&SearchConfig::new_where(
+            vec!["id:9007199254740992".to_owned()],
+            vec![path.clone()],
+        ));
+        let vals: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                SearchEvent::Match {
+                    kind: MatchKind::Value { value, .. },
+                    ..
+                } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vals, vec!["9007199254740992"], "path={path:?}");
+    }
+
+    // 2. Parquet & .geoparquet glob-metacharacter prefix pruning (`[A-Z]*`, `{prod,stage}*`)
+    let schema = Arc::new(Schema::new(vec![Field::new("tag", DataType::Utf8, false)]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec![
+            "Alpha", "beta", "prod_1", "stage_1", "dev_1",
+        ])) as ArrayRef],
+    )
+    .unwrap();
+    let geopq_path = dir.path().join("regions.geoparquet");
+    {
+        let f = fs::File::create(&geopq_path).unwrap();
+        let mut w = ArrowWriter::try_new(f, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+    assert_eq!(
+        dripgrep::model::Format::from_member_name("nested/regions.geoparquet"),
+        Some(dripgrep::model::Format::Parquet)
+    );
+
+    let bracket_evs = collect_events(&SearchConfig::new_where(
+        vec!["tag:[A-Z]*".to_owned()],
+        vec![geopq_path.clone()],
+    ));
+    let bracket_vals: Vec<_> = bracket_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { value, .. },
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bracket_vals, vec!["Alpha"]);
+
+    let brace_evs = collect_events(&SearchConfig::new_where(
+        vec!["tag:{prod,stage}*".to_owned()],
+        vec![geopq_path],
+    ));
+    let brace_vals: Vec<_> = brace_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { value, .. },
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(brace_vals, vec!["prod_1", "stage_1"]);
+}
+
+#[cfg(feature = "duckdb")]
+#[test]
+fn duckdb_where_exact_64bit_int_and_mixed_nested_decimal_variant() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("mixed.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (
+                id BIGINT,
+                price DECIMAL(10,2),
+                meta STRUCT(env VARCHAR),
+                extra VARIANT
+            );
+            INSERT INTO items VALUES
+                (9007199254740992, 12.34, {'env': 'prod'}, 'v_hit'::VARIANT),
+                (9007199254740993, 56.78, {'env': 'stage'}, 'v_miss'::VARIANT);",
+        )
+        .unwrap();
+    }
+
+    // 1. Exact 64-bit integer matching in DuckDB
+    let id_evs = collect_events(&SearchConfig::new_where(
+        vec!["id:9007199254740992".to_owned()],
+        vec![db_path.clone()],
+    ));
+    let id_vals: Vec<_> = id_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match {
+                kind: MatchKind::Value { value, .. },
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(id_vals, vec!["9007199254740992"]);
+
+    // 2. Multi-clause --where mixing nested STRUCT with DECIMAL
+    let dec_evs = collect_events(&SearchConfig::new_where(
+        vec!["meta.env:prod".to_owned(), "price:12.34".to_owned()],
+        vec![db_path.clone()],
+    ));
+    assert_eq!(
+        dec_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { kind: MatchKind::Value { .. }, .. }))
+            .count(),
+        2,
+        "expected nested + decimal matches: {dec_evs:?}"
+    );
+
+    // 3. Multi-clause --where mixing nested STRUCT with VARIANT
+    let var_evs = collect_events(&SearchConfig::new_where(
+        vec!["meta.env:prod".to_owned(), "extra:v_hit".to_owned()],
+        vec![db_path],
+    ));
+    assert_eq!(
+        var_evs
+            .iter()
+            .filter(|ev| matches!(ev, SearchEvent::Match { kind: MatchKind::Value { .. }, .. }))
+            .count(),
+        2,
+        "expected nested + variant matches: {var_evs:?}"
+    );
+}
+
+
 
 

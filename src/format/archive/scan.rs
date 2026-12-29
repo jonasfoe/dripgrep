@@ -64,13 +64,13 @@ impl<'a> ArchiveContext<'a> {
         }
     }
 
-    fn cache_archive_password(&self, pw: &str) {
+    fn cache_archive_password(&self, chain: &[String], pw: &str) {
         let store = match &self.mode {
             ArchiveMode::Search { file_opts, .. } => file_opts.passwords.as_ref(),
             ArchiveMode::Head { head_opts, .. } => head_opts.passwords.as_ref(),
         };
         if let Some(store) = store {
-            store.cache_archive_password(self.outer_path, pw);
+            store.cache_archive_password(self.outer_path, chain, pw);
         }
     }
 
@@ -575,7 +575,7 @@ impl<'a> ArchiveContext<'a> {
     ) {
         let candidates = self.password_candidates(CredentialTarget::archive_member(
             self.outer_path,
-            parent_archive_path,
+            &child_path,
         ));
 
         if candidates.is_empty() {
@@ -606,7 +606,7 @@ impl<'a> ArchiveContext<'a> {
                     ) {
                         Ok(None) => return,
                         Ok(Some(extracted)) => {
-                            self.cache_archive_password(&pw);
+                            self.cache_archive_password(parent_archive_path, &pw);
                             let res = self.scan_extracted_nested_archive(
                                 nested_kind,
                                 extracted,
@@ -665,7 +665,7 @@ impl<'a> ArchiveContext<'a> {
     ) {
         let candidates = self.password_candidates(CredentialTarget::archive_member(
             self.outer_path,
-            parent_archive_path,
+            &child_path,
         ));
 
         if candidates.is_empty() {
@@ -701,7 +701,7 @@ impl<'a> ArchiveContext<'a> {
                     ) {
                         Ok(None) => return,
                         Ok(Some(ExtractedData::Memory(bytes))) => {
-                            self.cache_archive_password(&pw);
+                            self.cache_archive_password(parent_archive_path, &pw);
                             let _ = self.search_stream_member(
                                 child_path,
                                 member_name,
@@ -710,7 +710,7 @@ impl<'a> ArchiveContext<'a> {
                             return;
                         }
                         Ok(Some(ExtractedData::TempFile(tf, _permit))) => {
-                            self.cache_archive_password(&pw);
+                            self.cache_archive_password(parent_archive_path, &pw);
                             if let Ok(file) = File::open(&tf) {
                                 let _ = self.search_stream_member(child_path, member_name, file);
                             }
@@ -1035,7 +1035,7 @@ impl<'a> ArchiveContext<'a> {
 
             match probe_res {
                 Ok(()) => {
-                    self.cache_archive_password(&pw);
+                    self.cache_archive_password(&parent_archive_path, &pw);
                     match &mut self.mode {
                         ArchiveMode::Search { emit, .. } => {
                             for batch in buf_search {

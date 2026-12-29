@@ -3,8 +3,8 @@ use std::path::Path;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowDictionaryKeyType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, DictionaryArray, RecordBatch};
 use arrow_schema::{DataType, Schema};
@@ -978,6 +978,28 @@ fn scan_where_scalar_array(
                 }
             }
         }
+        DataType::Decimal128(_, _) => {
+            let arr = array.as_primitive::<Decimal128Type>();
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    let s = arr.value_as_string(i);
+                    if pred.matches_text_cell(&s) && !on_hit(i, owned_fp.clone(), s) {
+                        break;
+                    }
+                }
+            }
+        }
+        DataType::Decimal256(_, _) => {
+            let arr = array.as_primitive::<Decimal256Type>();
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    let s = arr.value_as_string(i);
+                    if pred.matches_text_cell(&s) && !on_hit(i, owned_fp.clone(), s) {
+                        break;
+                    }
+                }
+            }
+        }
         DataType::Boolean => {
             let Some(target) = pred.value_bool() else { return; };
             let arr = array.as_boolean();
@@ -1160,6 +1182,14 @@ fn match_where_scalar_at(
         DataType::Float64 => {
             let v = array.as_primitive::<Float64Type>().value(idx);
             pred.value_f64().filter(|t| *t == v).map(|_| v.to_string())
+        }
+        DataType::Decimal128(_, _) => {
+            let s = array.as_primitive::<Decimal128Type>().value_as_string(idx);
+            pred.matches_text_cell(&s).then_some(s)
+        }
+        DataType::Decimal256(_, _) => {
+            let s = array.as_primitive::<Decimal256Type>().value_as_string(idx);
+            pred.matches_text_cell(&s).then_some(s)
         }
         DataType::Boolean => {
             let v = array.as_boolean().value(idx);

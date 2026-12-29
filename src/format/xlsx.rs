@@ -46,9 +46,7 @@ fn matches_xlsx_cell(pred: &FieldPredicate, cell: &Data) -> Option<String> {
         Data::String(s) => pred.matches_text_cell(s).then(|| s.clone()),
         Data::DateTimeIso(s) | Data::DurationIso(s) => pred.matches_text_cell(s).then(|| s.clone()),
         Data::Int(v) => {
-            let matched = pred.value_i64() == Some(*v)
-                || (*v >= 0 && pred.value_u64() == Some(*v as u64))
-                || pred.value_f64().is_some_and(|f| f == *v as f64)
+            let matched = pred.matches_i64(*v)
                 || pred
                     .value_bool()
                     .is_some_and(|b| (*v == 1 && b) || (*v == 0 && !b));

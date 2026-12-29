@@ -171,6 +171,7 @@ fn search_hdf5_file(
     // Pass 2a: file-level (root) and non-DataFrame group metadata.
     if let SearchQuery::Pattern(matcher) = query
         && opts.scope.metadata
+        && col_filter.is_empty()
     {
         if table_filter.allows_unnamed() {
             emit_metadata_entries(
@@ -281,7 +282,7 @@ fn search_dataframe(
                 }
             }
 
-            if opts.scope.metadata {
+            if opts.scope.metadata && col_filter.is_empty() {
                 emit_metadata_entries(
                     path,
                     archive_path,
@@ -332,6 +333,9 @@ fn search_dataframe(
             }
         }
         SearchQuery::Where(preds) => {
+            if !opts.scope.values || preds.is_empty() {
+                return Ok(());
+            }
             search_dataframe_where(
                 path,
                 archive_path,
@@ -363,10 +367,23 @@ fn search_df_col_pattern(
 ) -> Result<Option<u64>, DripError> {
     match &col.source {
         DataFrameColSource::Categorical { categories, codes } => {
-            let cat_strs = read_dataset_text_values(categories, opts.all_types)?;
-            let code_vals = read_codes_i64(codes)?;
+            let cat_elems = categories.shape().ok().map_or(0, |s| shape_element_count(&s));
+            let code_shape = codes.shape().ok().unwrap_or_default();
+            let code_elems = shape_element_count(&code_shape);
+            if cat_elems > MAX_MATRIX_ELEMENTS || code_elems > MAX_MATRIX_ELEMENTS {
+                emit_matrix_cap_warning(
+                    path,
+                    archive_path,
+                    &format!("{table}.{}", col.name),
+                    cat_elems.max(code_elems),
+                    sink,
+                );
+                return Ok(None);
+            }
 
-            // Precompute matcher spans once per distinct category label.
+            let cat_strs = read_dataset_text_values(categories, opts.all_types)?;
+
+            // Precompute matcher spans once per distinct category label before decoding codes.
             let mut cat_hits: Vec<Option<Vec<MatchSpan>>> = Vec::with_capacity(cat_strs.len());
             let mut any_cat_matches = false;
             for cat in &cat_strs {
@@ -382,10 +399,13 @@ fn search_df_col_pattern(
                 }
             }
 
-            let row_count = code_vals.len() as u64;
             if !any_cat_matches {
+                let row_count = code_shape.first().copied().unwrap_or(0);
                 return Ok(Some(row_count));
             }
+
+            let code_vals = read_codes_i64(codes)?;
+            let row_count = code_vals.len() as u64;
 
             for (row_idx, &code) in code_vals.iter().enumerate() {
                 if (row_idx & 1023) == 0 && cancel.load(Ordering::Relaxed) {
@@ -428,6 +448,17 @@ fn search_df_col_pattern(
         DataFrameColSource::Scalar(ds) => {
             let dtype = ds.dtype().map_err(|e| DripError::Hdf5(e.to_string()))?;
             if !opts.all_types && !is_text_like_dtype(&dtype) {
+                return Ok(None);
+            }
+            let total_elements = ds.shape().ok().map_or(0, |s| shape_element_count(&s));
+            if total_elements > MAX_MATRIX_ELEMENTS {
+                emit_matrix_cap_warning(
+                    path,
+                    archive_path,
+                    &format!("{table}.{}", col.name),
+                    total_elements,
+                    sink,
+                );
                 return Ok(None);
             }
             let values = read_dataset_text_values(ds, opts.all_types)?;
@@ -485,7 +516,26 @@ fn search_dataframe_where(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let cells = read_df_column_cells(&df.columns[col_idx])?;
+        let col = &df.columns[col_idx];
+        let elems = match &col.source {
+            DataFrameColSource::Scalar(ds) => ds.shape().ok().map_or(0, |s| shape_element_count(&s)),
+            DataFrameColSource::Categorical { categories, codes } => {
+                let c1 = categories.shape().ok().map_or(0, |s| shape_element_count(&s));
+                let c2 = codes.shape().ok().map_or(0, |s| shape_element_count(&s));
+                c1.max(c2)
+            }
+        };
+        if elems > MAX_MATRIX_ELEMENTS {
+            emit_matrix_cap_warning(
+                path,
+                archive_path,
+                &format!("{}.{}", df.table, col.name),
+                elems,
+                sink,
+            );
+            return Ok(());
+        }
+        let cells = read_df_column_cells(col)?;
         max_rows = max_rows.max(cells.len());
         loaded.insert(col_idx, cells);
     }
@@ -559,7 +609,6 @@ fn search_standalone_dataset(
 
     let dtype_str = format_dtype(&ds.dtype, &ds.shape);
     let total_elements = shape_element_count(&ds.shape);
-    let is_matrix = ds.shape.len() >= 2;
     let is_numeric_or_other = !is_text_like_dtype(&ds.dtype);
 
     match query {
@@ -582,7 +631,7 @@ fn search_standalone_dataset(
                 }
             }
 
-            if opts.scope.metadata && !limit_or_cancel(opts, stats, cancel) {
+            if opts.scope.metadata && col_filter.is_empty() && !limit_or_cancel(opts, stats, cancel) {
                 emit_metadata_entries(
                     path,
                     archive_path,
@@ -608,7 +657,7 @@ fn search_standalone_dataset(
                 return Ok(());
             }
 
-            if is_matrix && total_elements > MAX_MATRIX_ELEMENTS {
+            if total_elements > MAX_MATRIX_ELEMENTS {
                 emit_matrix_cap_warning(path, archive_path, &ds.table, total_elements, sink);
                 return Ok(());
             }
@@ -631,6 +680,9 @@ fn search_standalone_dataset(
             );
         }
         SearchQuery::Where(preds) => {
+            if !opts.scope.values || preds.is_empty() {
+                return Ok(());
+            }
             let mut per_pred_cols: Vec<Vec<usize>> = Vec::with_capacity(preds.len());
             for pred in preds {
                 if col_filter.matches_flat(SCALAR_VALUE_COLUMN)
@@ -642,7 +694,7 @@ fn search_standalone_dataset(
                 }
             }
 
-            if is_matrix && total_elements > MAX_MATRIX_ELEMENTS {
+            if total_elements > MAX_MATRIX_ELEMENTS {
                 emit_matrix_cap_warning(path, archive_path, &ds.table, total_elements, sink);
                 return Ok(());
             }
@@ -696,10 +748,6 @@ fn search_compound_dataset(
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
     let total_elements = shape_element_count(&ds.shape);
-    if total_elements > MAX_MATRIX_ELEMENTS {
-        emit_matrix_cap_warning(path, archive_path, &ds.table, total_elements, sink);
-        return Ok(());
-    }
 
     match query {
         SearchQuery::Pattern(matcher) => {
@@ -729,7 +777,7 @@ fn search_compound_dataset(
                 }
             }
 
-            if opts.scope.metadata && !limit_or_cancel(opts, stats, cancel) {
+            if opts.scope.metadata && col_filter.is_empty() && !limit_or_cancel(opts, stats, cancel) {
                 emit_metadata_entries(
                     path,
                     archive_path,
@@ -744,6 +792,11 @@ fn search_compound_dataset(
             }
 
             if !opts.scope.values || limit_or_cancel(opts, stats, cancel) || elem_size == 0 {
+                return Ok(());
+            }
+
+            if total_elements > MAX_MATRIX_ELEMENTS {
+                emit_matrix_cap_warning(path, archive_path, &ds.table, total_elements, sink);
                 return Ok(());
             }
 
@@ -813,7 +866,11 @@ fn search_compound_dataset(
             }
         }
         SearchQuery::Where(preds) => {
-            if elem_size == 0 {
+            if !opts.scope.values || preds.is_empty() || elem_size == 0 {
+                return Ok(());
+            }
+            if total_elements > MAX_MATRIX_ELEMENTS {
+                emit_matrix_cap_warning(path, archive_path, &ds.table, total_elements, sink);
                 return Ok(());
             }
             let mut per_pred_cols: Vec<Vec<usize>> = Vec::with_capacity(preds.len());
@@ -1057,8 +1114,11 @@ fn emit_matrix_cap_warning(
 fn match_cell_predicate(pred: &FieldPredicate, cell: &ColumnCellValue) -> Option<String> {
     match cell {
         ColumnCellValue::Text(s) => pred.matches_text_cell(s).then(|| s.clone()),
-        ColumnCellValue::Int(v) => (pred.value_i64() == Some(*v)).then(|| v.to_string()),
-        ColumnCellValue::UInt(v) => (pred.value_u64() == Some(*v)).then(|| v.to_string()),
+        ColumnCellValue::Int(v) => pred.matches_i64(*v).then(|| v.to_string()),
+        ColumnCellValue::UInt(v) => pred.matches_u64(*v).then(|| v.to_string()),
+        ColumnCellValue::Float32(v) => (v.is_finite()
+            && pred.value_f64().is_some_and(|t| *v == t as f32))
+        .then(|| v.to_string()),
         ColumnCellValue::Float(v) => {
             (v.is_finite() && pred.value_f64() == Some(*v)).then(|| v.to_string())
         }
@@ -1138,6 +1198,7 @@ fn format_hdf5_head_cell(cell: &ColumnCellValue) -> Option<String> {
         ColumnCellValue::Text(s) => Some(s.clone()),
         ColumnCellValue::Int(v) => Some(v.to_string()),
         ColumnCellValue::UInt(v) => Some(v.to_string()),
+        ColumnCellValue::Float32(v) => v.is_finite().then(|| v.to_string()),
         ColumnCellValue::Float(v) => v.is_finite().then(|| v.to_string()),
         ColumnCellValue::Missing => None,
     }
@@ -1305,4 +1366,36 @@ fn head_hdf5_file(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matcher::MatcherOptions;
+
+    #[test]
+    fn match_cell_predicate_preserves_f32_and_i64_precision() {
+        let f32_pred = FieldPredicate::parse("x:1.5", MatcherOptions::default()).unwrap();
+        assert_eq!(
+            match_cell_predicate(&f32_pred, &ColumnCellValue::Float32(1.5)),
+            Some("1.5".to_owned())
+        );
+
+        let f32_01 = FieldPredicate::parse("x:0.1", MatcherOptions::default()).unwrap();
+        assert_eq!(
+            match_cell_predicate(&f32_01, &ColumnCellValue::Float32(0.1_f32)),
+            Some("0.1".to_owned())
+        );
+
+        let id_pred =
+            FieldPredicate::parse("id:9007199254740992", MatcherOptions::default()).unwrap();
+        assert_eq!(
+            match_cell_predicate(&id_pred, &ColumnCellValue::Int(9_007_199_254_740_992)),
+            Some("9007199254740992".to_owned())
+        );
+        assert_eq!(
+            match_cell_predicate(&id_pred, &ColumnCellValue::Int(9_007_199_254_740_993)),
+            None
+        );
+    }
 }

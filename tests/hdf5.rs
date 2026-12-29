@@ -514,3 +514,25 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
     );
 }
 
+#[test]
+fn hdf5_where_respects_schema_only() {
+    let dir = tempdir().unwrap();
+    let comp_path = dir.path().join("telemetry.h5");
+    fs::write(&comp_path, build_compound_h5_bytes()).unwrap();
+
+    let mut cfg = SearchConfig::new_where(
+        vec!["id:101".to_owned()],
+        vec![comp_path],
+    );
+    cfg.scope = SearchScope::schema_only();
+    let evs = collect_events(&cfg);
+    assert!(
+        !evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+        )),
+        "HDF5 --where must respect --schema-only: {evs:?}"
+    );
+}
+
+

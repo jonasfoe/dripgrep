@@ -12,6 +12,7 @@ pub(super) enum ColumnCellValue {
     Text(String),
     Int(i64),
     UInt(u64),
+    Float32(f32),
     Float(f64),
     Missing,
 }
@@ -20,6 +21,7 @@ pub(super) enum StandaloneData {
     Strings(Vec<Option<String>>),
     Ints(Vec<i64>),
     UInts(Vec<u64>),
+    Floats32(Vec<f32>),
     Floats(Vec<f64>),
 }
 
@@ -32,6 +34,7 @@ pub(super) fn read_standalone_cells(ds: &Dataset, dtype: &DType) -> Result<Vec<C
             .collect()),
         StandaloneData::Ints(vals) => Ok(vals.into_iter().map(ColumnCellValue::Int).collect()),
         StandaloneData::UInts(vals) => Ok(vals.into_iter().map(ColumnCellValue::UInt).collect()),
+        StandaloneData::Floats32(vals) => Ok(vals.into_iter().map(ColumnCellValue::Float32).collect()),
         StandaloneData::Floats(vals) => Ok(vals.into_iter().map(ColumnCellValue::Float).collect()),
     }
 }
@@ -45,6 +48,10 @@ pub(super) fn read_dataset_text_values(
         StandaloneData::Strings(vals) => Ok(vals),
         StandaloneData::Ints(vals) => Ok(vals.into_iter().map(|v| Some(v.to_string())).collect()),
         StandaloneData::UInts(vals) => Ok(vals.into_iter().map(|v| Some(v.to_string())).collect()),
+        StandaloneData::Floats32(vals) => Ok(vals
+            .into_iter()
+            .map(|v| v.is_finite().then(|| v.to_string()))
+            .collect()),
         StandaloneData::Floats(vals) => Ok(vals
             .into_iter()
             .map(|v| v.is_finite().then(|| v.to_string()))
@@ -96,12 +103,8 @@ fn read_typed_data(
         DType::U64 if include_numeric => {
             Ok(StandaloneData::UInts(ds.read_u64().map_err(map_err)?))
         }
-        DType::F32 if include_numeric => Ok(StandaloneData::Floats(
-            ds.read_f32()
-                .map_err(map_err)?
-                .into_iter()
-                .map(f64::from)
-                .collect(),
+        DType::F32 if include_numeric => Ok(StandaloneData::Floats32(
+            ds.read_f32().map_err(map_err)?,
         )),
         DType::F64 if include_numeric => {
             Ok(StandaloneData::Floats(ds.read_f64().map_err(map_err)?))
@@ -182,8 +185,11 @@ pub(super) fn decode_compound_member_text(
         Datatype::FloatingPoint(fp) if include_numeric => {
             let len = fp.size().get() as usize;
             let bytes = slice.get(..len)?;
-            let f = decode_float(bytes, fp.byte_order())?;
-            f.is_finite().then(|| f.to_string())
+            match decode_float_cell(bytes, fp.byte_order())? {
+                ColumnCellValue::Float32(f) => f.is_finite().then(|| f.to_string()),
+                ColumnCellValue::Float(f) => f.is_finite().then(|| f.to_string()),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -221,9 +227,13 @@ pub(super) fn decode_compound_member_cell(record: &[u8], member: &CompoundMember
             let len = fp.size().get() as usize;
             slice
                 .get(..len)
-                .and_then(|b| decode_float(b, fp.byte_order()))
-                .filter(|f| f.is_finite())
-                .map_or(ColumnCellValue::Missing, ColumnCellValue::Float)
+                .and_then(|b| decode_float_cell(b, fp.byte_order()))
+                .filter(|c| match c {
+                    ColumnCellValue::Float32(f) => f.is_finite(),
+                    ColumnCellValue::Float(f) => f.is_finite(),
+                    _ => false,
+                })
+                .unwrap_or(ColumnCellValue::Missing)
         }
         _ => ColumnCellValue::Missing,
     }
@@ -311,7 +321,7 @@ fn decode_fixed_point_cell(
     }
 }
 
-fn decode_float(bytes: &[u8], byte_order: DatatypeByteOrder) -> Option<f64> {
+fn decode_float_cell(bytes: &[u8], byte_order: DatatypeByteOrder) -> Option<ColumnCellValue> {
     let le = match byte_order {
         DatatypeByteOrder::LittleEndian => true,
         DatatypeByteOrder::BigEndian => false,
@@ -321,12 +331,12 @@ fn decode_float(bytes: &[u8], byte_order: DatatypeByteOrder) -> Option<f64> {
         4 => {
             let arr: [u8; 4] = bytes.try_into().ok()?;
             let v = if le { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) };
-            Some(f64::from(v))
+            Some(ColumnCellValue::Float32(v))
         }
         8 => {
             let arr: [u8; 8] = bytes.try_into().ok()?;
             let v = if le { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) };
-            Some(v)
+            Some(ColumnCellValue::Float(v))
         }
         _ => None,
     }
