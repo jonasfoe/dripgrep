@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
 ### Added
 - **`.geoparquet` file discovery:** Recognized `.geoparquet` files as Parquet across directory walks, archive members, and CLI/MCP tooling.
 - **`-d` / `--maxdepth` aliases:** Added `-d` and hidden `--maxdepth` aliases for `--max-depth` to match `ripgrep`.
