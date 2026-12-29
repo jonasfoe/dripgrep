@@ -340,6 +340,26 @@ fn search_xlsx_workbook<RS: Read + Seek>(
             break;
         }
 
+        if !opts.scope.values {
+            if let SearchQuery::Pattern(matcher) = query {
+                let headers = read_xlsx_header_row(workbook, &sheet_name)?;
+                if !headers.is_empty() {
+                    emit_sheet_schema_matches(
+                        path,
+                        archive_path,
+                        &sheet_name,
+                        &headers,
+                        matcher,
+                        col_filter,
+                        opts,
+                        &mut stats,
+                        sink,
+                    );
+                }
+            }
+            continue;
+        }
+
         let range = workbook
             .worksheet_range(&sheet_name)
             .map_err(|e| DripError::Xlsx(e.to_string()))?;
@@ -393,6 +413,106 @@ fn search_xlsx_workbook<RS: Read + Seek>(
     Ok(stats)
 }
 
+fn read_xlsx_header_row<RS: Read + Seek>(
+    workbook: &mut Xlsx<RS>,
+    sheet_name: &str,
+) -> Result<Vec<String>, DripError> {
+    let mut cell_reader = match workbook.worksheet_cells_reader(sheet_name) {
+        Ok(r) => r,
+        Err(calamine::XlsxError::NotAWorksheet(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(DripError::Xlsx(e.to_string())),
+    };
+
+    let mut header_row_idx: Option<u32> = None;
+    let mut cells: Vec<(u32, Data)> = Vec::new();
+    while let Some(cell) = cell_reader
+        .next_cell()
+        .map_err(|e| DripError::Xlsx(e.to_string()))?
+    {
+        let val = cell.get_value();
+        if matches!(val, calamine::DataRef::Empty) {
+            continue;
+        }
+        let (row, col) = cell.get_position();
+        match header_row_idx {
+            Some(hr) if row > hr => break,
+            Some(_) => {}
+            None => header_row_idx = Some(row),
+        }
+        cells.push((col, Data::from(val.clone())));
+    }
+
+    if cells.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let min_col = cells.iter().map(|(c, _)| *c).min().unwrap_or(0);
+    let max_col = cells.iter().map(|(c, _)| *c).max().unwrap_or(0);
+    let span = max_col.saturating_sub(min_col).saturating_add(1);
+    if span <= 16_384 {
+        let mut row = vec![Data::Empty; span as usize];
+        for (col, data) in cells {
+            let idx = (col - min_col) as usize;
+            if let Some(slot) = row.get_mut(idx) {
+                *slot = data;
+            }
+        }
+        return Ok(row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| cell_header_name(cell, i))
+            .collect());
+    }
+
+    Ok(cells
+        .iter()
+        .enumerate()
+        .map(|(i, (_, cell))| cell_header_name(cell, i))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sheet_schema_matches(
+    path: &Path,
+    archive_path: &[String],
+    sheet_name: &str,
+    headers: &[String],
+    matcher: &Matcher,
+    col_filter: &ColumnFilter,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    sink: &mut dyn FnMut(SearchEvent),
+) {
+    if !opts.scope.schema {
+        return;
+    }
+    for col in headers {
+        if let Some(limit) = opts.max_count
+            && stats.total_matches() >= limit
+        {
+            break;
+        }
+        if !col_filter.matches_flat(col) {
+            continue;
+        }
+        let spans = matcher.find_spans(col);
+        if !spans.is_empty() {
+            stats.schema_matches += 1;
+            sink(SearchEvent::Match {
+                path: path.to_path_buf(),
+                archive_path: archive_path.to_vec(),
+                table: Some(sheet_name.to_owned()),
+                kind: MatchKind::Schema {
+                    column: col.clone(),
+                    field_path: None,
+                    data_type: "Any".to_owned(),
+                    spans,
+                },
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_sheet_pattern<'a>(
     path: &Path,
@@ -407,33 +527,17 @@ fn search_sheet_pattern<'a>(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) {
-    if opts.scope.schema {
-        for col in headers {
-            if let Some(limit) = opts.max_count
-                && stats.total_matches() >= limit
-            {
-                break;
-            }
-            if !col_filter.matches_flat(col) {
-                continue;
-            }
-            let spans = matcher.find_spans(col);
-            if !spans.is_empty() {
-                stats.schema_matches += 1;
-                sink(SearchEvent::Match {
-                    path: path.to_path_buf(),
-                    archive_path: archive_path.to_vec(),
-                    table: Some(sheet_name.to_owned()),
-                    kind: MatchKind::Schema {
-                        column: col.clone(),
-                        field_path: None,
-                        data_type: "Any".to_owned(),
-                        spans,
-                    },
-                });
-            }
-        }
-    }
+    emit_sheet_schema_matches(
+        path,
+        archive_path,
+        sheet_name,
+        headers,
+        matcher,
+        col_filter,
+        opts,
+        stats,
+        sink,
+    );
 
     if !opts.scope.values
         || cancel.load(Ordering::Relaxed)

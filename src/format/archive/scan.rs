@@ -929,28 +929,33 @@ impl<'a> ArchiveContext<'a> {
         target_member: Option<&[String]>,
     ) -> Result<(), DripError> {
         reader.seek(SeekFrom::Start(0))?;
-        match SevenZArchiveReader::new(&mut reader, SevenZPassword::empty()) {
+        let header_encrypted = match SevenZArchiveReader::new(&mut reader, SevenZPassword::empty()) {
             Ok(mut sz) if !sevenz_archive_is_encrypted(sz.archive()) => {
-                return self.scan_sevenz_entries(
-                    &mut sz,
-                    &parent_archive_path,
-                    depth,
-                    false,
-                    target_member,
-                );
+                return self
+                    .scan_sevenz_entries(
+                        &mut sz,
+                        &parent_archive_path,
+                        depth,
+                        false,
+                        false,
+                        target_member,
+                    )
+                    .map(|_| ());
             }
             Ok(_) => {
                 // Unencrypted header, encrypted data block(s)
+                false
             }
             Err(err) if is_sevenz_password_error(&err) => {
                 // Encrypted header
+                true
             }
             Err(err) => {
                 return Err(DripError::Archive(format!(
                     "failed to read 7z archive: {err}"
                 )));
             }
-        }
+        };
 
         let candidates = self.password_candidates(
             CredentialTarget::archive_member(self.outer_path, &parent_archive_path),
@@ -1005,6 +1010,7 @@ impl<'a> ArchiveContext<'a> {
                         &parent_archive_path,
                         depth,
                         true,
+                        header_encrypted,
                         target_member,
                     )
                 }
@@ -1028,14 +1034,17 @@ impl<'a> ArchiveContext<'a> {
                         &parent_archive_path,
                         depth,
                         true,
+                        header_encrypted,
                         target_member,
                     )
                 }
             };
 
             match probe_res {
-                Ok(()) => {
-                    self.cache_archive_password(&parent_archive_path, &pw);
+                Ok(verified_password) => {
+                    if header_encrypted || verified_password {
+                        self.cache_archive_password(&parent_archive_path, &pw);
+                    }
                     match &mut self.mode {
                         ArchiveMode::Search { emit, .. } => {
                             for batch in buf_search {
@@ -1083,14 +1092,16 @@ impl<'a> ArchiveContext<'a> {
         parent_archive_path: &[String],
         depth: usize,
         probing_password: bool,
+        header_encrypted: bool,
         target_member: Option<&[String]>,
-    ) -> Result<(), DripError> {
+    ) -> Result<bool, DripError> {
         let mut skipped_compressed = 0u64;
         let max_member_size = self.archive_opts.max_member_size;
         let max_depth = self.archive_opts.max_depth;
         let allow_compressed = self.allow_compressed;
         let target_split = target_member.and_then(|chain| chain.split_first());
         let mut found_target = false;
+        let mut verified_password = header_encrypted;
 
         let res = sz.for_each_entries_with_decision(|entry, content_reader| {
             if self.cancel.load(Ordering::Relaxed) {
@@ -1154,29 +1165,43 @@ impl<'a> ArchiveContext<'a> {
                     });
                 }
                 let mut saw_read_err = false;
-                let nested_res = {
+                let (nested_res, drain_err) = {
                     let mut probe_reader = ProbeReader {
                         inner: content_reader,
                         saw_err: &mut saw_read_err,
                     };
-                    self.open_nested_archive(
+                    let nr = self.open_nested_archive(
                         nested_kind,
                         child_path.clone(),
                         depth + 1,
                         None,
                         &mut probe_reader,
                         nested_target,
-                    )
+                    );
+                    let de = if probing_password
+                        && (nr.is_err() || (!header_encrypted && !verified_password))
+                    {
+                        io::copy(&mut probe_reader, &mut io::sink()).err()
+                    } else {
+                        None
+                    };
+                    (nr, de)
                 };
-                if probing_password && saw_read_err {
+                if probing_password && (saw_read_err || drain_err.is_some()) {
                     return Err(SevenZError::PasswordRequired);
                 }
                 if let Err(err) = nested_res {
+                    if probing_password && !header_encrypted && !verified_password && !entry.has_crc {
+                        return Err(SevenZError::PasswordRequired);
+                    }
                     self.emit_warning(
                         child_path,
                         err.warning_code().or(Some(WarningCode::Corrupt)),
                         err.to_string(),
                     );
+                } else if probing_password && !header_encrypted && !verified_password && entry.has_crc
+                {
+                    verified_password = true;
                 }
                 return Ok(done_decision);
             }
@@ -1216,18 +1241,36 @@ impl<'a> ArchiveContext<'a> {
             }
 
             let mut saw_read_err = false;
-            let member_res = {
+            let (member_res, drain_err) = {
                 let mut probe_reader = ProbeReader {
                     inner: content_reader,
                     saw_err: &mut saw_read_err,
                 };
-                self.search_stream_member(child_path.clone(), &normalized_member, &mut probe_reader)
+                let mr = self.search_stream_member(
+                    child_path.clone(),
+                    &normalized_member,
+                    &mut probe_reader,
+                );
+                let de = if probing_password
+                    && (mr.is_err() || (!header_encrypted && !verified_password))
+                {
+                    io::copy(&mut probe_reader, &mut io::sink()).err()
+                } else {
+                    None
+                };
+                (mr, de)
             };
-            if probing_password && saw_read_err {
+            if probing_password && (saw_read_err || drain_err.is_some()) {
                 return Err(SevenZError::PasswordRequired);
             }
             if let Err(err) = member_res {
-                if matches!(err, DripError::Encrypted(_)) {
+                if matches!(err, DripError::Encrypted(_))
+                    || (probing_password
+                        && !header_encrypted
+                        && !verified_password
+                        && !entry.has_crc
+                        && known_fmt.is_some())
+                {
                     return Err(SevenZError::PasswordRequired);
                 }
                 if let Some(fmt) = known_fmt {
@@ -1239,6 +1282,8 @@ impl<'a> ArchiveContext<'a> {
                         err.to_string(),
                     );
                 }
+            } else if probing_password && !header_encrypted && !verified_password && entry.has_crc {
+                verified_password = true;
             }
 
             Ok(done_decision)
@@ -1263,7 +1308,7 @@ impl<'a> ArchiveContext<'a> {
                         ),
                     );
                 }
-                Ok(())
+                Ok(verified_password)
             }
             Err(err)
                 if is_sevenz_password_error(&err)

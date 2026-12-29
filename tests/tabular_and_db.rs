@@ -1255,3 +1255,200 @@ fn json_and_jsonl_strip_leading_utf8_bom() {
     }
 }
 
+#[test]
+fn duckdb_corrupt_file_in_encrypted_path_is_not_classified_encrypted() {
+    let dir = tempdir().unwrap();
+    let enc_dir = dir.path().join("encrypted_dir");
+    fs::create_dir_all(&enc_dir).unwrap();
+    let bad_db = enc_dir.join("bad_encrypt.duckdb");
+    fs::write(&bad_db, b"this is definitely not a duckdb file").unwrap();
+
+    let evs = collect_events(&SearchConfig::new("hello", vec![bad_db.clone()]));
+    assert!(
+        evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { path, .. } if path == &bad_db)),
+        "expected warning for corrupt duckdb file: {evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { code: Some(WarningCode::Encrypted), .. }
+        )),
+        "path containing 'encrypt' must not misclassify corrupt duckdb as Encrypted: {evs:?}"
+    );
+}
+
+#[test]
+fn sqlite_broken_virtual_table_warns_and_continues_in_search_and_catalog() {
+    use dripgrep::catalog::{CatalogEvent, catalog_paths};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("partial_vt.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE good_table (id INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO good_table VALUES (1, 'berlin-ok');
+             PRAGMA writable_schema = ON;
+             INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql)
+             VALUES ('table', 'bad_vt', 'bad_vt', 0, 'CREATE VIRTUAL TABLE bad_vt USING nonexistent_mod()');
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+    }
+
+    // 1. Search warns on `bad_vt` but still finds match in `good_table`
+    let evs = collect_events(&SearchConfig::new("berlin-ok", vec![db_path.clone()]));
+    assert!(
+        evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { message, .. } if message.contains("bad_vt")
+        )),
+        "expected warning for bad_vt during search: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { table: Some(t), kind: MatchKind::Value { .. }, .. } if t == "good_table"
+        )),
+        "expected match in good_table despite bad_vt: {evs:?}"
+    );
+
+    // 2. Catalog warns on `bad_vt` but still catalogs `good_table`
+    let mut cat_evs = Vec::new();
+    catalog_paths(&SearchConfig::new("", vec![db_path]), &mut |ev| cat_evs.push(ev)).unwrap();
+    assert!(
+        cat_evs.iter().any(|ev| matches!(
+            ev,
+            CatalogEvent::Warning { message, .. } if message.contains("bad_vt")
+        )),
+        "expected warning for bad_vt during catalog: {cat_evs:?}"
+    );
+    let entry = cat_evs
+        .iter()
+        .find_map(|ev| match ev {
+            CatalogEvent::Catalog(e) => Some(e),
+            _ => None,
+        })
+        .expect("expected catalog entry for sqlite db with broken virtual table");
+    assert!(
+        entry.tables.iter().any(|t| t.name.as_deref() == Some("good_table") && !t.columns.is_empty()),
+        "expected good_table columns in catalog: {entry:?}"
+    );
+}
+
+#[test]
+fn xlsx_schema_only_streams_sparse_and_offset_header_row() {
+    use dripgrep::catalog::{CatalogEvent, catalog_paths};
+    use std::io::Write;
+
+    let dir = tempdir().unwrap();
+    let xlsx_path = dir.path().join("sparse_header.xlsx");
+    {
+        let f = File::create(&xlsx_path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+        )
+        .unwrap();
+
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Sparse" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#,
+        )
+        .unwrap();
+
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+
+        // Leading empty rows 1-2, sparse header row 3 (B3="alpha", D3="beta"), data row 4.
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="3">
+      <c r="B3" t="inlineStr"><is><t>alpha</t></is></c>
+      <c r="D3" t="inlineStr"><is><t>beta</t></is></c>
+    </row>
+    <row r="4">
+      <c r="B4" t="inlineStr"><is><t>row_val</t></is></c>
+      <c r="D4" t="inlineStr"><is><t>should_not_match_schema_only</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+
+    // Full search schema matches
+    let full_evs = collect_events(&SearchConfig::new("alpha|beta|column_", vec![xlsx_path.clone()]));
+    let full_cols: Vec<String> = full_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { kind: MatchKind::Schema { column, .. }, .. } => Some(column.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // --schema-only matches via streaming row-0 reader
+    let mut schema_cfg = SearchConfig::new("alpha|beta|column_", vec![xlsx_path.clone()]);
+    schema_cfg.scope = SearchScope::schema_only();
+    let schema_evs = collect_events(&schema_cfg);
+    let schema_cols: Vec<String> = schema_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            SearchEvent::Match { kind: MatchKind::Schema { column, .. }, .. } => Some(column.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(full_cols, vec!["alpha", "column_1", "beta"]);
+    assert_eq!(schema_cols, full_cols);
+
+    // --catalog matches the same columns
+    let mut cat_entries = Vec::new();
+    catalog_paths(&SearchConfig::new("", vec![xlsx_path]), &mut |ev| {
+        if let CatalogEvent::Catalog(e) = ev {
+            cat_entries.push(e);
+        }
+    })
+    .unwrap();
+    assert_eq!(cat_entries.len(), 1);
+    let cat_cols: Vec<&str> = cat_entries[0].tables[0]
+        .columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(cat_cols, vec!["alpha", "column_1", "beta"]);
+}
+

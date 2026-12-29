@@ -178,9 +178,23 @@ fn escape_sql_literal(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-fn is_duckdb_encrypted_error(err: &duckdb::Error) -> bool {
-    let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("encrypt")
+fn is_duckdb_encrypted_error(err: &duckdb::Error, disk_path: &Path) -> bool {
+    let mut lower = err.to_string().to_ascii_lowercase();
+    let raw_path = disk_path.to_string_lossy().to_ascii_lowercase();
+    if !raw_path.is_empty() {
+        lower = lower.replace(&raw_path, "");
+        let escaped = escape_sql_literal(&raw_path);
+        if escaped != raw_path {
+            lower = lower.replace(&escaped, "");
+        }
+        let slashed = raw_path.replace('\\', "/");
+        if slashed != raw_path {
+            lower = lower.replace(&slashed, "");
+        }
+    }
+    lower.contains("is encrypted")
+        || lower.contains("encrypted database")
+        || lower.contains("encryption key")
         || lower.contains("wrong encryption key")
         || lower.contains("decryption")
         || lower.contains("cipher")
@@ -215,7 +229,7 @@ fn open_encrypted_duckdb(
                 let _ = conn.execute_batch("SET enable_external_access = false;");
                 return Ok(Some(conn));
             }
-            Err(err) if is_duckdb_encrypted_error(&err) => continue,
+            Err(err) if is_duckdb_encrypted_error(&err, disk_path) => continue,
             Err(err) => return Err(DripError::DuckDb(err)),
         }
     }
@@ -244,7 +258,7 @@ fn open_duckdb_connection_candidates(
             Ok(Some(conn))
         }
         Err(open_err) => {
-            if is_duckdb_encrypted_error(&open_err) {
+            if is_duckdb_encrypted_error(&open_err, disk_path) {
                 let list = candidates();
                 open_encrypted_duckdb(disk_path, &list, cancel)
             } else {

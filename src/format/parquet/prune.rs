@@ -284,22 +284,44 @@ fn dictionary_can_prune_leaf<R: ChunkReader + 'static>(
         return false;
     }
 
-    let count = num_values as usize;
+    let Ok(count) = usize::try_from(num_values) else {
+        return false;
+    };
     let raw = buf.as_ref();
+    let elem_len = col_meta.column_descr().type_length();
+    dictionary_bytes_can_prune(phys, raw, count, elem_len, is_binary_leaf, matches_str)
+}
 
+fn dictionary_bytes_can_prune(
+    phys: PhysicalType,
+    raw: &[u8],
+    count: usize,
+    elem_len: i32,
+    is_binary_leaf: bool,
+    matches_str: impl Fn(&str) -> bool,
+) -> bool {
     match phys {
         PhysicalType::BYTE_ARRAY => {
             let mut pos = 0usize;
             for _ in 0..count {
-                let Some(len_bytes) = raw.get(pos..pos + 4) else {
+                let Some(len_end) = pos.checked_add(4) else {
                     return false;
                 };
-                let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-                pos += 4;
-                let Some(item) = raw.get(pos..pos + len) else {
+                let Some(len_bytes) = raw.get(pos..len_end) else {
                     return false;
                 };
-                pos += len;
+                let Ok(len) = usize::try_from(u32::from_le_bytes(len_bytes.try_into().unwrap()))
+                else {
+                    return false;
+                };
+                pos = len_end;
+                let Some(item_end) = pos.checked_add(len) else {
+                    return false;
+                };
+                let Some(item) = raw.get(pos..item_end) else {
+                    return false;
+                };
+                pos = item_end;
                 match std::str::from_utf8(item) {
                     Ok(s) => {
                         if matches_str(s) {
@@ -313,11 +335,12 @@ fn dictionary_can_prune_leaf<R: ChunkReader + 'static>(
             true
         }
         PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            let elem_len = col_meta.column_descr().type_length();
-            if elem_len <= 0 {
+            let Ok(width) = usize::try_from(elem_len) else {
+                return false;
+            };
+            if width == 0 {
                 return false;
             }
-            let width = elem_len as usize;
             let Some(total) = count.checked_mul(width) else {
                 return false;
             };
@@ -398,10 +421,22 @@ pub(super) fn prune_parquet_row_groups<R: ChunkReader + 'static>(
     let mut row_offset = 0u64;
 
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows = rg.num_rows() as u64;
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let Ok(rg_rows_u64) = u64::try_from(rg.num_rows()) else {
+            let base_proj = match leaf_plan {
+                ParquetLeafPlan::Pattern {
+                    base_projection, ..
+                }
+                | ParquetLeafPlan::Where {
+                    base_projection, ..
+                } => base_projection.clone(),
+            };
+            kept.push((rg_idx, row_offset, base_proj));
+            continue;
+        };
+        let rg_rows_usize = usize::try_from(rg.num_rows()).ok();
 
         match (query, leaf_plan) {
             (
@@ -418,14 +453,16 @@ pub(super) fn prune_parquet_row_groups<R: ChunkReader + 'static>(
                     let mut surviving = Vec::with_capacity(leaves.len());
                     for leaf in leaves {
                         let col_meta = rg.column(leaf.leaf_idx);
-                        if !should_prune_leaf_for_pattern(
-                            reader,
-                            col_meta,
-                            rg.num_rows() as usize,
-                            leaf.arrow_type.as_ref(),
-                            matcher,
-                            binary_as_utf8,
-                        ) {
+                        if !rg_rows_usize.is_some_and(|n| {
+                            should_prune_leaf_for_pattern(
+                                reader,
+                                col_meta,
+                                n,
+                                leaf.arrow_type.as_ref(),
+                                matcher,
+                                binary_as_utf8,
+                            )
+                        }) {
                             surviving.push(leaf.leaf_idx);
                         }
                     }
@@ -454,14 +491,16 @@ pub(super) fn prune_parquet_row_groups<R: ChunkReader + 'static>(
                         }
                         let all_pruned = pred_leaves.iter().all(|leaf| {
                             let col_meta = rg.column(leaf.leaf_idx);
-                            should_prune_leaf_for_where(
-                                reader,
-                                col_meta,
-                                rg.num_rows() as usize,
-                                leaf.arrow_type.as_ref(),
-                                pred,
-                                binary_as_utf8,
-                            )
+                            rg_rows_usize.is_some_and(|n| {
+                                should_prune_leaf_for_where(
+                                    reader,
+                                    col_meta,
+                                    n,
+                                    leaf.arrow_type.as_ref(),
+                                    pred,
+                                    binary_as_utf8,
+                                )
+                            })
                         });
                         if all_pruned {
                             skip_rg = true;
@@ -476,8 +515,70 @@ pub(super) fn prune_parquet_row_groups<R: ChunkReader + 'static>(
             _ => unreachable!(),
         }
 
-        row_offset += rg_rows;
+        row_offset = row_offset.saturating_add(rg_rows_u64);
     }
 
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_bytes_can_prune_handles_corrupt_lengths_and_overflow() {
+        // Huge u32::MAX length must return false without panicking or wrapping
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
+        corrupt.extend_from_slice(b"abc");
+        assert!(!dictionary_bytes_can_prune(
+            PhysicalType::BYTE_ARRAY,
+            &corrupt,
+            1,
+            0,
+            false,
+            |_| false,
+        ));
+
+        // Truncated length header must return false
+        assert!(!dictionary_bytes_can_prune(
+            PhysicalType::BYTE_ARRAY,
+            &[1, 2],
+            1,
+            0,
+            false,
+            |_| false,
+        ));
+
+        // Valid entry that doesn't match allows pruning
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&3u32.to_le_bytes());
+        valid.extend_from_slice(b"foo");
+        assert!(dictionary_bytes_can_prune(
+            PhysicalType::BYTE_ARRAY,
+            &valid,
+            1,
+            0,
+            false,
+            |s| s == "bar",
+        ));
+
+        // Negative or zero FIXED_LEN_BYTE_ARRAY width must return false
+        assert!(!dictionary_bytes_can_prune(
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            b"abcd",
+            1,
+            -1,
+            false,
+            |_| false,
+        ));
+        assert!(!dictionary_bytes_can_prune(
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            b"abcd",
+            1,
+            0,
+            false,
+            |_| false,
+        ));
+    }
 }

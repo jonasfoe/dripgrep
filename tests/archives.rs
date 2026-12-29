@@ -1277,3 +1277,62 @@ fn compressed_text_member_enforces_max_archive_member_size_after_inflation() {
     );
 }
 
+#[test]
+fn sevenz_encrypted_content_parquet_rejects_wrong_password_without_corrupt_warning() {
+    let dir = tempdir().unwrap();
+    let pq_path = dir.path().join("sample.parquet");
+    write_parquet(&pq_path, &build_fixture_batch());
+    let pq_bytes = fs::read(&pq_path).unwrap();
+
+    let sz_path = dir.path().join("enc_pq.7z");
+    let methods = vec![
+        sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2),
+        sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(
+            "right-pw-42",
+        ))
+        .into(),
+    ];
+    // Unencrypted header (encrypt_header = false), encrypted binary Parquet payload
+    fs::write(
+        &sz_path,
+        build_sevenz_bytes(&[("data/sample.parquet", &pq_bytes)], methods, false),
+    )
+    .unwrap();
+
+    // 1. Only wrong password -> WarningCode::Encrypted (NOT Corrupt)
+    let mut wrong_cfg = SearchConfig::new("berlin", vec![sz_path.clone()]);
+    wrong_cfg.passwords.rules = vec!["wrong-pw-00".to_owned()];
+    let wrong_evs = collect_events(&wrong_cfg);
+    assert!(
+        wrong_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { path, code: Some(WarningCode::Encrypted), .. } if path == &sz_path
+        )),
+        "expected Encrypted warning for wrong pw on encrypted-content 7z parquet: {wrong_evs:?}"
+    );
+    assert!(
+        !wrong_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { code: Some(WarningCode::Corrupt), .. }
+        )),
+        "wrong pw must not emit Corrupt warning: {wrong_evs:?}"
+    );
+
+    // 2. Wrong password followed by right password -> zero warnings, finds match
+    let mut cfg = SearchConfig::new("berlin", vec![sz_path.clone()]);
+    cfg.passwords.rules = vec!["wrong-pw-00".to_owned(), "right-pw-42".to_owned()];
+    let evs = collect_events(&cfg);
+    assert!(
+        evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match { path, archive_path, .. }
+                if path == &sz_path && archive_path == &vec!["data/sample.parquet".to_owned()]
+        )),
+        "expected match in encrypted-content 7z parquet: {evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+        "unexpected warnings on valid probe after wrong pw: {evs:?}"
+    );
+}
+

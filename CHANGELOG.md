@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--where` fixed-string and scope handling:** Treated `*` and `?` literally in `--where` when `-F`/`--fixed-strings` is set, and rejected `--where` combined with scopes that exclude values (`--schema-only`, `--metadata-only`, or `--scope` without `values`).
 - **Early cancellation counts and path validation:** Reconciled single-threaded and parallel summary counts with delivered events on early cancellation, and replaced a TOCTOU path-existence check with a single metadata lookup.
 - **MCP pipelined tool calls during dynamic root discovery:** Queued `tools/call` requests arriving while a `roots/list` request is in flight and executed them in order once the client's roots response arrives.
+- **Encrypted `.7z` password probing:** Drained unverified entry streams and tracked CRC verification before caching passwords so wrong passwords against encrypted-content `.7z` archives do not trigger false corrupt warnings or poison the password cache.
+- **DuckDB encryption error detection:** Stripped the database path and matched specific encryption error phrases so corrupt or locked files in paths containing `"encrypt"` are no longer misclassified as encrypted.
+- **SQLite streaming and broken virtual tables:** Streamed SQLite matches directly instead of buffering an entire database in memory (while still falling back to immutable read-only mode on file locks), and emitted a per-table warning and continued when a single broken or missing-module virtual table fails.
+- **Excel `--schema-only` and `--catalog` header streaming:** Streamed only the first non-empty worksheet row in schema-only and catalog modes instead of materializing entire sheets in memory.
+- **Parquet pruning bounds safety:** Used checked arithmetic and conversions when inspecting dictionary pages and row-group row counts to prevent wraparound on corrupt footers.
 
 ## [0.8.0] - 2026-12-28
 

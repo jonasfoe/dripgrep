@@ -120,85 +120,17 @@ pub(crate) fn search_sqlite_file(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<FileStats, DripError> {
-    let mut buffered = Vec::new();
-    match try_search_sqlite(
-        disk_path,
-        logical_path,
-        None,
-        query,
-        opts,
-        cancel,
-        &mut buffered,
-    ) {
-        Ok(stats) => {
-            for ev in buffered {
-                sink(ev);
-            }
-            Ok(stats)
-        }
-        Err(DripError::Sqlite(ref err)) if is_sqlite_lock_error(err) => {
-            buffered.clear();
-            let uri = build_immutable_uri(disk_path);
-            let stats = try_search_sqlite(
-                disk_path,
-                logical_path,
-                Some(&uri),
-                query,
-                opts,
-                cancel,
-                &mut buffered,
-            )?;
-            for ev in buffered {
-                sink(ev);
-            }
-            Ok(stats)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn try_search_sqlite(
-    disk_path: &Path,
-    logical_path: &Path,
-    immutable_uri: Option<&str>,
-    query: &SearchQuery,
-    opts: &FileSearchOptions,
-    cancel: &AtomicBool,
-    events: &mut Vec<SearchEvent>,
-) -> Result<FileStats, DripError> {
     let col_filter = opts.effective_column_filter()?;
     let table_filter = opts.effective_table_filter()?;
-    let conn = if let Some(uri) = immutable_uri {
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?
-    } else {
-        let c = Connection::open_with_flags(
-            disk_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        c.busy_timeout(Duration::from_millis(250))?;
-        c
-    };
-    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
-    let mut sink = |ev: SearchEvent| events.push(ev);
-    let sink: &mut dyn FnMut(SearchEvent) = &mut sink;
-
-    let tables: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    }
-    .into_iter()
-    .filter(|t| table_filter.matches_named(t))
-    .collect();
+    let (mut conn, tables, mut used_immutable) =
+        open_sqlite_and_list_tables(disk_path, &table_filter)?;
 
     let mut stats = FileStats::default();
+    let emitted_any = std::cell::Cell::new(false);
+    let mut emit = |ev: SearchEvent| {
+        emitted_any.set(true);
+        sink(ev);
+    };
 
     crate::format::emit_table_matches(
         logical_path,
@@ -210,7 +142,7 @@ fn try_search_sqlite(
         opts,
         &mut stats,
         cancel,
-        sink,
+        &mut emit,
     );
 
     if !opts.scope.schema && !opts.scope.values {
@@ -229,61 +161,178 @@ fn try_search_sqlite(
             break;
         }
 
-        let quoted_table = quote_sqlite_ident(&table_name);
-        let cols: Vec<SqliteCol> = {
-            let pragma_sql = format!("PRAGMA table_info({quoted_table})");
-            let mut stmt = conn.prepare(&pragma_sql)?;
-            let rows = stmt.query_map([], |row| {
-                let name = row.get::<_, String>(1)?;
-                let raw_type = row.get::<_, String>(2)?;
-                let data_type = if raw_type.trim().is_empty() {
-                    "Any".to_owned()
-                } else {
-                    raw_type
-                };
-                Ok(SqliteCol { name, data_type })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        match query {
-            SearchQuery::Pattern(matcher) => {
-                search_sqlite_table_pattern(
-                    logical_path,
-                    &conn,
-                    &table_name,
-                    &quoted_table,
-                    &cols,
-                    matcher,
-                    &col_filter,
-                    opts,
-                    &mut stats,
-                    cancel,
-                    sink,
-                )?;
-            }
-            SearchQuery::Where(preds) => {
-                if !opts.scope.values || preds.is_empty() {
+        let res = scan_sqlite_table(
+            logical_path,
+            &conn,
+            &table_name,
+            query,
+            &col_filter,
+            opts,
+            &mut stats,
+            cancel,
+            &mut emit,
+        );
+        if let Err(err) = res {
+            if !used_immutable
+                && !emitted_any.get()
+                && matches!(&err, DripError::Sqlite(e) if is_sqlite_lock_error(e))
+            {
+                let uri = build_immutable_uri(disk_path);
+                if let Ok(imm_conn) = open_sqlite_conn(disk_path, Some(&uri)) {
+                    conn = imm_conn;
+                    used_immutable = true;
+                    if let Err(retry_err) = scan_sqlite_table(
+                        logical_path,
+                        &conn,
+                        &table_name,
+                        query,
+                        &col_filter,
+                        opts,
+                        &mut stats,
+                        cancel,
+                        &mut emit,
+                    ) {
+                        emit(SearchEvent::Warning {
+                            path: logical_path.to_path_buf(),
+                            archive_path: Vec::new(),
+                            code: retry_err.warning_code(),
+                            message: format!("table '{table_name}': {retry_err}"),
+                        });
+                    }
                     continue;
                 }
-                search_sqlite_table_where(
-                    logical_path,
-                    &conn,
-                    &table_name,
-                    &quoted_table,
-                    &cols,
-                    preds,
-                    &col_filter,
-                    opts,
-                    &mut stats,
-                    cancel,
-                    sink,
-                )?;
             }
+            emit(SearchEvent::Warning {
+                path: logical_path.to_path_buf(),
+                archive_path: Vec::new(),
+                code: err.warning_code(),
+                message: format!("table '{table_name}': {err}"),
+            });
         }
     }
 
     Ok(stats)
+}
+
+fn open_sqlite_conn(disk_path: &Path, immutable_uri: Option<&str>) -> Result<Connection, DripError> {
+    let conn = if let Some(uri) = immutable_uri {
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    } else {
+        let c = Connection::open_with_flags(
+            disk_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        c.busy_timeout(Duration::from_millis(250))?;
+        c
+    };
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
+    Ok(conn)
+}
+
+fn list_sqlite_tables(
+    conn: &Connection,
+    table_filter: &crate::matcher::TableFilter,
+) -> Result<Vec<String>, DripError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let tables = rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|t| table_filter.matches_named(t))
+        .collect();
+    Ok(tables)
+}
+
+fn open_sqlite_and_list_tables(
+    disk_path: &Path,
+    table_filter: &crate::matcher::TableFilter,
+) -> Result<(Connection, Vec<String>, bool), DripError> {
+    let attempt = |uri: Option<&str>| -> Result<(Connection, Vec<String>), DripError> {
+        let conn = open_sqlite_conn(disk_path, uri)?;
+        let tables = list_sqlite_tables(&conn, table_filter)?;
+        Ok((conn, tables))
+    };
+
+    match attempt(None) {
+        Ok((conn, tables)) => Ok((conn, tables, false)),
+        Err(DripError::Sqlite(ref err)) if is_sqlite_lock_error(err) => {
+            let uri = build_immutable_uri(disk_path);
+            let (conn, tables) = attempt(Some(&uri))?;
+            Ok((conn, tables, true))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_sqlite_table(
+    logical_path: &Path,
+    conn: &Connection,
+    table_name: &str,
+    query: &SearchQuery,
+    col_filter: &ColumnFilter,
+    opts: &FileSearchOptions,
+    stats: &mut FileStats,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> Result<(), DripError> {
+    let quoted_table = quote_sqlite_ident(table_name);
+    let cols: Vec<SqliteCol> = {
+        let pragma_sql = format!("PRAGMA table_info({quoted_table})");
+        let mut stmt = conn.prepare(&pragma_sql)?;
+        let rows = stmt.query_map([], |row| {
+            let name = row.get::<_, String>(1)?;
+            let raw_type = row.get::<_, String>(2)?;
+            let data_type = if raw_type.trim().is_empty() {
+                "Any".to_owned()
+            } else {
+                raw_type
+            };
+            Ok(SqliteCol { name, data_type })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    match query {
+        SearchQuery::Pattern(matcher) => search_sqlite_table_pattern(
+            logical_path,
+            conn,
+            table_name,
+            &quoted_table,
+            &cols,
+            matcher,
+            col_filter,
+            opts,
+            stats,
+            cancel,
+            sink,
+        ),
+        SearchQuery::Where(preds) => {
+            if !opts.scope.values || preds.is_empty() {
+                return Ok(());
+            }
+            search_sqlite_table_where(
+                logical_path,
+                conn,
+                table_name,
+                &quoted_table,
+                &cols,
+                preds,
+                col_filter,
+                opts,
+                stats,
+                cancel,
+                sink,
+            )
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
