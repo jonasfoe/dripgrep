@@ -238,7 +238,7 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `--respect-gitignore` | Respect `.gitignore` / `.ignore` rules (disabled by default) |
 | `-.`, `--hidden` | Also search hidden files and dot-directories (skips `.git` subdirectories) |
 | `-L`, `--follow` | Follow symbolic links during directory traversal |
-| `--max-depth <NUM>` | Maximum directory traversal depth |
+| `-d`, `--max-depth <NUM>` | Maximum directory traversal depth (`--maxdepth` alias) |
 | `-g`, `--glob <GLOB>` | Include/exclude files matching `GLOB` (case-sensitive; `!` to negate; repeatable) |
 | `--iglob <GLOB>` | Include/exclude files matching `GLOB` (case-insensitive; `!` to negate; repeatable) |
 | `--no-text` | Skip text-based formats (`.csv`, `.tsv`, `.jsonl`, `.json`), including compressed `.gz`/`.zst` streams and archived copies, searching binary formats only |

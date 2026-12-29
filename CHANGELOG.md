@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`.geoparquet` file discovery:** Recognized `.geoparquet` files as Parquet across directory walks, archive members, and CLI/MCP tooling.
+- **`-d` / `--maxdepth` aliases:** Added `-d` and hidden `--maxdepth` aliases for `--max-depth` to match `ripgrep`.
 - **`--mcp-allow-any-path` flag:** Opt-in `--mcp` mode flag for externally sandboxed agents so explicit tool `paths` may access any filesystem path while omitted `paths` still default to configured roots/`cwd`. `initialize` instructions and `tools/list` schemas reflect `--mcp-allow-any-path` and list configured root labels when multiple roots are pinned.
 
 ### Security
@@ -32,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQLite streaming and broken virtual tables:** Streamed SQLite matches directly instead of buffering an entire database in memory (while still falling back to immutable read-only mode on file locks), and emitted a per-table warning and continued when a single broken or missing-module virtual table fails.
 - **Excel `--schema-only` and `--catalog` header streaming:** Streamed only the first non-empty worksheet row in schema-only and catalog modes instead of materializing entire sheets in memory.
 - **Parquet pruning bounds safety:** Used checked arithmetic and conversions when inspecting dictionary pages and row-group row counts to prevent wraparound on corrupt footers.
+- **HDF5 max group depth warning:** Emitted a `depth_truncated` warning instead of silently stopping when HDF5 groups are nested deeper than 32 levels.
 
 ## [0.8.0] - 2026-12-28
 

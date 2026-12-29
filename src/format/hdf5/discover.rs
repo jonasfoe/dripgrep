@@ -8,8 +8,9 @@ use crate::format::container::normalize_container_table;
 
 use super::decode::format_dtype;
 
-const MAX_HDF5_DEPTH: usize = 32;
+pub(super) const MAX_HDF5_DEPTH: usize = 32;
 
+#[derive(Default)]
 pub(super) struct DiscoveredHdf5 {
     pub(super) group_tables: Vec<String>,
     pub(super) dataset_tables: Vec<String>,
@@ -17,6 +18,7 @@ pub(super) struct DiscoveredHdf5 {
     pub(super) group_meta: Vec<(String, Vec<(String, String)>)>,
     pub(super) dataframes: Vec<Hdf5DataFrame>,
     pub(super) standalones: Vec<Hdf5Standalone>,
+    pub(super) depth_truncated: bool,
 }
 
 pub(super) struct Hdf5DataFrame {
@@ -119,6 +121,12 @@ pub(super) fn discover_group(
     }
 
     if depth >= MAX_HDF5_DEPTH {
+        if child_groups
+            .iter()
+            .any(|sub_name| normalize_container_table(&join_hdf5_path(raw_path, sub_name)).is_some())
+        {
+            out.depth_truncated = true;
+        }
         return Ok(());
     }
 
@@ -208,6 +216,8 @@ fn build_dataframe(
             );
         } else if depth < MAX_HDF5_DEPTH {
             discover_group(&sub, &child_raw, depth + 1, cancel, out)?;
+        } else {
+            out.depth_truncated = true;
         }
     }
 

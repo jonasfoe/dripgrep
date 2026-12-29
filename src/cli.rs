@@ -314,7 +314,13 @@ pub struct Cli {
     pub follow: bool,
 
     /// Maximum directory traversal depth (0 = explicit paths only).
-    #[arg(long = "max-depth", value_name = "NUM", help_heading = "Filtering & Limits")]
+    #[arg(
+        short = 'd',
+        long = "max-depth",
+        alias = "maxdepth",
+        value_name = "NUM",
+        help_heading = "Filtering & Limits"
+    )]
     pub max_depth: Option<usize>,
 
     /// Include or exclude files/directories matching GLOB (case-sensitive; prefix with `!` to exclude; repeatable).

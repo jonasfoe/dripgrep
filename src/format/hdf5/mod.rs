@@ -18,7 +18,7 @@ use hdf5_pure::{CompoundMember, Datatype, File};
 use crate::error::DripError;
 use crate::format::{FileSearchOptions, emit_table_matches_with_rows};
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
-use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
+use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent, WarningCode};
 
 use decode::{
     ColumnCellValue, MAX_MATRIX_ELEMENTS, SCALAR_VALUE_COLUMN, decode_compound_member_cell,
@@ -28,7 +28,7 @@ use decode::{
 };
 use discover::{
     DataFrameColSource, DataFrameColumn, DiscoveredHdf5, Hdf5DataFrame, Hdf5Standalone,
-    discover_group,
+    MAX_HDF5_DEPTH, discover_group,
 };
 
 pub fn search_hdf5_cancellable(
@@ -88,20 +88,24 @@ fn search_hdf5_file(
     let table_filter = opts.effective_table_filter()?;
     let mut stats = FileStats::default();
 
-    let mut discovered = DiscoveredHdf5 {
-        group_tables: Vec::new(),
-        dataset_tables: Vec::new(),
-        root_meta: Vec::new(),
-        group_meta: Vec::new(),
-        dataframes: Vec::new(),
-        standalones: Vec::new(),
-    };
+    let mut discovered = DiscoveredHdf5::default();
 
     let root = file.root();
     discover_group(&root, "", 0, cancel, &mut discovered)?;
 
     if cancel.load(Ordering::Relaxed) {
         return Ok(stats);
+    }
+
+    if discovered.depth_truncated {
+        sink(SearchEvent::Warning {
+            path: path.to_path_buf(),
+            archive_path: archive_path.to_vec(),
+            code: Some(WarningCode::DepthTruncated),
+            message: format!(
+                "skipped HDF5 groups nested deeper than max group depth ({MAX_HDF5_DEPTH})"
+            ),
+        });
     }
 
     let (df_rows, ds_rows): (HashMap<&str, u64>, HashMap<&str, u64>) = if opts.collect_row_counts {
@@ -1209,14 +1213,7 @@ fn head_hdf5_file(
     opts: &crate::head::HeadFileOptions,
     cancel: &AtomicBool,
 ) -> Result<Vec<crate::head::HeadTable>, DripError> {
-    let mut discovered = DiscoveredHdf5 {
-        group_tables: Vec::new(),
-        dataset_tables: Vec::new(),
-        root_meta: Vec::new(),
-        group_meta: Vec::new(),
-        dataframes: Vec::new(),
-        standalones: Vec::new(),
-    };
+    let mut discovered = DiscoveredHdf5::default();
     let root = file.root();
     discover_group(&root, "", 0, cancel, &mut discovered)?;
 

@@ -1443,13 +1443,19 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
     assert!(hidden_out.contains("cached.csv"), "{hidden_out}");
     assert!(!hidden_out.contains("ignored.csv"), ".git/ should be skipped: {hidden_out}");
 
-    // 2. --max-depth 1 skips nested/deep/deep.csv
-    let shallow = Command::new(bin)
-        .args(["-l", "--max-depth", "1", "tokyo"])
-        .arg(dir.path())
-        .output()
-        .unwrap();
-    assert_eq!(shallow.status.code(), Some(1));
+    // 2. -d / --max-depth / --maxdepth 1 skips nested/deep/deep.csv
+    for args in [
+        ["-l", "--max-depth", "1", "tokyo"],
+        ["-l", "-d", "1", "tokyo"],
+        ["-l", "--maxdepth", "1", "tokyo"],
+    ] {
+        let shallow = Command::new(bin)
+            .args(args)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(shallow.status.code(), Some(1), "expected exit 1 for {args:?}");
+    }
 
     let deep_ok = Command::new(bin)
         .args(["-l", "--max-depth", "3", "tokyo"])

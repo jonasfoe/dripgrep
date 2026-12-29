@@ -592,7 +592,7 @@ pub enum WarningCode {
     MemberTooLarge,
     /// Nested archive exceeded `--max-archive-depth`.
     ArchiveDepthExceeded,
-    /// Nested fields exceeded the default `--max-field-depth` safety cap.
+    /// Nested fields or HDF5 groups exceeded the max depth safety cap.
     DepthTruncated,
     /// Database file is locked or busy (e.g., open writer lock on `.duckdb`/`.sqlite`).
     Locked,

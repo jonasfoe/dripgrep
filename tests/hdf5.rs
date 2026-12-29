@@ -535,4 +535,51 @@ fn hdf5_where_respects_schema_only() {
     );
 }
 
+#[test]
+fn hdf5_group_depth_cap_emits_depth_truncated_warning() {
+    use hdf5_pure::{FileBuilder, GroupBuilder};
+
+    fn add_nested(gb: &mut GroupBuilder, remaining: usize) -> Result<(), hdf5_pure::FormatError> {
+        if remaining == 0 {
+            gb.create_dataset("leaf").with_vlen_strings(&["unreachable_deep"]);
+            return Ok(());
+        }
+        gb.create_group_with(&format!("g{remaining}"), |sub| add_nested(sub, remaining - 1))
+    }
+
+    let mut fb = FileBuilder::new();
+    fb.create_dataset("top").with_vlen_strings(&["shallow_hit"]);
+    fb.create_group_with("root_g", |sub| add_nested(sub, 33)).unwrap();
+    let bytes = fb.finish().unwrap();
+
+    let dir = tempdir().unwrap();
+    let h5_path = dir.path().join("deep_groups.h5");
+    fs::write(&h5_path, bytes).unwrap();
+
+    let evs = collect_events(&SearchConfig::new("shallow_hit", vec![h5_path.clone()]));
+    assert!(
+        evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Match {
+                path,
+                kind: MatchKind::Value { value, .. },
+                ..
+            } if path == &h5_path && value == "shallow_hit"
+        )),
+        "expected shallow dataset match: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning {
+                path,
+                code: Some(WarningCode::DepthTruncated),
+                message,
+                ..
+            } if path == &h5_path && message.contains("HDF5 groups")
+        )),
+        "expected DepthTruncated warning for >32 nested HDF5 groups: {evs:?}"
+    );
+}
+
 
