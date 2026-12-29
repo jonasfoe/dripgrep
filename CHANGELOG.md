@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`.geoparquet` file discovery:** Recognized `.geoparquet` files as Parquet across directory walks, archive members, and CLI/MCP tooling.
+- **`--mcp-allow-any-path` flag:** Opt-in `--mcp` mode flag for externally sandboxed agents so explicit tool `paths` may access any filesystem path while omitted `paths` still default to configured roots/`cwd`.
 
 ### Security
 - **Enforced `--max-archive-member-size` on inflated text members:** Bounded post-decompression bytes for `.gz` and `.zst` text members inside archives so highly compressible payloads cannot bypass the size cap.
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DuckDB mixed nested + `DECIMAL`/`VARIANT` `--where`:** Supported Arrow `Decimal128`/`Decimal256` predicates and projected non-nested unstreamable columns as `VARCHAR` when multi-clause `--where` touches nested columns.
 - **HDF5 search edge cases:** Honored `--schema-only` on `--where`, gated metadata emission on empty `-c`/`--column` filters, enforced the 1M-element safety limit on 1D datasets and DataFrame columns (after compound schema/metadata emission), avoided decoding categorical `codes` when no category matches, and preserved `float32` precision.
 - **Encrypted ZIP `archive!/member` password lookup & cache isolation:** Matched `archive!/member` rules and enclosing archive rules accurately and scoped cached archive passwords by nested archive chain.
+- **MCP multi-root round-tripping, schema, and confinement hardening:** Disambiguated duplicate root basenames (`<parent>/<name>` / `#N`), round-tripped displayed `<label>/...` paths in tool calls, rejected outside-root paths uniformly before canonicalization, verified `capabilities.roots` is an object, advertised `hidden`/`glob`/`max_depth` on `head`, and rejected `max_columns_per_table: 0` in `catalog`.
 - **MCP 64 KiB truncation UTF-8 panic:** Clamped byte limits to valid UTF-8 character boundaries before searching for newlines when truncating oversized MCP output.
 - **Parallel cancellation and nested-archive spill deadlocks:** Fixed external cancellation deadlocks in `WorkQueue`/`EngineBudget` (and added periodic cancellation polling in the parallel receiver loop) and prevented re-entrant `TempSpillBudget` deadlocks on nested archives.
 

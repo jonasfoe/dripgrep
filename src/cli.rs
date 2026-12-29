@@ -17,7 +17,7 @@ use crate::format::SearchScope;
 use crate::format::archive::parse_byte_size;
 use crate::head::{DEFAULT_HEAD_ROWS, HeadConfig, HeadPrinter, head_paths_cancellable};
 use crate::matcher::MatcherOptions;
-use crate::mcp::{McpRootPolicy, run_stdio_server_with_policy};
+use crate::mcp::{McpRootPolicy, McpServerOptions, run_stdio_server_with_options};
 use crate::model::{Format, SearchEvent, format_event_path};
 use crate::output::{
     ANSI_WARN, OutputFormat, PrintMode, Printer, StatsReport, write_stats_human, write_stats_json,
@@ -104,7 +104,7 @@ fn resolve_color(choice: ColorChoice, is_terminal: bool) -> bool {
     name = "dripgrep",
     version,
     about = "ripgrep-class search for structured columnar data — dripping with speed.",
-    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]...\n       dripgrep [OPTIONS] --head [PATHS]...\n       dripgrep --mcp [--mcp-root <DIR>]..."
+    override_usage = "dripgrep [OPTIONS] <PATTERN> [PATHS]...\n       dripgrep [OPTIONS] --where <COL:VALUE>... [PATHS]...\n       dripgrep [OPTIONS] --catalog [PATHS]...\n       dripgrep [OPTIONS] --head [PATHS]...\n       dripgrep --mcp [--mcp-root <DIR>]... [--mcp-allow-any-path]"
 )]
 pub struct Cli {
     /// Run a read-only stdio MCP server exposing catalog, head, search, and where tools.
@@ -118,6 +118,10 @@ pub struct Cli {
     /// Workspace directory root allowed in --mcp mode (repeatable; defaults to client roots/cwd).
     #[arg(long = "mcp-root", value_name = "DIR", help_heading = "Modes", requires = "mcp")]
     pub mcp_roots: Vec<PathBuf>,
+
+    /// Allow --mcp tool calls to access any filesystem path (for externally sandboxed agents).
+    #[arg(long = "mcp-allow-any-path", help_heading = "Modes", requires = "mcp")]
+    pub mcp_allow_any_path: bool,
 
     /// Emit a compact, metadata-fast schema catalog of data files (skips row scanning and <PATTERN>).
     #[arg(
@@ -561,7 +565,10 @@ pub fn run() -> ExitCode {
         } else {
             McpRootPolicy::Pinned(cli.mcp_roots)
         };
-        return match run_stdio_server_with_policy(policy) {
+        return match run_stdio_server_with_options(McpServerOptions {
+            policy,
+            allow_any_path: cli.mcp_allow_any_path,
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("dripgrep: {err}");

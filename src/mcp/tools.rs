@@ -261,6 +261,20 @@ pub(super) fn tool_definitions() -> Value {
                     "respect_gitignore": {
                         "type": "boolean",
                         "description": "Respect .gitignore/.ignore rules (false by default)."
+                    },
+                    "hidden": {
+                        "type": "boolean",
+                        "description": "Also search hidden files and dot-directories (e.g. .cache, .dvc; skips .git). False by default."
+                    },
+                    "glob": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional filename/path globs (rg -g syntax; prefix with '!' to exclude, e.g. ['*.parquet', '!*backup*'])."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional maximum directory traversal depth."
                     }
                 }
             }
@@ -495,7 +509,12 @@ pub(super) fn tool_definitions() -> Value {
     ])
 }
 
-pub(super) fn handle_tools_call(roots: &[PathBuf], id: Value, params: &Value) -> Value {
+pub(super) fn handle_tools_call(
+    roots: &[PathBuf],
+    allow_any_path: bool,
+    id: Value,
+    params: &Value,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return json_error(id, -32602, "Invalid params: missing tool name");
     };
@@ -505,10 +524,10 @@ pub(super) fn handle_tools_call(roots: &[PathBuf], id: Value, params: &Value) ->
     }
 
     let result = match name {
-        "catalog" => call_catalog(roots, args),
-        "head" => call_head(roots, args),
-        "search" => call_search(roots, args),
-        "where" => call_where(roots, args),
+        "catalog" => call_catalog(roots, allow_any_path, args),
+        "head" => call_head(roots, allow_any_path, args),
+        "search" => call_search(roots, allow_any_path, args),
+        "where" => call_where(roots, allow_any_path, args),
         _ => return json_error(id, -32602, format!("Unknown tool: {name}")),
     };
 
@@ -622,14 +641,17 @@ fn build_walk_options(args: &Value) -> Result<WalkOptions, String> {
 }
 
 
-fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
+fn call_catalog(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<String, String> {
     let raw_paths = get_string_array(args, "paths")?;
-    let paths = resolve_confined_paths(roots, &raw_paths)?;
+    let paths = resolve_confined_paths(roots, allow_any_path, &raw_paths)?;
     let walk = build_walk_options(args)?;
     let tables_only = get_bool(args, "tables_only")?;
     let tables = get_string_array(args, "tables")?;
     let icolumns = get_string_array(args, "columns")?;
-    let max_columns = get_u64(args, "max_columns_per_table")?.filter(|&n| n > 0);
+    let max_columns = match get_u64(args, "max_columns_per_table")? {
+        Some(0) => return Err("'max_columns_per_table' must be >= 1".to_owned()),
+        other => other,
+    };
     let max_field_depth = get_u64(args, "max_field_depth")?.map(|n| n as usize);
     let max_files = get_u64(args, "max_files")?
         .map(|n| (n as usize).clamp(1, MAX_FILES_LIMIT))
@@ -717,9 +739,9 @@ fn call_catalog(roots: &[PathBuf], args: &Value) -> Result<String, String> {
 }
 
 
-fn call_head(roots: &[PathBuf], args: &Value) -> Result<String, String> {
+fn call_head(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<String, String> {
     let raw_paths = get_string_array(args, "paths")?;
-    let paths = resolve_confined_paths(roots, &raw_paths)?;
+    let paths = resolve_confined_paths(roots, allow_any_path, &raw_paths)?;
     let walk = build_walk_options(args)?;
     let tables = get_string_array(args, "tables")?;
     let icolumns = get_string_array(args, "columns")?;
@@ -830,14 +852,14 @@ fn parse_output_mode(args: &Value) -> Result<McpSearchOutputMode, String> {
     }
 }
 
-fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
+fn call_search(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<String, String> {
     let pattern = args
         .get("pattern")
         .and_then(Value::as_str)
         .ok_or_else(|| "'pattern' is required and must be a string".to_owned())?
         .to_owned();
     let raw_paths = get_string_array(args, "paths")?;
-    let paths = resolve_confined_paths(roots, &raw_paths)?;
+    let paths = resolve_confined_paths(roots, allow_any_path, &raw_paths)?;
     let scope = parse_scope(&get_string_array(args, "scope")?)?;
     let walk = build_walk_options(args)?;
     let tables = get_string_array(args, "tables")?;
@@ -892,13 +914,13 @@ fn call_search(roots: &[PathBuf], args: &Value) -> Result<String, String> {
     run_search_tool(roots, &cfg, max_total, per_file_cap, output_mode)
 }
 
-fn call_where(roots: &[PathBuf], args: &Value) -> Result<String, String> {
+fn call_where(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<String, String> {
     let clauses = get_string_array(args, "clauses")?;
     if clauses.is_empty() {
         return Err("'clauses' must be a non-empty array of COLUMN_GLOB:VALUE strings".to_owned());
     }
     let raw_paths = get_string_array(args, "paths")?;
-    let paths = resolve_confined_paths(roots, &raw_paths)?;
+    let paths = resolve_confined_paths(roots, allow_any_path, &raw_paths)?;
     let walk = build_walk_options(args)?;
     let tables = get_string_array(args, "tables")?;
     let output_mode = parse_output_mode(args)?;

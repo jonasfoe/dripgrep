@@ -215,6 +215,7 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `--table <GLOB>` | Restrict search, `--where`, `--catalog`, or `--head` to tables/sheets/groups matching `GLOB` (case-insensitive; repeatable; skips unnamed flat files) |
 | `--mcp` | Run a read-only stdio MCP server exposing `catalog`, `head`, `search`, and `where` tools |
 | `--mcp-root <DIR>` | Allowed workspace root directory for `--mcp` (repeatable; defaults to current directory) |
+| `--mcp-allow-any-path` | Allow explicit `--mcp` tool `paths` outside configured roots (for externally sandboxed agents; omitted `paths` still default to roots/`cwd`) |
 | `--scope <SCOPE>` | Composable search scopes (`all`, `schema`, `tables`, `values`, `metadata`; repeatable or comma-separated) |
 | `--schema-only` | Shorthand for `--scope schema`: search table/sheet names and column/nested field names only |
 | `--values-only` | Shorthand for `--scope values`: search text cell values only |

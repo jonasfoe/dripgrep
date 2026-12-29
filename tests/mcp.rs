@@ -1607,3 +1607,164 @@ fn mcp_supports_glob_hidden_max_depth_and_word_regexp() {
 
     assert_eq!(resps[5]["result"]["isError"], true);
 }
+
+#[test]
+fn mcp_multi_root_round_trip_duplicate_basenames_and_uniform_outside_error() {
+    let base = tempdir().expect("base tempdir");
+    let root_a = base.path().join("proj-a").join("data");
+    let root_b = base.path().join("proj-b").join("data");
+    let outside = base.path().join("outside");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(root_a.join("items.csv"), "id,name\n1,alpha_hit\n").unwrap();
+    fs::write(root_b.join("items.csv"), "id,name\n2,beta_hit\n").unwrap();
+    let outside_exists = outside.join("exists.csv");
+    fs::write(&outside_exists, "id,name\n9,secret\n").unwrap();
+    let outside_missing = outside.join("does_not_exist.csv");
+
+    let reqs = vec![
+        // 0: search across both roots -> expects disambiguated labels proj-a/data and proj-b/data
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "hit" } }
+        })
+        .to_string(),
+        // 1: round-trip proj-b/data/items.csv directly into head
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "head", "arguments": { "paths": ["proj-b/data/items.csv"] } }
+        })
+        .to_string(),
+        // 2: outside existing absolute path -> OutsideRoot
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "secret", "paths": [outside_exists] } }
+        })
+        .to_string(),
+        // 3: outside nonexistent absolute path -> SAME OutsideRoot error (no existence oracle)
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "secret", "paths": [outside_missing] } }
+        })
+        .to_string(),
+        // 4: catalog rejects max_columns_per_table: 0
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "catalog", "arguments": { "max_columns_per_table": 0 } }
+        })
+        .to_string(),
+        // 5: tools/list includes hidden, glob, max_depth on head
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }).to_string(),
+    ];
+
+    let resps = send_requests(vec![root_a, root_b], &reqs);
+
+    let search_txt = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(search_txt.contains("proj-a/data/items.csv"), "got: {search_txt}");
+    assert!(search_txt.contains("proj-b/data/items.csv"), "got: {search_txt}");
+
+    let head_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(head_txt.contains("beta_hit"), "got: {head_txt}");
+    assert!(!head_txt.contains("alpha_hit"), "got: {head_txt}");
+
+    for idx in [2, 3] {
+        assert_eq!(resps[idx]["result"]["isError"], true);
+        let t = resps[idx]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("outside allowed MCP workspace root"), "resp {idx}: {t}");
+    }
+
+    assert_eq!(resps[4]["result"]["isError"], true);
+    let cat_err = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(cat_err.contains("max_columns_per_table"), "got: {cat_err}");
+
+    let tools = resps[5]["result"]["tools"].as_array().unwrap();
+    let head_tool = tools.iter().find(|t| t["name"] == "head").unwrap();
+    let props = head_tool["inputSchema"]["properties"].as_object().unwrap();
+    assert!(props.contains_key("hidden"));
+    assert!(props.contains_key("glob"));
+    assert!(props.contains_key("max_depth"));
+}
+
+#[test]
+fn mcp_allow_any_path_permits_explicit_outside_paths_while_defaulting_to_root() {
+    let ws = tempdir().expect("ws tempdir");
+    let outside = tempdir().expect("outside tempdir");
+    fs::write(ws.path().join("inside.csv"), "k,v\nin_marker,1\n").unwrap();
+    let ext_csv = outside.path().join("ext.csv");
+    fs::write(&ext_csv, "k,v\nout_marker,2\n").unwrap();
+
+    let input = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "marker" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "pattern": "marker", "paths": [ext_csv] } }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut out = Vec::new();
+    dripgrep::mcp::run_mcp_server_with_options(
+        dripgrep::mcp::McpServerOptions {
+            policy: McpRootPolicy::Pinned(vec![ws.path().to_path_buf()]),
+            allow_any_path: true,
+        },
+        Cursor::new(input.into_bytes()),
+        &mut out,
+    )
+    .expect("mcp loop succeeds");
+
+    let resps: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    let def_txt = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(def_txt.contains("in_marker"), "default omitted paths should stay at root: {def_txt}");
+    assert!(!def_txt.contains("out_marker"));
+
+    let ext_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ext_txt.contains("out_marker"), "explicit outside path should work with allow_any_path: {ext_txt}");
+}
+
+#[test]
+fn mcp_initialize_requires_roots_capability_to_be_object() {
+    let ws = tempdir().expect("ws tempdir");
+    let input = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": { "roots": false } }
+        })
+        .to_string(),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut out = Vec::new();
+    run_mcp_server_with_policy(
+        McpRootPolicy::Dynamic {
+            fallback_cwd: ws.path().to_path_buf(),
+        },
+        Cursor::new(input.into_bytes()),
+        &mut out,
+    )
+    .expect("mcp loop succeeds");
+
+    let lines: Vec<String> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    // Should contain only the initialize response, NOT a server->client roots/list request.
+    assert_eq!(lines.len(), 1, "unexpected roots/list request: {lines:?}");
+}
+

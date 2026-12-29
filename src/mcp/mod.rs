@@ -7,8 +7,9 @@
 mod render;
 mod tools;
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -28,6 +29,14 @@ pub enum McpRootPolicy {
     Dynamic { fallback_cwd: PathBuf },
 }
 
+#[derive(Debug, Clone)]
+pub struct McpServerOptions {
+    pub policy: McpRootPolicy,
+    /// When `true`, explicit `paths` in tool calls may access any path (for externally sandboxed agents).
+    /// Omitted `paths` still default to the configured roots/`cwd`.
+    pub allow_any_path: bool,
+}
+
 /// Run the stdio MCP server strictly confined to explicit `roots` (blocking until stdin EOF).
 pub fn run_stdio_server(roots: Vec<PathBuf>) -> Result<(), DripError> {
     run_stdio_server_with_policy(McpRootPolicy::Pinned(roots))
@@ -35,9 +44,17 @@ pub fn run_stdio_server(roots: Vec<PathBuf>) -> Result<(), DripError> {
 
 /// Run the stdio MCP server using the given [`McpRootPolicy`] (blocking until stdin EOF).
 pub fn run_stdio_server_with_policy(policy: McpRootPolicy) -> Result<(), DripError> {
+    run_stdio_server_with_options(McpServerOptions {
+        policy,
+        allow_any_path: false,
+    })
+}
+
+/// Run the stdio MCP server using the given [`McpServerOptions`] (blocking until stdin EOF).
+pub fn run_stdio_server_with_options(options: McpServerOptions) -> Result<(), DripError> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_mcp_server_with_policy(policy, stdin.lock(), BufWriter::new(stdout.lock()))
+    run_mcp_server_with_options(options, stdin.lock(), BufWriter::new(stdout.lock()))
 }
 
 /// Canonicalize and validate explicit MCP workspace roots.
@@ -86,10 +103,26 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
 /// Run the newline-delimited JSON-RPC 2.0 MCP loop over arbitrary `reader`/`writer` streams.
 pub fn run_mcp_server_with_policy<R: BufRead, W: Write>(
     policy: McpRootPolicy,
+    reader: R,
+    writer: W,
+) -> Result<(), DripError> {
+    run_mcp_server_with_options(
+        McpServerOptions {
+            policy,
+            allow_any_path: false,
+        },
+        reader,
+        writer,
+    )
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP loop with explicit [`McpServerOptions`].
+pub fn run_mcp_server_with_options<R: BufRead, W: Write>(
+    options: McpServerOptions,
     mut reader: R,
     mut writer: W,
 ) -> Result<(), DripError> {
-    let mut session = McpSession::new(policy)?;
+    let mut session = McpSession::new(options.policy, options.allow_any_path)?;
     let mut line = String::new();
 
     loop {
@@ -123,6 +156,7 @@ pub fn run_mcp_server_with_policy<R: BufRead, W: Write>(
 
 struct McpSession {
     pinned: bool,
+    allow_any_path: bool,
     fallback_roots: Vec<PathBuf>,
     client_supports_roots: bool,
     active_roots: Option<Result<Vec<PathBuf>, String>>,
@@ -131,7 +165,7 @@ struct McpSession {
 }
 
 impl McpSession {
-    fn new(policy: McpRootPolicy) -> Result<Self, DripError> {
+    fn new(policy: McpRootPolicy, allow_any_path: bool) -> Result<Self, DripError> {
         let (pinned, raw_roots) = match policy {
             McpRootPolicy::Pinned(roots) => (true, roots),
             McpRootPolicy::Dynamic { fallback_cwd } => (false, vec![fallback_cwd]),
@@ -139,6 +173,7 @@ impl McpSession {
         let fallback_roots = canonicalize_roots(&raw_roots)?;
         Ok(Self {
             pinned,
+            allow_any_path,
             fallback_roots,
             client_supports_roots: false,
             active_roots: None,
@@ -212,7 +247,7 @@ impl McpSession {
                     self.client_supports_roots = params
                         .get("capabilities")
                         .and_then(|c| c.get("roots"))
-                        .is_some();
+                        .is_some_and(Value::is_object);
                 }
                 let protocol_version = params
                     .get("protocolVersion")
@@ -236,7 +271,7 @@ impl McpSession {
             "ping" => Some(json_result(id, json!({}))),
             "tools/list" => Some(json_result(id, json!({ "tools": tool_definitions() }))),
             "tools/call" => match self.effective_roots() {
-                Ok(roots) => Some(handle_tools_call(roots, id, params)),
+                Ok(roots) => Some(handle_tools_call(roots, self.allow_any_path, id, params)),
                 Err(err) => Some(json_result(id, tool_error(err))),
             },
             _ => Some(json_error(
@@ -430,35 +465,162 @@ enum PathResolveError {
     NotFound(io::Error),
 }
 
-fn resolve_single_real_path(roots: &[PathBuf], raw: &str) -> Result<PathBuf, PathResolveError> {
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(n) => out.push(n),
+        }
+    }
+    out
+}
+
+pub(super) fn build_root_labels(roots: &[PathBuf]) -> Vec<String> {
+    if roots.len() <= 1 {
+        return roots
+            .iter()
+            .map(|r| {
+                r.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| r.to_string_lossy().into_owned())
+            })
+            .collect();
+    }
+
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    let bases: Vec<String> = roots
+        .iter()
+        .map(|r| {
+            let b = r
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| r.to_string_lossy().into_owned());
+            *base_counts.entry(b.clone()).or_insert(0) += 1;
+            b
+        })
+        .collect();
+
+    let mut labels: Vec<String> = roots
+        .iter()
+        .zip(bases.iter())
+        .map(|(r, base)| {
+            if base_counts.get(base).copied().unwrap_or(0) > 1
+                && let Some(parent_name) = r.parent().and_then(|p| p.file_name())
+            {
+                format!("{}/{}", parent_name.to_string_lossy(), base)
+            } else {
+                base.clone()
+            }
+        })
+        .collect();
+
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for label in &labels {
+        *label_counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for label in &mut labels {
+        if label_counts.get(label.as_str()).copied().unwrap_or(0) > 1 {
+            let idx = seen.entry(label.clone()).or_insert(0);
+            *idx += 1;
+            *label = format!("{label}#{idx}");
+        }
+    }
+    labels
+}
+
+fn resolve_against_root(
+    roots: &[PathBuf],
+    root: &Path,
+    rel: &Path,
+    allow_any_path: bool,
+) -> Result<PathBuf, PathResolveError> {
+    let joined = root.join(rel);
+    if !allow_any_path {
+        let lex = lexically_normalize(&joined);
+        if !roots.iter().any(|r| lex.starts_with(r)) {
+            return Err(PathResolveError::OutsideRoot);
+        }
+    }
+    let canon = std::fs::canonicalize(&joined).map_err(PathResolveError::NotFound)?;
+    if allow_any_path || roots.iter().any(|r| canon.starts_with(r)) {
+        return Ok(canon);
+    }
+    Err(PathResolveError::OutsideRoot)
+}
+
+fn resolve_single_real_path(
+    roots: &[PathBuf],
+    allow_any_path: bool,
+    raw: &str,
+) -> Result<PathBuf, PathResolveError> {
     let path = Path::new(raw);
     if path.is_absolute() {
+        if !allow_any_path {
+            let lex = lexically_normalize(path);
+            if !roots.iter().any(|r| lex.starts_with(r)) {
+                return Err(PathResolveError::OutsideRoot);
+            }
+        }
         let canon = std::fs::canonicalize(path).map_err(PathResolveError::NotFound)?;
-        if roots.iter().any(|r| canon.starts_with(r)) {
+        if allow_any_path || roots.iter().any(|r| canon.starts_with(r)) {
             return Ok(canon);
         }
         return Err(PathResolveError::OutsideRoot);
     }
 
-    let mut last_err = None;
-    for root in roots {
-        let joined = root.join(path);
-        match std::fs::canonicalize(&joined) {
-            Ok(canon) => {
-                if roots.iter().any(|r| canon.starts_with(r)) {
-                    return Ok(canon);
-                }
-                return Err(PathResolveError::OutsideRoot);
+    if roots.len() > 1 {
+        let labels = build_root_labels(roots);
+        let norm_raw = raw.replace('\\', "/");
+        // Check longest labels first so `<parent>/<name>` beats `<name>` if both exist.
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(labels[i].len()));
+        for idx in order {
+            let label = &labels[idx];
+            if norm_raw == *label {
+                return resolve_against_root(roots, &roots[idx], Path::new("."), allow_any_path);
             }
-            Err(err) => last_err = Some(err),
+            if let Some(rest) = norm_raw
+                .strip_prefix(label.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                return resolve_against_root(roots, &roots[idx], Path::new(rest), allow_any_path);
+            }
         }
+    }
+
+    let mut last_err = None;
+    let mut saw_outside = false;
+    for root in roots {
+        match resolve_against_root(roots, root, path, allow_any_path) {
+            Ok(canon) => return Ok(canon),
+            Err(PathResolveError::OutsideRoot) => saw_outside = true,
+            Err(PathResolveError::NotFound(err)) => last_err = Some(err),
+        }
+    }
+    if saw_outside && last_err.is_none() {
+        return Err(PathResolveError::OutsideRoot);
     }
     Err(PathResolveError::NotFound(last_err.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "path not found")
     })))
 }
 
-pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
+pub(super) fn resolve_confined_paths(
+    roots: &[PathBuf],
+    allow_any_path: bool,
+    raw_paths: &[String],
+) -> Result<Vec<PathBuf>, String> {
     if raw_paths.is_empty() {
         return Ok(roots.to_vec());
     }
@@ -467,7 +629,7 @@ pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) ->
         if raw.trim().is_empty() {
             return Err("paths entries must not be empty".to_owned());
         }
-        match resolve_single_real_path(roots, raw) {
+        match resolve_single_real_path(roots, allow_any_path, raw) {
             Ok(canon) => {
                 resolved.push(canon);
                 continue;
@@ -487,7 +649,7 @@ pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) ->
                 for idx in split_indices.into_iter().rev() {
                     let outer_raw = &raw[..idx];
                     let rest = &raw[idx + 2..];
-                    match resolve_single_real_path(roots, outer_raw) {
+                    match resolve_single_real_path(roots, allow_any_path, outer_raw) {
                         Err(PathResolveError::OutsideRoot) => {
                             return Err(format!(
                                 "path '{raw}' is outside allowed MCP workspace root(s)"
@@ -540,18 +702,25 @@ pub(super) fn resolve_confined_paths(roots: &[PathBuf], raw_paths: &[String]) ->
 }
 
 pub(super) fn relativize_path(roots: &[PathBuf], path: &Path) -> PathBuf {
-    for root in roots {
+    let labels = if roots.len() > 1 {
+        Some(build_root_labels(roots))
+    } else {
+        None
+    };
+    for (idx, root) in roots.iter().enumerate() {
         if let Ok(rel) = path.strip_prefix(root) {
+            if let Some(ref labels) = labels {
+                let label = &labels[idx];
+                if rel.as_os_str().is_empty() {
+                    return PathBuf::from(label);
+                }
+                return Path::new(label).join(rel);
+            }
             if rel.as_os_str().is_empty() {
                 return path
                     .file_name()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| path.to_path_buf());
-            }
-            if roots.len() > 1
-                && let Some(root_name) = root.file_name()
-            {
-                return Path::new(root_name).join(rel);
             }
             return rel.to_path_buf();
         }
