@@ -101,6 +101,9 @@ impl<'a> ArchiveContext<'a> {
     }
 
     pub(super) fn emit_member_error(&mut self, archive_path: Vec<String>, fmt: Format, err: DripError) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let max_size = self.archive_opts.max_member_size;
         match &mut self.mode {
             ArchiveMode::Search { emit, .. } => {

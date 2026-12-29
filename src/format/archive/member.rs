@@ -448,7 +448,7 @@ impl<'a> ArchiveContext<'a> {
         reader: R,
     ) {
         let lower = member_name.to_ascii_lowercase();
-        let bufread: Box<dyn BufRead> = if lower.ends_with(".gz") || lower.ends_with(".zst") {
+        let bufread: Box<dyn BufRead + '_> = if lower.ends_with(".gz") || lower.ends_with(".zst") {
             let decompressed = match unwrap_member_stream_read(member_name, reader) {
                 Ok(Some(d)) => d,
                 Ok(None) => unreachable!(),

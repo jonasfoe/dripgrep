@@ -175,32 +175,27 @@ impl TempSpillBudget {
     }
 }
 
-pub(super) struct BoundedReader<R> {
+pub(super) struct BoundedReader<'a, R> {
     inner: R,
     max_bytes: u64,
     bytes_read: u64,
-    cancel: *const AtomicBool,
+    cancel: &'a AtomicBool,
 }
 
-// SAFETY: `cancel` points to a `'static`/scoped `AtomicBool` alive for the duration of the read.
-unsafe impl<R: Send> Send for BoundedReader<R> {}
-
-impl<R: Read> BoundedReader<R> {
-
-    pub(super) fn new(inner: R, max_bytes: u64, cancel: &AtomicBool) -> Self {
+impl<'a, R: Read> BoundedReader<'a, R> {
+    pub(super) fn new(inner: R, max_bytes: u64, cancel: &'a AtomicBool) -> Self {
         Self {
             inner,
             max_bytes,
             bytes_read: 0,
-            cancel: cancel as *const AtomicBool,
+            cancel,
         }
     }
 }
 
-impl<R: Read> Read for BoundedReader<R> {
+impl<R: Read> Read for BoundedReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `cancel` outlives `BoundedReader`.
-        if unsafe { &*self.cancel }.load(Ordering::Relaxed) {
+        if self.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let n = self.inner.read(buf)?;
@@ -745,5 +740,69 @@ mod tests {
             }
         });
         assert_eq!(*budget.used.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn bounded_reader_and_archive_emit_respect_cancel() {
+        let cancel = AtomicBool::new(true);
+        let data = b"hello world";
+        let mut reader = BoundedReader::new(&data[..], 1024, &cancel);
+        let mut buf = [0u8; 8];
+        let err = reader.read(&mut buf).expect_err("cancelled read must fail");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        // `emit_member_error` and `search_archive_cancellable` must emit zero warnings once cancelled.
+        let mut events = Vec::new();
+        let file_opts = FileSearchOptions::default();
+        let walk_opts = WalkOptions::default();
+        let archive_opts = ArchiveOptions::default();
+        let query = SearchQuery::Pattern(
+            crate::Matcher::new("x", crate::MatcherOptions::default()).unwrap(),
+        );
+        let budget = TempSpillBudget::new(1024);
+        let engine_budget = EngineBudget::new(1);
+        search_archive_cancellable(
+            Path::new("/nonexistent/cancelled.tar"),
+            ArchiveKind::Tar,
+            false,
+            None,
+            &query,
+            &walk_opts,
+            &file_opts,
+            archive_opts,
+            &engine_budget,
+            &budget,
+            &cancel,
+            &mut |batch| events.extend(batch),
+        );
+        assert!(
+            events.is_empty(),
+            "expected no warnings/events on cancelled archive scan, got: {events:?}"
+        );
+
+        let mut ctx = ArchiveContext {
+            outer_path: Path::new("/nonexistent/cancelled.tar"),
+            outer_kind: ArchiveKind::Tar,
+            allow_compressed: false,
+            walk_opts: &walk_opts,
+            archive_opts,
+            engine_budget: &engine_budget,
+            spill_budget: &budget,
+            cancel: &cancel,
+            mode: ArchiveMode::Search {
+                query: &query,
+                file_opts: &file_opts,
+                emit: &mut |batch| events.extend(batch),
+            },
+        };
+        ctx.emit_member_error(
+            vec!["a.csv".to_owned()],
+            Format::Csv,
+            DripError::Io(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+        );
+        assert!(
+            events.is_empty(),
+            "expected emit_member_error to suppress warning when cancelled, got: {events:?}"
+        );
     }
 }
