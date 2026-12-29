@@ -160,11 +160,14 @@ mod schema;
 mod where_eval;
 
 pub use pattern::{search_record_batch, search_record_batch_with_options};
-pub(crate) use pattern::{NestedPlan, search_record_batch_with_options_filtered};
+pub(crate) use pattern::{BatchSearchPlan, NestedPlan, search_record_batch_with_plan};
 pub use schema::{search_metadata, search_metadata_for_table, search_schema};
 pub(crate) use schema::search_schema_filtered;
 pub use where_eval::{predicate_matches_field, search_record_batch_where, select_where_column_indices};
-pub(crate) use where_eval::{WherePlan, search_record_batch_where_filtered, select_where_column_indices_filtered};
+pub(crate) use where_eval::{
+    BatchWherePlan, WherePlan, search_record_batch_where_with_plan,
+    select_where_column_indices_filtered,
+};
 
 pub(super) trait DictKeyIndex {
     fn to_index(self) -> Option<usize>;

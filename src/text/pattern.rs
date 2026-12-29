@@ -6,9 +6,12 @@ use arrow_array::types::{
     ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type,
     UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, DictionaryArray, OffsetSizeTrait, RecordBatch};
-use arrow_cast::display::{ArrayFormatter, FormatOptions, array_value_to_string};
-use arrow_schema::DataType;
+use arrow_array::{
+    Array, DictionaryArray, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
+    RecordBatch, StructArray,
+};
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use arrow_schema::{DataType, Schema};
 
 use crate::matcher::{ColumnFilter, Matcher};
 use crate::model::{MatchKind, MatchSpan, SearchEvent};
@@ -69,6 +72,69 @@ pub fn search_record_batch_with_options(
     )
 }
 
+enum ColumnSearchPlan {
+    Text,
+    FormattedScalar,
+    Nested(NestedPlan),
+}
+
+struct PlannedColumn {
+    col_idx: usize,
+    name: String,
+    plan: ColumnSearchPlan,
+}
+
+pub(crate) struct BatchSearchPlan {
+    columns: Vec<PlannedColumn>,
+    binary_as_utf8: bool,
+}
+
+impl BatchSearchPlan {
+    pub(crate) fn build(
+        schema: &Schema,
+        col_filter: &ColumnFilter,
+        scan: ArrowScanOptions,
+        depth_truncated: &mut bool,
+    ) -> Self {
+        let mut columns = Vec::new();
+        for (col_idx, field) in schema.fields().iter().enumerate() {
+            let plan = if is_searchable_text_type(field.data_type(), scan.binary_as_utf8) {
+                if !col_filter.matches_flat(field.name()) {
+                    continue;
+                }
+                ColumnSearchPlan::Text
+            } else if scan.all_types && is_printable_scalar_type(field.data_type()) {
+                if !col_filter.matches_flat(field.name()) {
+                    continue;
+                }
+                ColumnSearchPlan::FormattedScalar
+            } else if is_nested_container(field.data_type())
+                && col_filter.may_match_container(field.name())
+                && let Some(nested) = NestedPlan::build_root(
+                    field.data_type(),
+                    field.name(),
+                    col_filter,
+                    scan,
+                    depth_truncated,
+                )
+            {
+                ColumnSearchPlan::Nested(nested)
+            } else {
+                continue;
+            };
+            columns.push(PlannedColumn {
+                col_idx,
+                name: field.name().clone(),
+                plan,
+            });
+        }
+        Self {
+            columns,
+            binary_as_utf8: scan.binary_as_utf8,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search_record_batch_with_options_filtered(
     path: &Path,
@@ -85,70 +151,76 @@ pub(crate) fn search_record_batch_with_options_filtered(
     if remaining == Some(0) {
         return 0;
     }
+    let schema = batch.schema();
+    let plan = BatchSearchPlan::build(schema.as_ref(), col_filter, scan, depth_truncated);
+    search_record_batch_with_plan(path, table, batch, row_offset, matcher, &plan, remaining, sink)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_record_batch_with_plan(
+    path: &Path,
+    table: Option<&str>,
+    batch: &RecordBatch,
+    row_offset: u64,
+    matcher: &Matcher,
+    plan: &BatchSearchPlan,
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
+    if remaining == Some(0) {
+        return 0;
+    }
 
     let mut emitted = 0u64;
-    let schema = batch.schema();
-
-    for (col_idx, field) in schema.fields().iter().enumerate() {
+    for col in &plan.columns {
         if let Some(limit) = remaining
             && emitted >= limit
         {
             break;
         }
         let col_remaining = remaining.map(|r| r.saturating_sub(emitted));
-        let col_array = batch.column(col_idx).as_ref();
+        let col_array = batch.column(col.col_idx).as_ref();
 
-        if is_searchable_text_type(field.data_type(), scan.binary_as_utf8) {
-            if !col_filter.matches_flat(field.name()) {
-                continue;
+        match &col.plan {
+            ColumnSearchPlan::Text => {
+                emitted += search_text_array(
+                    path,
+                    table,
+                    &col.name,
+                    col_array,
+                    row_offset,
+                    matcher,
+                    plan.binary_as_utf8,
+                    col_remaining,
+                    sink,
+                );
             }
-            emitted += search_text_array(
-                path,
-                table,
-                field.name(),
-                col_array,
-                row_offset,
-                matcher,
-                scan.binary_as_utf8,
-                col_remaining,
-                sink,
-            );
-        } else if scan.all_types && is_printable_scalar_type(field.data_type()) {
-            if !col_filter.matches_flat(field.name()) {
-                continue;
+            ColumnSearchPlan::FormattedScalar => {
+                emitted += search_formatted_array(
+                    path,
+                    table,
+                    &col.name,
+                    col_array,
+                    row_offset,
+                    matcher,
+                    col_remaining,
+                    sink,
+                );
             }
-            emitted += search_formatted_array(
-                path,
-                table,
-                field.name(),
-                col_array,
-                row_offset,
-                matcher,
-                col_remaining,
-                sink,
-            );
-        } else if is_nested_container(field.data_type())
-            && col_filter.may_match_container(field.name())
-            && let Some(plan) = NestedPlan::build_root(
-                field.data_type(),
-                field.name(),
-                col_filter,
-                scan,
-                depth_truncated,
-            )
-        {
-            emitted += search_nested_column(
-                path,
-                table,
-                field.name(),
-                col_array,
-                &plan,
-                row_offset,
-                matcher,
-                scan.binary_as_utf8,
-                col_remaining,
-                sink,
-            );
+            ColumnSearchPlan::Nested(nested) => {
+                emitted += search_nested_column(
+                    path,
+                    table,
+                    &col.name,
+                    col_array,
+                    nested,
+                    row_offset,
+                    matcher,
+                    plan.binary_as_utf8,
+                    col_remaining,
+                    sink,
+                );
+            }
         }
     }
 
@@ -447,6 +519,137 @@ impl NestedPlan {
     }
 }
 
+enum BoundNestedArray<'a> {
+    Leaf {
+        field_path: &'a str,
+        array: &'a dyn Array,
+        formatter: Option<ArrayFormatter<'a>>,
+    },
+    Struct {
+        struct_arr: &'a StructArray,
+        children: Vec<BoundNestedArray<'a>>,
+    },
+    List {
+        list_arr: &'a GenericListArray<i32>,
+        inner: Box<BoundNestedArray<'a>>,
+    },
+    LargeList {
+        list_arr: &'a GenericListArray<i64>,
+        inner: Box<BoundNestedArray<'a>>,
+    },
+    FixedSizeList {
+        list_arr: &'a FixedSizeListArray,
+        inner: Box<BoundNestedArray<'a>>,
+    },
+    ListView {
+        list_arr: &'a GenericListViewArray<i32>,
+        inner: Box<BoundNestedArray<'a>>,
+    },
+    LargeListView {
+        list_arr: &'a GenericListViewArray<i64>,
+        inner: Box<BoundNestedArray<'a>>,
+    },
+    Map {
+        map_arr: &'a MapArray,
+        key: Option<Box<BoundNestedArray<'a>>>,
+        value: Option<Box<BoundNestedArray<'a>>>,
+    },
+}
+
+impl<'a> BoundNestedArray<'a> {
+    fn bind(array: &'a dyn Array, plan: &'a NestedPlan, binary_as_utf8: bool) -> Self {
+        match plan {
+            NestedPlan::Leaf { field_path } => {
+                let formatter = if is_searchable_text_type(array.data_type(), binary_as_utf8)
+                    || is_binary_type(array.data_type())
+                {
+                    None
+                } else {
+                    ArrayFormatter::try_new(array, &FormatOptions::default()).ok()
+                };
+                Self::Leaf {
+                    field_path: field_path.as_str(),
+                    array,
+                    formatter,
+                }
+            }
+            NestedPlan::Struct(children) => {
+                let struct_arr = array.as_struct();
+                let bound_children = children
+                    .iter()
+                    .map(|(child_idx, child_plan)| {
+                        Self::bind(struct_arr.column(*child_idx).as_ref(), child_plan, binary_as_utf8)
+                    })
+                    .collect();
+                Self::Struct {
+                    struct_arr,
+                    children: bound_children,
+                }
+            }
+            NestedPlan::List(inner) => {
+                let list_arr = array.as_list::<i32>();
+                Self::List {
+                    list_arr,
+                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                }
+            }
+            NestedPlan::LargeList(inner) => {
+                let list_arr = array.as_list::<i64>();
+                Self::LargeList {
+                    list_arr,
+                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                }
+            }
+            NestedPlan::FixedSizeList(inner) => {
+                let list_arr = array.as_fixed_size_list();
+                Self::FixedSizeList {
+                    list_arr,
+                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                }
+            }
+            NestedPlan::ListView(inner) => {
+                let list_arr = array.as_list_view::<i32>();
+                Self::ListView {
+                    list_arr,
+                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                }
+            }
+            NestedPlan::LargeListView(inner) => {
+                let list_arr = array.as_list_view::<i64>();
+                Self::LargeListView {
+                    list_arr,
+                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                }
+            }
+            NestedPlan::Map { key, value } => {
+                let map_arr = array.as_map();
+                Self::Map {
+                    map_arr,
+                    key: key
+                        .as_deref()
+                        .map(|kp| Box::new(Self::bind(map_arr.keys().as_ref(), kp, binary_as_utf8))),
+                    value: value
+                        .as_deref()
+                        .map(|vp| Box::new(Self::bind(map_arr.values().as_ref(), vp, binary_as_utf8))),
+                }
+            }
+        }
+    }
+
+    fn is_valid(&self, idx: usize) -> bool {
+        match self {
+            Self::Leaf { array, .. } => array.is_valid(idx),
+            Self::Struct { struct_arr, .. } => struct_arr.is_valid(idx),
+            Self::List { list_arr, .. } => list_arr.is_valid(idx),
+            Self::LargeList { list_arr, .. } => list_arr.is_valid(idx),
+            Self::FixedSizeList { list_arr, .. } => list_arr.is_valid(idx),
+            Self::ListView { list_arr, .. } => list_arr.is_valid(idx),
+            Self::LargeListView { list_arr, .. } => list_arr.is_valid(idx),
+            Self::Map { map_arr, .. } => map_arr.is_valid(idx),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_nested_column(
     path: &Path,
@@ -460,6 +663,8 @@ fn search_nested_column(
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
+    let bound = BoundNestedArray::bind(array, plan, binary_as_utf8);
+    let mut buf = String::with_capacity(32);
     let mut emitted = 0u64;
     for row_idx in 0..array.len() {
         if let Some(limit) = remaining
@@ -473,11 +678,11 @@ fn search_nested_column(
             table,
             top_column,
             row_offset + row_idx as u64,
-            array,
+            &bound,
             row_idx,
-            plan,
             matcher,
             binary_as_utf8,
+            &mut buf,
             step_remaining,
             sink,
         );
@@ -491,31 +696,34 @@ fn visit_nested_value(
     table: Option<&str>,
     top_column: &str,
     row: u64,
-    array: &dyn Array,
+    bound: &BoundNestedArray<'_>,
     idx: usize,
-    plan: &NestedPlan,
     matcher: &Matcher,
     binary_as_utf8: bool,
+    buf: &mut String,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
-    if remaining == Some(0) || !array.is_valid(idx) {
+    if remaining == Some(0) || !bound.is_valid(idx) {
         return 0;
     }
 
-    match plan {
-        NestedPlan::Leaf { field_path } => {
-            let owned: Option<String>;
-            let val: &str = if let Some(s) = scalar_text_at(array, idx, binary_as_utf8) {
+    match bound {
+        BoundNestedArray::Leaf {
+            field_path,
+            array,
+            formatter,
+        } => {
+            let val: &str = if let Some(s) = scalar_text_at(*array, idx, binary_as_utf8) {
                 s
-            } else if is_binary_type(array.data_type()) {
-                return 0;
-            } else {
-                owned = array_value_to_string(array, idx).ok();
-                let Some(ref s) = owned else {
+            } else if let Some(fmt) = formatter {
+                buf.clear();
+                if write!(buf, "{}", fmt.value(idx)).is_err() {
                     return 0;
-                };
-                s.as_str()
+                }
+                buf.as_str()
+            } else {
+                return 0;
             };
             let spans = matcher.find_spans(val);
             if spans.is_empty() {
@@ -528,17 +736,16 @@ fn visit_nested_value(
                 kind: MatchKind::Value {
                     row,
                     column: top_column.to_owned(),
-                    field_path: (!field_path.is_empty()).then(|| field_path.clone()),
+                    field_path: (!field_path.is_empty()).then(|| (*field_path).to_owned()),
                     value: val.to_owned(),
                     spans,
                 },
             });
             1
         }
-        NestedPlan::Struct(children) => {
-            let struct_arr = array.as_struct();
+        BoundNestedArray::Struct { children, .. } => {
             let mut emitted = 0u64;
-            for (child_idx, child_plan) in children {
+            for child in children {
                 if let Some(limit) = remaining
                     && emitted >= limit
                 {
@@ -549,45 +756,56 @@ fn visit_nested_value(
                     table,
                     top_column,
                     row,
-                    struct_arr.column(*child_idx).as_ref(),
+                    child,
                     idx,
-                    child_plan,
                     matcher,
                     binary_as_utf8,
+                    buf,
                     remaining.map(|limit| limit.saturating_sub(emitted)),
                     sink,
                 );
             }
             emitted
         }
-        NestedPlan::List(inner) => visit_list_range::<i32>(
-            path,
-            table,
-            top_column,
-            row,
-            array,
-            idx,
-            inner,
-            matcher,
-            binary_as_utf8,
-            remaining,
-            sink,
-        ),
-        NestedPlan::LargeList(inner) => visit_list_range::<i64>(
-            path,
-            table,
-            top_column,
-            row,
-            array,
-            idx,
-            inner,
-            matcher,
-            binary_as_utf8,
-            remaining,
-            sink,
-        ),
-        NestedPlan::FixedSizeList(inner) => {
-            let list_arr = array.as_fixed_size_list();
+        BoundNestedArray::List { list_arr, inner } => {
+            let offsets = list_arr.offsets();
+            let start = offsets[idx] as usize;
+            let end = offsets[idx + 1] as usize;
+            visit_child_slice(
+                path,
+                table,
+                top_column,
+                row,
+                inner,
+                start,
+                end,
+                matcher,
+                binary_as_utf8,
+                buf,
+                remaining,
+                sink,
+            )
+        }
+        BoundNestedArray::LargeList { list_arr, inner } => {
+            let offsets = list_arr.offsets();
+            let start = offsets[idx] as usize;
+            let end = offsets[idx + 1] as usize;
+            visit_child_slice(
+                path,
+                table,
+                top_column,
+                row,
+                inner,
+                start,
+                end,
+                matcher,
+                binary_as_utf8,
+                buf,
+                remaining,
+                sink,
+            )
+        }
+        BoundNestedArray::FixedSizeList { list_arr, inner } => {
             let len = list_arr.value_length() as usize;
             let start = idx * len;
             let end = start + len;
@@ -596,76 +814,89 @@ fn visit_nested_value(
                 table,
                 top_column,
                 row,
-                list_arr.values().as_ref(),
+                inner,
                 start,
                 end,
-                inner,
                 matcher,
                 binary_as_utf8,
+                buf,
                 remaining,
                 sink,
             )
         }
-        NestedPlan::ListView(inner) => visit_list_view_range::<i32>(
-            path,
-            table,
-            top_column,
-            row,
-            array,
-            idx,
-            inner,
-            matcher,
-            binary_as_utf8,
-            remaining,
-            sink,
-        ),
-        NestedPlan::LargeListView(inner) => visit_list_view_range::<i64>(
-            path,
-            table,
-            top_column,
-            row,
-            array,
-            idx,
-            inner,
-            matcher,
-            binary_as_utf8,
-            remaining,
-            sink,
-        ),
-        NestedPlan::Map { key, value } => {
-            let map_arr = array.as_map();
+        BoundNestedArray::ListView { list_arr, inner } => {
+            let start = list_arr.offsets()[idx] as usize;
+            let size = list_arr.sizes()[idx] as usize;
+            visit_child_slice(
+                path,
+                table,
+                top_column,
+                row,
+                inner,
+                start,
+                start + size,
+                matcher,
+                binary_as_utf8,
+                buf,
+                remaining,
+                sink,
+            )
+        }
+        BoundNestedArray::LargeListView { list_arr, inner } => {
+            let start = list_arr.offsets()[idx] as usize;
+            let size = list_arr.sizes()[idx] as usize;
+            visit_child_slice(
+                path,
+                table,
+                top_column,
+                row,
+                inner,
+                start,
+                start + size,
+                matcher,
+                binary_as_utf8,
+                buf,
+                remaining,
+                sink,
+            )
+        }
+        BoundNestedArray::Map {
+            map_arr,
+            key,
+            value,
+        } => {
             let offsets = map_arr.offsets();
             let start = offsets[idx] as usize;
             let end = offsets[idx + 1] as usize;
             let mut emitted = 0u64;
-            if let Some(key_plan) = key {
+            if let Some(key_bound) = key {
                 emitted += visit_child_slice(
                     path,
                     table,
                     top_column,
                     row,
-                    map_arr.keys().as_ref(),
+                    key_bound,
                     start,
                     end,
-                    key_plan,
                     matcher,
                     binary_as_utf8,
+                    buf,
                     remaining,
                     sink,
                 );
             }
-            if let Some(val_plan) = value {
+            if let Some(val_bound) = value {
                 emitted += visit_child_slice(
                     path,
                     table,
                     top_column,
                     row,
-                    map_arr.values().as_ref(),
+                    val_bound,
                     start,
                     end,
-                    val_plan,
                     matcher,
                     binary_as_utf8,
+                    buf,
                     remaining.map(|limit| limit.saturating_sub(emitted)),
                     sink,
                 );
@@ -676,84 +907,17 @@ fn visit_nested_value(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn visit_list_range<O: OffsetSizeTrait>(
-    path: &Path,
-    table: Option<&str>,
-    top_column: &str,
-    row: u64,
-    array: &dyn Array,
-    idx: usize,
-    inner: &NestedPlan,
-    matcher: &Matcher,
-    binary_as_utf8: bool,
-    remaining: Option<u64>,
-    sink: &mut dyn FnMut(SearchEvent),
-) -> u64 {
-    let list_arr = array.as_list::<O>();
-    let offsets = list_arr.offsets();
-    let start = offsets[idx].as_usize();
-    let end = offsets[idx + 1].as_usize();
-    visit_child_slice(
-        path,
-        table,
-        top_column,
-        row,
-        list_arr.values().as_ref(),
-        start,
-        end,
-        inner,
-        matcher,
-        binary_as_utf8,
-        remaining,
-        sink,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn visit_list_view_range<O: OffsetSizeTrait>(
-    path: &Path,
-    table: Option<&str>,
-    top_column: &str,
-    row: u64,
-    array: &dyn Array,
-    idx: usize,
-    inner: &NestedPlan,
-    matcher: &Matcher,
-    binary_as_utf8: bool,
-    remaining: Option<u64>,
-    sink: &mut dyn FnMut(SearchEvent),
-) -> u64 {
-    let list_arr = array.as_list_view::<O>();
-    let start = list_arr.offsets()[idx].as_usize();
-    let size = list_arr.sizes()[idx].as_usize();
-    visit_child_slice(
-        path,
-        table,
-        top_column,
-        row,
-        list_arr.values().as_ref(),
-        start,
-        start + size,
-        inner,
-        matcher,
-        binary_as_utf8,
-        remaining,
-        sink,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn visit_child_slice(
     path: &Path,
     table: Option<&str>,
     top_column: &str,
     row: u64,
-    values: &dyn Array,
+    bound: &BoundNestedArray<'_>,
     start: usize,
     end: usize,
-    plan: &NestedPlan,
     matcher: &Matcher,
     binary_as_utf8: bool,
+    buf: &mut String,
     remaining: Option<u64>,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> u64 {
@@ -769,11 +933,11 @@ fn visit_child_slice(
             table,
             top_column,
             row,
-            values,
+            bound,
             elem_idx,
-            plan,
             matcher,
             binary_as_utf8,
+            buf,
             remaining.map(|limit| limit.saturating_sub(emitted)),
             sink,
         );
@@ -1196,6 +1360,136 @@ fn match_dictionary_values<'a>(
                 .collect()
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use arrow_array::builder::{
+        BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, ListBuilder, MapBuilder,
+        StringBuilder, StructBuilder,
+    };
+    use arrow_array::{BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::Field;
+
+    fn build_nested_batch(offset: i64) -> RecordBatch {
+        let mut sb = StructBuilder::new(
+            vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("ratio", DataType::Float64, true),
+                Field::new("ok", DataType::Boolean, true),
+                Field::new("day", DataType::Date32, true),
+                Field::new("tag", DataType::Utf8, true),
+            ],
+            vec![
+                Box::new(Int64Builder::new()),
+                Box::new(Float64Builder::new()),
+                Box::new(BooleanBuilder::new()),
+                Box::new(Date32Builder::new()),
+                Box::new(StringBuilder::new()),
+            ],
+        );
+        sb.field_builder::<Int64Builder>(0).unwrap().append_value(42 + offset);
+        sb.field_builder::<Float64Builder>(1).unwrap().append_value(3.25);
+        sb.field_builder::<BooleanBuilder>(2).unwrap().append_value(true);
+        sb.field_builder::<Date32Builder>(3).unwrap().append_value(19_000);
+        sb.field_builder::<StringBuilder>(4).unwrap().append_value("alpha");
+        sb.append(true);
+        sb.field_builder::<Int64Builder>(0).unwrap().append_null();
+        sb.field_builder::<Float64Builder>(1).unwrap().append_null();
+        sb.field_builder::<BooleanBuilder>(2).unwrap().append_null();
+        sb.field_builder::<Date32Builder>(3).unwrap().append_null();
+        sb.field_builder::<StringBuilder>(4).unwrap().append_null();
+        sb.append(false);
+        let struct_arr = Arc::new(sb.finish());
+
+        let mut lb = ListBuilder::new(Int64Builder::new());
+        lb.values().append_value(100 + offset);
+        lb.values().append_null();
+        lb.append(true);
+        lb.append(false);
+        let list_arr = Arc::new(lb.finish());
+
+        let mut mb = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        mb.keys().append_value("score");
+        mb.values().append_value(77 + offset);
+        mb.append(true).unwrap();
+        mb.append(false).unwrap();
+        let map_arr = Arc::new(mb.finish());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("meta", struct_arr.data_type().clone(), true),
+            Field::new("nums", list_arr.data_type().clone(), true),
+            Field::new("attrs", map_arr.data_type().clone(), true),
+            Field::new("flat_int", DataType::Int64, true),
+            Field::new("flat_float", DataType::Float64, true),
+            Field::new("flat_bool", DataType::Boolean, true),
+            Field::new("flat_str", DataType::Utf8, true),
+        ]));
+
+        RecordBatch::try_new(
+            schema,
+            vec![
+                struct_arr,
+                list_arr,
+                map_arr,
+                Arc::new(Int64Array::from(vec![Some(42), None])),
+                Arc::new(Float64Array::from(vec![Some(3.25), None])),
+                Arc::new(BooleanArray::from(vec![Some(true), None])),
+                Arc::new(StringArray::from(vec![Some("alpha"), None])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_search_plan_matches_per_batch_nested_all_types() {
+        let b1 = build_nested_batch(0);
+        let b2 = build_nested_batch(1);
+        let col_filter = ColumnFilter::default();
+        let scan = ArrowScanOptions::new(true, false, 64);
+        let matcher = Matcher::new("42|3\\.25|true|2022-|alpha|100|101|77|78", crate::MatcherOptions::default()).unwrap();
+        let mut trunc1 = false;
+        let mut trunc2 = false;
+        let plan = BatchSearchPlan::build(b1.schema().as_ref(), &col_filter, scan, &mut trunc1);
+
+        let mut hoisted = Vec::new();
+        let mut unhoisted = Vec::new();
+        let mut n_hoisted = 0;
+        let mut n_unhoisted = 0;
+        for (i, b) in [b1, b2].iter().enumerate() {
+            let offset = (i as u64) * 2;
+            n_hoisted += search_record_batch_with_plan(
+                Path::new("t.parquet"),
+                None,
+                b,
+                offset,
+                &matcher,
+                &plan,
+                None,
+                &mut |ev| hoisted.push(format!("{ev:?}")),
+            );
+            n_unhoisted += search_record_batch_with_options_filtered(
+                Path::new("t.parquet"),
+                None,
+                b,
+                offset,
+                &matcher,
+                &col_filter,
+                scan,
+                &mut trunc2,
+                None,
+                &mut |ev| unhoisted.push(format!("{ev:?}")),
+            );
+        }
+
+        assert_eq!(trunc1, trunc2);
+        assert_eq!(n_hoisted, n_unhoisted);
+        assert_eq!(hoisted, unhoisted);
+        assert!(n_hoisted >= 10, "expected nested + flat all-types matches, got {n_hoisted}");
     }
 }
 

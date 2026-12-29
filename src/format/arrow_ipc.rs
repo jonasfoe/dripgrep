@@ -14,8 +14,8 @@ use crate::format::{FileSearchOptions, select_pattern_column_indices_filtered};
 use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
-    search_metadata, search_record_batch_where_filtered,
-    search_record_batch_with_options_filtered, search_schema_filtered,
+    BatchSearchPlan, BatchWherePlan, search_metadata, search_record_batch_where_with_plan,
+    search_record_batch_with_plan, search_schema_filtered,
     select_where_column_indices_filtered,
 };
 
@@ -198,6 +198,8 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
     let projected = IpcReader::open_projected(&mut reader, ipc_kind, col_indices)?;
     let mut row_offset = 0u64;
     let mut dummy_truncated = false;
+    let mut search_plan: Option<BatchSearchPlan> = None;
+    let mut where_plan: Option<BatchWherePlan> = None;
 
     for batch_res in projected {
         if cancel.load(Ordering::Relaxed) {
@@ -210,30 +212,47 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
             .map(|limit| limit.saturating_sub(stats.total_matches()));
 
         stats.value_matches += match query {
-            SearchQuery::Pattern(matcher) => search_record_batch_with_options_filtered(
-                path,
-                None,
-                &batch,
-                row_offset,
-                matcher,
-                &col_filter,
-                scan,
-                &mut dummy_truncated,
-                remaining,
-                sink,
-            ),
-            SearchQuery::Where(preds) => search_record_batch_where_filtered(
-                path,
-                None,
-                &batch,
-                row_offset,
-                preds,
-                &col_filter,
-                scan,
-                &mut dummy_truncated,
-                remaining,
-                sink,
-            ),
+            SearchQuery::Pattern(matcher) => {
+                let plan = search_plan.get_or_insert_with(|| {
+                    BatchSearchPlan::build(
+                        batch.schema().as_ref(),
+                        &col_filter,
+                        scan,
+                        &mut dummy_truncated,
+                    )
+                });
+                search_record_batch_with_plan(
+                    path,
+                    None,
+                    &batch,
+                    row_offset,
+                    matcher,
+                    plan,
+                    remaining,
+                    sink,
+                )
+            }
+            SearchQuery::Where(preds) => {
+                let plan = where_plan.get_or_insert_with(|| {
+                    BatchWherePlan::build(
+                        batch.schema().as_ref(),
+                        preds,
+                        &col_filter,
+                        scan,
+                        &mut dummy_truncated,
+                    )
+                });
+                search_record_batch_where_with_plan(
+                    path,
+                    None,
+                    &batch,
+                    row_offset,
+                    preds,
+                    plan,
+                    remaining,
+                    sink,
+                )
+            }
         };
 
         row_offset += batch_rows;

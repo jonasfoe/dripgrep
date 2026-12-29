@@ -15,8 +15,8 @@ use crate::format::FileSearchOptions;
 use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, SearchQuery};
 use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent};
 use crate::text::{
-    NestedPlan, WherePlan, search_record_batch_where_filtered,
-    search_record_batch_with_options_filtered, search_schema_filtered,
+    BatchSearchPlan, BatchWherePlan, NestedPlan, WherePlan, search_record_batch_where_with_plan,
+    search_record_batch_with_plan, search_schema_filtered,
 };
 
 struct DuckDbCol {
@@ -704,6 +704,7 @@ fn search_duckdb_table_pattern(
         let stream = stmt.stream_arrow([])?;
         let mut row_offset = 0u64;
         let mut dummy_truncated = false;
+        let mut search_plan: Option<BatchSearchPlan> = None;
 
         for batch_res in stream {
             if cancel.load(Ordering::Relaxed) {
@@ -714,15 +715,21 @@ fn search_duckdb_table_pattern(
             let remaining = opts
                 .max_count
                 .map(|limit| limit.saturating_sub(stats.total_matches()));
-            stats.value_matches += search_record_batch_with_options_filtered(
+            let plan = search_plan.get_or_insert_with(|| {
+                BatchSearchPlan::build(
+                    batch.schema().as_ref(),
+                    col_filter,
+                    scan,
+                    &mut dummy_truncated,
+                )
+            });
+            stats.value_matches += search_record_batch_with_plan(
                 path,
                 Some(table_label),
                 &batch,
                 row_offset,
                 matcher,
-                col_filter,
-                scan,
-                &mut dummy_truncated,
+                plan,
                 remaining,
                 sink,
             );
@@ -813,6 +820,7 @@ fn search_duckdb_table_where(
             let stream = stmt.stream_arrow([])?;
             let mut row_offset = 0u64;
             let mut dummy_truncated = false;
+            let mut where_plan: Option<BatchWherePlan> = None;
             for batch_res in stream {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -822,15 +830,22 @@ fn search_duckdb_table_where(
                 let remaining = opts
                     .max_count
                     .map(|limit| limit.saturating_sub(stats.total_matches()));
-                stats.value_matches += search_record_batch_where_filtered(
+                let plan = where_plan.get_or_insert_with(|| {
+                    BatchWherePlan::build(
+                        batch.schema().as_ref(),
+                        preds,
+                        col_filter,
+                        scan,
+                        &mut dummy_truncated,
+                    )
+                });
+                stats.value_matches += search_record_batch_where_with_plan(
                     path,
                     Some(table_label),
                     &batch,
                     row_offset,
                     preds,
-                    col_filter,
-                    scan,
-                    &mut dummy_truncated,
+                    plan,
                     remaining,
                     sink,
                 );
@@ -873,6 +888,7 @@ fn search_duckdb_table_where(
                 let stream = stmt.stream_arrow([])?;
                 let mut row_offset = 0u64;
                 let mut dummy_truncated = false;
+                let mut where_plan: Option<BatchWherePlan> = None;
                 for batch_res in stream {
                     if cancel.load(Ordering::Relaxed) {
                         break;
@@ -882,15 +898,22 @@ fn search_duckdb_table_where(
                     let remaining = opts
                         .max_count
                         .map(|limit| limit.saturating_sub(stats.total_matches()));
-                    stats.value_matches += search_record_batch_where_filtered(
+                    let plan = where_plan.get_or_insert_with(|| {
+                        BatchWherePlan::build(
+                            batch.schema().as_ref(),
+                            preds,
+                            col_filter,
+                            scan,
+                            &mut dummy_truncated,
+                        )
+                    });
+                    stats.value_matches += search_record_batch_where_with_plan(
                         path,
                         Some(table_label),
                         &batch,
                         row_offset,
                         preds,
-                        col_filter,
-                        scan,
-                        &mut dummy_truncated,
+                        plan,
                         remaining,
                         sink,
                     );
@@ -950,6 +973,7 @@ fn search_duckdb_table_where(
                 let stream = stmt.stream_arrow([])?;
                 let mut row_offset = 0u64;
                 let mut dummy_truncated = false;
+                let mut where_plan: Option<BatchWherePlan> = None;
                 for batch_res in stream {
                     if cancel.load(Ordering::Relaxed) {
                         break;
@@ -959,15 +983,22 @@ fn search_duckdb_table_where(
                     let remaining = opts
                         .max_count
                         .map(|limit| limit.saturating_sub(stats.total_matches()));
-                    stats.value_matches += search_record_batch_where_filtered(
+                    let plan = where_plan.get_or_insert_with(|| {
+                        BatchWherePlan::build(
+                            batch.schema().as_ref(),
+                            preds,
+                            col_filter,
+                            scan,
+                            &mut dummy_truncated,
+                        )
+                    });
+                    stats.value_matches += search_record_batch_where_with_plan(
                         path,
                         Some(table_label),
                         &batch,
                         row_offset,
                         preds,
-                        col_filter,
-                        scan,
-                        &mut dummy_truncated,
+                        plan,
                         remaining,
                         sink,
                     );

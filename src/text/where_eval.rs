@@ -388,6 +388,43 @@ pub fn search_record_batch_where(
     )
 }
 
+pub(crate) struct BatchWherePlan {
+    pred_plans: Vec<Vec<(usize, String, WherePlan)>>,
+    binary_as_utf8: bool,
+}
+
+impl BatchWherePlan {
+    pub(crate) fn build(
+        schema: &Schema,
+        predicates: &[FieldPredicate],
+        col_filter: &ColumnFilter,
+        scan: ArrowScanOptions,
+        depth_truncated: &mut bool,
+    ) -> Self {
+        let mut pred_plans = Vec::with_capacity(predicates.len());
+        for pred in predicates {
+            let mut cols = Vec::new();
+            for (col_idx, field) in schema.fields().iter().enumerate() {
+                if let Some(plan) = WherePlan::build_root(
+                    field.data_type(),
+                    field.name(),
+                    col_filter,
+                    pred,
+                    scan,
+                    depth_truncated,
+                ) {
+                    cols.push((col_idx, field.name().clone(), plan));
+                }
+            }
+            pred_plans.push(cols);
+        }
+        Self {
+            pred_plans,
+            binary_as_utf8: scan.binary_as_utf8,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search_record_batch_where_filtered(
     path: &Path,
@@ -404,33 +441,49 @@ pub(crate) fn search_record_batch_where_filtered(
     if predicates.is_empty() || remaining == Some(0) {
         return 0;
     }
+    let schema = batch.schema();
+    let plan = BatchWherePlan::build(
+        schema.as_ref(),
+        predicates,
+        col_filter,
+        scan,
+        depth_truncated,
+    );
+    search_record_batch_where_with_plan(
+        path, table, batch, row_offset, predicates, &plan, remaining, sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_record_batch_where_with_plan(
+    path: &Path,
+    table: Option<&str>,
+    batch: &RecordBatch,
+    row_offset: u64,
+    predicates: &[FieldPredicate],
+    batch_plan: &BatchWherePlan,
+    remaining: Option<u64>,
+    sink: &mut dyn FnMut(SearchEvent),
+) -> u64 {
+    if predicates.is_empty() || remaining == Some(0) {
+        return 0;
+    }
 
     if predicates.len() == 1 {
         let mut emitted = 0u64;
         let pred = &predicates[0];
-        let schema = batch.schema();
-        for (col_idx, field) in schema.fields().iter().enumerate() {
+        for (col_idx, col_name, plan) in &batch_plan.pred_plans[0] {
             if let Some(limit) = remaining
                 && emitted >= limit
             {
                 break;
             }
-            let Some(plan) = WherePlan::build_root(
-                field.data_type(),
-                field.name(),
-                col_filter,
-                pred,
-                scan,
-                depth_truncated,
-            ) else {
-                continue;
-            };
             scan_where_column(
-                field.name(),
-                batch.column(col_idx).as_ref(),
-                &plan,
+                col_name,
+                batch.column(*col_idx).as_ref(),
+                plan,
                 pred,
-                scan.binary_as_utf8,
+                batch_plan.binary_as_utf8,
                 &mut |row_in_batch, field_path, val| {
                     if let Some(limit) = remaining
                         && emitted >= limit
@@ -445,7 +498,7 @@ pub(crate) fn search_record_batch_where_filtered(
                         table: table.map(str::to_owned),
                         kind: MatchKind::Value {
                             row: row_offset + row_in_batch as u64,
-                            column: field.name().clone(),
+                            column: col_name.clone(),
                             field_path,
                             value: val,
                             spans: vec![MatchSpan { start: 0, end: len }],
@@ -459,30 +512,19 @@ pub(crate) fn search_record_batch_where_filtered(
     }
 
     // Multiple `--where` clauses: all predicates must match on the same row.
-    let schema = batch.schema();
     let mut per_pred_hits: Vec<Vec<WhereHit>> = Vec::with_capacity(predicates.len());
     let mut common_rows: Option<HashSet<usize>> = None;
 
-    for pred in predicates {
+    for (pred, col_plans) in predicates.iter().zip(&batch_plan.pred_plans) {
         let mut hits = Vec::new();
         let mut rows_set = HashSet::new();
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let Some(plan) = WherePlan::build_root(
-                field.data_type(),
-                field.name(),
-                col_filter,
-                pred,
-                scan,
-                depth_truncated,
-            ) else {
-                continue;
-            };
+        for (col_idx, col_name, plan) in col_plans {
             scan_where_column(
-                field.name(),
-                batch.column(col_idx).as_ref(),
-                &plan,
+                col_name,
+                batch.column(*col_idx).as_ref(),
+                plan,
                 pred,
-                scan.binary_as_utf8,
+                batch_plan.binary_as_utf8,
                 &mut |row_in_batch, field_path, val| {
                     if let Some(allowed) = &common_rows
                         && !allowed.contains(&row_in_batch)
@@ -492,7 +534,7 @@ pub(crate) fn search_record_batch_where_filtered(
                     rows_set.insert(row_in_batch);
                     hits.push(WhereHit {
                         row_in_batch,
-                        column: field.name().clone(),
+                        column: col_name.clone(),
                         field_path,
                         value: val,
                     });
