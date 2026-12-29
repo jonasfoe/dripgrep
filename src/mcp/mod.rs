@@ -742,7 +742,8 @@ pub(super) fn relativize_path(roots: &[PathBuf], path: &Path) -> PathBuf {
                 if rel.as_os_str().is_empty() {
                     return PathBuf::from(label);
                 }
-                return Path::new(label).join(rel);
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                return PathBuf::from(format!("{label}/{rel_norm}"));
             }
             if rel.as_os_str().is_empty() {
                 return path
