@@ -148,9 +148,9 @@ fn build_hdf5_seed_bytes() -> Vec<u8> {
             .with_vlen_strings(&["c1", "c2"]);
         obs.create_dataset("label")
             .with_strings(&["alpha", "beta"])?;
-        obs.create_dataset("score").with_i32_data(&[10, 20]);
-        obs.create_dataset("ratio").with_f32_data(&[0.5, 1.5]);
-        obs.create_dataset("big").with_u64_data(&[1, u64::MAX]);
+        obs.create_dataset("score").with_data(&[10i32, 20]);
+        obs.create_dataset("ratio").with_data(&[0.5f32, 1.5]);
+        obs.create_dataset("big").with_data(&[1u64, u64::MAX]);
         Ok(())
     })
     .unwrap();

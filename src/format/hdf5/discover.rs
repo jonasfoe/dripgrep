@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hdf5_pure::{AttrValue, DType, Dataset, Datatype, Group};
+use hdf5_pure::{AttrValue, Dataset, Datatype, Group, NumericKind};
 
 use crate::error::DripError;
 use crate::format::container::normalize_container_table;
 
-use super::decode::format_dtype;
+use super::decode::format_datatype_with_shape;
 
 pub(super) const MAX_HDF5_DEPTH: usize = 32;
 pub(super) const MAX_HDF5_GROUPS: usize = 4_096;
@@ -45,7 +45,6 @@ pub(super) struct Hdf5Standalone {
     pub(super) table: String,
     pub(super) dataset: Dataset,
     pub(super) shape: Vec<u64>,
-    pub(super) dtype: DType,
     pub(super) datatype: Datatype,
     pub(super) meta: Vec<(String, String)>,
 }
@@ -161,7 +160,7 @@ pub(super) fn discover_group(
 fn build_dataframe(
     group: &Group,
     df_table: &str,
-    raw_attrs: &HashMap<String, AttrValue>,
+    raw_attrs: &BTreeMap<String, AttrValue>,
     mut meta: Vec<(String, String)>,
     child_groups: &[String],
     child_datasets: &[String],
@@ -248,15 +247,15 @@ fn build_dataframe(
             .dataset(ds_name)
             .map_err(|e| DripError::Hdf5(e.to_string()))?;
         let shape = ds.shape().map_err(|e| DripError::Hdf5(e.to_string()))?;
-        let dtype = ds.dtype().map_err(|e| DripError::Hdf5(e.to_string()))?;
+        let datatype = ds.datatype().map_err(|e| DripError::Hdf5(e.to_string()))?;
 
-        if shape.len() <= 1 && !matches!(dtype, DType::Compound(_)) {
+        if shape.len() <= 1 && !matches!(datatype, Datatype::Compound(_)) {
             let ds_attrs = ds.attrs().map_err(|e| DripError::Hdf5(e.to_string()))?;
             for (k, v) in sort_attrs(&ds_attrs) {
                 meta.push((format!("{ds_name}.{k}"), v));
             }
             if let Some(cat_ds) = legacy_cats.remove(ds_name)
-                && is_integer_dtype(&dtype)
+                && is_integer_datatype(&datatype)
             {
                 columns_by_name.insert(
                     ds_name.clone(),
@@ -274,13 +273,13 @@ fn build_dataframe(
                     ds_name.clone(),
                     DataFrameColumn {
                         name: ds_name.clone(),
-                        dtype_str: format_dtype(&dtype, &shape),
+                        dtype_str: format_datatype_with_shape(&datatype, &shape),
                         source: DataFrameColSource::Scalar(ds),
                     },
                 );
             }
         } else {
-            push_standalone_dataset(ds, ds_table, Some((shape, dtype)), out)?;
+            push_standalone_dataset(ds, ds_table, Some((shape, datatype)), out)?;
         }
     }
 
@@ -295,23 +294,20 @@ fn build_dataframe(
 fn push_standalone_dataset(
     dataset: Dataset,
     table: String,
-    cached_meta: Option<(Vec<u64>, DType)>,
+    cached_meta: Option<(Vec<u64>, Datatype)>,
     out: &mut DiscoveredHdf5,
 ) -> Result<(), DripError> {
-    let (shape, dtype) = match cached_meta {
+    let (shape, datatype) = match cached_meta {
         Some(v) => v,
         None => (
             dataset
                 .shape()
                 .map_err(|e| DripError::Hdf5(e.to_string()))?,
             dataset
-                .dtype()
+                .datatype()
                 .map_err(|e| DripError::Hdf5(e.to_string()))?,
         ),
     };
-    let datatype = dataset
-        .datatype()
-        .map_err(|e| DripError::Hdf5(e.to_string()))?;
     let attrs = dataset
         .attrs()
         .map_err(|e| DripError::Hdf5(e.to_string()))?;
@@ -320,7 +316,6 @@ fn push_standalone_dataset(
         table,
         dataset,
         shape,
-        dtype,
         datatype,
         meta: sort_attrs(&attrs),
     });
@@ -328,7 +323,7 @@ fn push_standalone_dataset(
 }
 
 fn order_dataframe_columns(
-    attrs: &HashMap<String, AttrValue>,
+    attrs: &BTreeMap<String, AttrValue>,
     columns_by_name: &mut BTreeMap<String, DataFrameColumn>,
 ) -> Vec<DataFrameColumn> {
     let mut ordered = Vec::with_capacity(columns_by_name.len());
@@ -363,7 +358,7 @@ fn order_dataframe_columns(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_dataframe_group(attrs: &HashMap<String, AttrValue>) -> bool {
+fn is_dataframe_group(attrs: &BTreeMap<String, AttrValue>) -> bool {
     if attrs
         .get("encoding-type")
         .and_then(|v| v.as_str())
@@ -374,7 +369,7 @@ fn is_dataframe_group(attrs: &HashMap<String, AttrValue>) -> bool {
     attrs.contains_key("column-order")
 }
 
-fn is_categorical_group(attrs: &HashMap<String, AttrValue>, datasets: &[String]) -> bool {
+fn is_categorical_group(attrs: &BTreeMap<String, AttrValue>, datasets: &[String]) -> bool {
     if attrs
         .get("encoding-type")
         .and_then(|v| v.as_str())
@@ -385,17 +380,19 @@ fn is_categorical_group(attrs: &HashMap<String, AttrValue>, datasets: &[String])
     datasets.iter().any(|d| d == "categories") && datasets.iter().any(|d| d == "codes")
 }
 
-fn is_integer_dtype(dtype: &DType) -> bool {
+fn is_integer_datatype(datatype: &Datatype) -> bool {
     matches!(
-        dtype,
-        DType::I8
-            | DType::I16
-            | DType::I32
-            | DType::I64
-            | DType::U8
-            | DType::U16
-            | DType::U32
-            | DType::U64
+        datatype.numeric_kind(),
+        Some(
+            NumericKind::I8
+                | NumericKind::I16
+                | NumericKind::I32
+                | NumericKind::I64
+                | NumericKind::U8
+                | NumericKind::U16
+                | NumericKind::U32
+                | NumericKind::U64
+        )
     )
 }
 
@@ -407,7 +404,7 @@ fn join_hdf5_path(parent: &str, child: &str) -> String {
     }
 }
 
-fn sort_attrs(attrs: &HashMap<String, AttrValue>) -> Vec<(String, String)> {
+fn sort_attrs(attrs: &BTreeMap<String, AttrValue>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = attrs
         .iter()
         .map(|(k, v)| (k.clone(), format_attr_value(v)))

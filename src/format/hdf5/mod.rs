@@ -22,8 +22,8 @@ use crate::model::{FileStats, MatchKind, MatchSpan, SearchEvent, WarningCode};
 
 use decode::{
     ColumnCellValue, MAX_MATRIX_ELEMENTS, SCALAR_VALUE_COLUMN, decode_compound_member_cell,
-    decode_compound_member_text, format_datatype, format_dtype, is_text_like_datatype,
-    is_text_like_dtype, read_codes_i64, read_dataset_text_values, read_standalone_cells,
+    decode_compound_member_text, format_datatype, format_datatype_with_shape,
+    is_text_like_datatype, read_codes_i64, read_dataset_text_values, read_standalone_cells,
     shape_element_count,
 };
 use discover::{
@@ -54,7 +54,7 @@ pub(crate) fn search_hdf5_path(
     if cancel.load(Ordering::Relaxed) {
         return Ok(FileStats::default());
     }
-    let file = File::open_streaming(fs_path).map_err(|e| DripError::Hdf5(e.to_string()))?;
+    let file = File::open(fs_path).map_err(|e| DripError::Hdf5(e.to_string()))?;
     search_hdf5_file(path, archive_path, &file, query, opts, cancel, sink)
 }
 
@@ -476,8 +476,8 @@ fn search_df_col_pattern(
             Ok(Some(row_count))
         }
         DataFrameColSource::Scalar(ds) => {
-            let dtype = ds.dtype().map_err(|e| DripError::Hdf5(e.to_string()))?;
-            if !opts.all_types && !is_text_like_dtype(&dtype) {
+            let datatype = ds.datatype().map_err(|e| DripError::Hdf5(e.to_string()))?;
+            if !opts.all_types && !is_text_like_datatype(&datatype) {
                 return Ok(None);
             }
             let total_elements = ds.shape().ok().map_or(0, |s| shape_element_count(&s));
@@ -627,13 +627,13 @@ fn search_standalone_dataset(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(SearchEvent),
 ) -> Result<(), DripError> {
-    if let Datatype::Compound { size, members } = &ds.datatype {
+    if let Datatype::Compound(ct) = &ds.datatype {
         return search_compound_dataset(
             path,
             archive_path,
             ds,
-            *size as usize,
-            members,
+            ct.size().get() as usize,
+            ct.members(),
             query,
             col_filter,
             opts,
@@ -643,9 +643,9 @@ fn search_standalone_dataset(
         );
     }
 
-    let dtype_str = format_dtype(&ds.dtype, &ds.shape);
+    let dtype_str = format_datatype_with_shape(&ds.datatype, &ds.shape);
     let total_elements = shape_element_count(&ds.shape);
-    let is_numeric_or_other = !is_text_like_dtype(&ds.dtype);
+    let is_numeric_or_other = !is_text_like_datatype(&ds.datatype);
 
     match query {
         SearchQuery::Pattern(matcher) => {
@@ -736,7 +736,7 @@ fn search_standalone_dataset(
                 return Ok(());
             }
 
-            let cells = read_standalone_cells(&ds.dataset, &ds.dtype)?;
+            let cells = read_standalone_cells(&ds.dataset, &ds.datatype)?;
             stats.columns_scanned += 1;
             for (row_idx, cell) in cells.into_iter().enumerate() {
                 let row_num = row_idx as u64;
@@ -793,10 +793,11 @@ fn search_compound_dataset(
                     if limit_or_cancel(opts, stats, cancel) {
                         return Ok(());
                     }
-                    if !col_filter.matches_flat(&member.name) {
+                    let member_name = String::from_utf8_lossy(member.name().as_bytes());
+                    if !col_filter.matches_flat(&member_name) {
                         continue;
                     }
-                    let spans = matcher.find_spans(&member.name);
+                    let spans = matcher.find_spans(&member_name);
                     if !spans.is_empty() {
                         stats.schema_matches += 1;
                         sink(SearchEvent::Match {
@@ -804,9 +805,9 @@ fn search_compound_dataset(
                             archive_path: archive_path.to_vec(),
                             table: Some(ds.table.clone()),
                             kind: MatchKind::Schema {
-                                column: member.name.clone(),
+                                column: member_name.into_owned(),
                                 field_path: None,
-                                data_type: format_datatype(&member.datatype),
+                                data_type: format_datatype(member.datatype()),
                                 spans,
                             },
                         });
@@ -839,22 +840,24 @@ fn search_compound_dataset(
             }
 
             let mut decodable_indices = Vec::new();
-            let mut vlen_cols = Vec::new();
+            let mut vlen_cols: Vec<Cow<'_, str>> = Vec::new();
             for (idx, member) in members.iter().enumerate() {
-                if !col_filter.matches_flat(&member.name)
-                    || (!opts.all_types && !is_text_like_datatype(&member.datatype))
+                let member_name = String::from_utf8_lossy(member.name().as_bytes());
+                if !col_filter.matches_flat(&member_name)
+                    || (!opts.all_types && !is_text_like_datatype(member.datatype()))
                 {
                     continue;
                 }
-                if matches!(member.datatype, Datatype::VariableLength(_)) {
-                    vlen_cols.push(member.name.as_str());
+                if matches!(member.datatype(), Datatype::VariableLength(_)) {
+                    vlen_cols.push(member_name);
                 } else {
                     decodable_indices.push(idx);
                 }
             }
 
             if !vlen_cols.is_empty() {
-                emit_compound_vlen_warning(path, archive_path, &ds.table, &vlen_cols, sink);
+                let vlen_refs: Vec<&str> = vlen_cols.iter().map(Cow::as_ref).collect();
+                emit_compound_vlen_warning(path, archive_path, &ds.table, &vlen_refs, sink);
             }
 
             if decodable_indices.is_empty() {
@@ -901,7 +904,8 @@ fn search_compound_dataset(
                             table: Some(ds.table.clone()),
                             kind: MatchKind::Value {
                                 row: row_num,
-                                column: member.name.clone(),
+                                column: String::from_utf8_lossy(member.name().as_bytes())
+                                    .into_owned(),
                                 field_path: None,
                                 value: val,
                                 spans,
@@ -925,7 +929,8 @@ fn search_compound_dataset(
             for pred in preds {
                 let mut matched = Vec::new();
                 for (idx, member) in members.iter().enumerate() {
-                    if col_filter.matches_flat(&member.name) && pred.matches_column(&member.name) {
+                    let member_name = String::from_utf8_lossy(member.name().as_bytes());
+                    if col_filter.matches_flat(&member_name) && pred.matches_column(&member_name) {
                         matched.push(idx);
                         unique_cols.insert(idx);
                     }
@@ -936,17 +941,18 @@ fn search_compound_dataset(
                 per_pred_cols.push(matched);
             }
 
-            let vlen_cols: Vec<&str> = members
+            let vlen_cols: Vec<Cow<'_, str>> = members
                 .iter()
                 .enumerate()
                 .filter(|(idx, member)| {
                     unique_cols.contains(idx)
-                        && matches!(member.datatype, Datatype::VariableLength(_))
+                        && matches!(member.datatype(), Datatype::VariableLength(_))
                 })
-                .map(|(_, member)| member.name.as_str())
+                .map(|(_, member)| String::from_utf8_lossy(member.name().as_bytes()))
                 .collect();
             if !vlen_cols.is_empty() {
-                emit_compound_vlen_warning(path, archive_path, &ds.table, &vlen_cols, sink);
+                let vlen_refs: Vec<&str> = vlen_cols.iter().map(Cow::as_ref).collect();
+                emit_compound_vlen_warning(path, archive_path, &ds.table, &vlen_refs, sink);
             }
 
             let raw = ds
@@ -955,6 +961,10 @@ fn search_compound_dataset(
                 .map_err(|e| DripError::Hdf5(e.to_string()))?;
             let row_count = raw.len() / elem_size;
             stats.columns_scanned += unique_cols.len();
+            let member_names: Vec<Cow<'_, str>> = members
+                .iter()
+                .map(|m| String::from_utf8_lossy(m.name().as_bytes()))
+                .collect();
 
             for row_idx in 0..row_count {
                 let row_num = row_idx as u64;
@@ -975,7 +985,7 @@ fn search_compound_dataset(
                     row_num,
                     preds,
                     &per_pred_cols,
-                    |col_idx| &members[col_idx].name,
+                    |col_idx| member_names[col_idx].as_ref(),
                     |col_idx| decode_compound_member_cell(record, &members[col_idx]),
                     opts,
                     stats,
@@ -1207,8 +1217,8 @@ fn match_cell_predicate(pred: &FieldPredicate, cell: &ColumnCellValue) -> Option
 fn read_df_column_cells(col: &DataFrameColumn) -> Result<Vec<ColumnCellValue>, DripError> {
     match &col.source {
         DataFrameColSource::Scalar(ds) => {
-            let dtype = ds.dtype().map_err(|e| DripError::Hdf5(e.to_string()))?;
-            read_standalone_cells(ds, &dtype)
+            let datatype = ds.datatype().map_err(|e| DripError::Hdf5(e.to_string()))?;
+            read_standalone_cells(ds, &datatype)
         }
         DataFrameColSource::Categorical { categories, codes } => {
             let cat_strs = read_dataset_text_values(categories, true)?;
@@ -1255,7 +1265,7 @@ pub(crate) fn head_hdf5_path(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Vec::new());
     }
-    let file = File::open_streaming(fs_path).map_err(|e| DripError::Hdf5(e.to_string()))?;
+    let file = File::open(fs_path).map_err(|e| DripError::Hdf5(e.to_string()))?;
     head_hdf5_file(&file, opts, cancel)
 }
 
@@ -1378,12 +1388,17 @@ fn head_hdf5_file(
             continue;
         }
 
-        if let Datatype::Compound { size, members } = &st.datatype {
-            let record_size = *size as usize;
+        if let Datatype::Compound(ct) = &st.datatype {
+            let record_size = ct.size().get() as usize;
+            let members = ct.members();
             if record_size == 0 || members.is_empty() {
                 continue;
             }
-            let member_refs: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            let member_names: Vec<Cow<'_, str>> = members
+                .iter()
+                .map(|m| String::from_utf8_lossy(m.name().as_bytes()))
+                .collect();
+            let member_refs: Vec<&str> = member_names.iter().map(Cow::as_ref).collect();
             let (selected, columns_truncated) = crate::head::select_head_columns(
                 &member_refs,
                 None,
@@ -1393,7 +1408,10 @@ fn head_hdf5_file(
             if selected.is_empty() && columns_truncated.is_none() {
                 continue;
             }
-            let columns: Vec<String> = selected.iter().map(|&i| members[i].name.clone()).collect();
+            let columns: Vec<String> = selected
+                .iter()
+                .map(|&i| member_names[i].clone().into_owned())
+                .collect();
             let mut rows = Vec::new();
             if opts.rows > 0
                 && !selected.is_empty()
@@ -1423,7 +1441,7 @@ fn head_hdf5_file(
         } else if opts.col_filter.matches_flat(SCALAR_VALUE_COLUMN) {
             let mut rows = Vec::new();
             if opts.rows > 0
-                && let Ok(cells) = read_standalone_cells(&st.dataset, &st.dtype)
+                && let Ok(cells) = read_standalone_cells(&st.dataset, &st.datatype)
             {
                 for cell in cells.iter().take(opts.rows) {
                     rows.push(vec![format_hdf5_head_cell(cell)]);

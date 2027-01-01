@@ -83,7 +83,7 @@ fn build_hdf5_head_fixture(path: &Path) {
             ct.set_attr("encoding-type", AttrValue::String("categorical".to_owned()));
             ct.create_dataset("categories")
                 .with_vlen_strings(&["T", "B"]);
-            ct.create_dataset("codes").with_i8_data(&[0, 1, -1]);
+            ct.create_dataset("codes").with_data(&[0i8, 1, -1]);
             Ok(())
         })?;
         Ok(())
@@ -92,7 +92,7 @@ fn build_hdf5_head_fixture(path: &Path) {
 
     // Dense 2D matrix should be skipped by --head
     fb.create_dataset("X")
-        .with_f32_data(&[1.0, 2.0, 3.0, 4.0])
+        .with_data(&[1.0f32, 2.0, 3.0, 4.0])
         .with_shape(&[2, 2]);
 
     // 1D compound dataset should preview as a table
@@ -105,16 +105,19 @@ fn build_hdf5_head_fixture(path: &Path) {
         .i64_field("id")
         .field(
             "label",
-            hdf5_pure::Datatype::String {
-                size: 8,
-                padding: hdf5_pure::StringPadding::NullPad,
-                charset: hdf5_pure::CharacterSet::Utf8,
-            },
+            hdf5_pure::Datatype::String(hdf5_pure::StringType::new(
+                std::num::NonZeroU32::new(8).unwrap(),
+                hdf5_pure::StringPadding::NullPad,
+                hdf5_pure::CharacterSet::Utf8,
+            )),
         )
         .build()
         .unwrap();
-    fb.create_dataset("events")
-        .with_compound_data(compound_dt, rec_bytes, 2);
+    fb.create_dataset("events").with_compound_data(
+        hdf5_pure::Datatype::Compound(compound_dt),
+        rec_bytes,
+        2,
+    );
 
     // 1D scalar dataset should preview as single-column "value" table
     fb.create_dataset("labels")

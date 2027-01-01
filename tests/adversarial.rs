@@ -282,7 +282,7 @@ fn build_valid_hdf5_chunked_deflate() -> Vec<u8> {
 
     let mut fb = FileBuilder::new();
     fb.create_dataset("vals")
-        .with_i32_data(&[1, 2, 3, 4, 5, 6, 7, 8])
+        .with_data(&[1, 2, 3, 4, 5, 6, 7, 8])
         .with_chunks(&[4])
         .with_shuffle()
         .with_deflate(DeflateLevel::try_from(6u8).unwrap());
@@ -521,7 +521,7 @@ fn hdf5_huge_declared_dataset_shape_respects_matrix_safety_cap() {
     // (10_000_000) and u64::MAX to verify dripgrep's MAX_MATRIX_ELEMENTS guard + saturating_mul.
     let mut fb = FileBuilder::new();
     fb.create_dataset("huge")
-        .with_i32_data(&[1, 2, 3, 4])
+        .with_data(&[1, 2, 3, 4])
         .with_shape(&[4]);
     let base_bytes = fb.finish().unwrap();
 
@@ -556,12 +556,28 @@ fn hdf5_huge_declared_dataset_shape_respects_matrix_safety_cap() {
         let mut cfg = SearchConfig::new("1", vec![p]);
         cfg.all_types = true;
         let evs = collect_events(&cfg);
+        let ok = if label == "u64_max" {
+            // hdf5-pure 0.49+ also rejects u64::MAX directly as an invalid unlimited current size.
+            evs.iter().any(|ev| {
+                matches!(
+                    ev,
+                    SearchEvent::Warning { code, message, .. }
+                        if message.contains("safety limit")
+                            || (*code == Some(WarningCode::Corrupt)
+                                && message.contains("unlimited current size"))
+                )
+            })
+        } else {
+            evs.iter().any(|ev| {
+                matches!(
+                    ev,
+                    SearchEvent::Warning { message, .. } if message.contains("safety limit")
+                )
+            })
+        };
         assert!(
-            evs.iter().any(|ev| matches!(
-                ev,
-                SearchEvent::Warning { message, .. } if message.contains("safety limit")
-            )),
-            "expected MAX_MATRIX_ELEMENTS safety-limit warning for {label} ({declared_dim}): {evs:?}"
+            ok,
+            "expected MAX_MATRIX_ELEMENTS safety-limit warning (or Corrupt unlimited rejection) for {label} ({declared_dim}): {evs:?}"
         );
     }
 }
@@ -584,7 +600,7 @@ fn hdf5_format_datatype_u32_mul_overflow_widens_to_u64() {
 
     let mut fb = FileBuilder::new();
     fb.create_dataset("events")
-        .with_compound_data(compound, Vec::new(), 0);
+        .with_compound_data(Datatype::Compound(compound), Vec::new(), 0);
     let bytes = fb.finish().unwrap();
 
     let dir = tempdir().unwrap();
@@ -711,7 +727,7 @@ fn hdf5_head_categorical_categories_enforces_matrix_cap() {
             ct.create_dataset("categories")
                 .with_strings(&["a", "b", "c"])?
                 .with_chunks(&[1024]);
-            ct.create_dataset("codes").with_i8_data(&[0, 1]);
+            ct.create_dataset("codes").with_data(&[0i8, 1]);
             Ok(())
         })?;
         Ok(())

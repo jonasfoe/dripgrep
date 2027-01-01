@@ -28,14 +28,14 @@ fn build_anndata_sample_bytes() -> Vec<u8> {
             .with_chunks(&[2])
             .with_deflate(DeflateLevel::try_from(6u8).unwrap());
         obs.create_dataset("n_genes")
-            .with_i32_data(&[1200, 1500, 900])
+            .with_data(&[1200i32, 1500, 900])
             .with_chunks(&[2])
             .with_lzf();
         obs.create_group_with("cell_type", |ct| {
             ct.set_attr("encoding-type", AttrValue::String("categorical".to_owned()));
             ct.create_dataset("categories")
                 .with_vlen_strings(&["T-cell", "B-cell", "NK-cell"]);
-            ct.create_dataset("codes").with_i8_data(&[0, 1, -1]);
+            ct.create_dataset("codes").with_data(&[0i8, 1, -1]);
             Ok(())
         })?;
         obs.create_group_with("__categories", |lc| {
@@ -44,7 +44,7 @@ fn build_anndata_sample_bytes() -> Vec<u8> {
             Ok(())
         })?;
         obs.create_dataset("legacy_cluster")
-            .with_i32_data(&[0, 1, 0]);
+            .with_data(&[0i32, 1, 0]);
         Ok(())
     })
     .unwrap();
@@ -61,7 +61,7 @@ fn build_anndata_sample_bytes() -> Vec<u8> {
     .unwrap();
 
     fb.create_dataset("X")
-        .with_f32_data(&[1.5, 2.5, 3.25, 4.75, 5.5, 6.25])
+        .with_data(&[1.5f32, 2.5, 3.25, 4.75, 5.5, 6.25])
         .with_shape(&[3, 2]);
 
     fb.create_group_with("uns", |uns| {
@@ -90,18 +90,20 @@ fn build_anndata_sample_bytes() -> Vec<u8> {
 }
 
 fn build_compound_h5_bytes() -> Vec<u8> {
-    use hdf5_pure::{CharacterSet, CompoundTypeBuilder, Datatype, FileBuilder, StringPadding};
+    use hdf5_pure::{
+        CharacterSet, CompoundTypeBuilder, Datatype, FileBuilder, StringPadding, StringType,
+    };
 
     let dt = CompoundTypeBuilder::new()
         .i64_field("id")
         .f64_field("score")
         .field(
             "label",
-            Datatype::String {
-                size: 16,
-                padding: StringPadding::NullPad,
-                charset: CharacterSet::Utf8,
-            },
+            Datatype::String(StringType::new(
+                std::num::NonZeroU32::new(16).unwrap(),
+                StringPadding::NullPad,
+                CharacterSet::Utf8,
+            )),
         )
         .build()
         .unwrap();
@@ -119,7 +121,7 @@ fn build_compound_h5_bytes() -> Vec<u8> {
 
     let mut fb = FileBuilder::new();
     fb.create_dataset("events")
-        .with_compound_data(dt, raw, rows.len() as u64);
+        .with_compound_data(Datatype::Compound(dt), raw, rows.len() as u64);
     fb.finish().unwrap()
 }
 
@@ -613,7 +615,7 @@ fn hdf5_group_depth_cap_emits_depth_truncated_warning() {
 fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
     use hdf5_pure::{
         CharacterSet, CompoundTypeBuilder, Datatype, FileBuilder, FixedPointType, StringPadding,
-        VariableLengthType,
+        StringType, VariableLengthType,
     };
 
     let vlen_str_dt = Datatype::VariableLength(VariableLengthType::string(
@@ -627,11 +629,11 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
         .i64_field("id")
         .field(
             "label",
-            Datatype::String {
-                size: 16,
-                padding: StringPadding::NullPad,
-                charset: CharacterSet::Utf8,
-            },
+            Datatype::String(StringType::new(
+                std::num::NonZeroU32::new(16).unwrap(),
+                StringPadding::NullPad,
+                CharacterSet::Utf8,
+            )),
         )
         .field("notes", vlen_str_dt)
         .field("tags", vlen_seq_dt)
@@ -644,10 +646,81 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
     let label = b"alpha_hit";
     record[8..8 + label.len()].copy_from_slice(label);
 
+    // hdf5-pure 0.49 rejects raw non-empty bytes for compounds containing VariableLength fields
+    // without staged heap refs; emit a 0-row vlen compound OHDR, append the 1-row payload, and
+    // patch Dataspace dim0 (0 -> 1) + Contiguous Data Layout (addr, size) + checksums.
     let mut fb = FileBuilder::new();
     fb.create_dataset("events")
-        .with_compound_data(dt, record, 1);
-    let bytes = fb.finish().unwrap();
+        .with_compound_data(Datatype::Compound(dt), Vec::new(), 0);
+    let mut bytes = fb.finish().unwrap();
+
+    let payload_offset = bytes.len() as u64;
+    let payload_len = record.len() as u64;
+    bytes.extend_from_slice(&record);
+    let eof_addr = bytes.len() as u64;
+
+    let ds_ohdr = bytes
+        .windows(4)
+        .enumerate()
+        .skip(4)
+        .filter(|(_, w)| w == b"OHDR")
+        .nth(1)
+        .map(|(idx, _)| idx)
+        .expect("locate dataset OHDR");
+    // Walk dataset OHDR v2 messages to locate Dataspace (0x0001) and Data Layout (0x0008).
+    let flags = bytes[ds_ohdr + 5];
+    let mut pos = ds_ohdr + 6;
+    if (flags & 0x20) != 0 {
+        pos += 16;
+    }
+    if (flags & 0x10) != 0 {
+        pos += 4;
+    }
+    let chunk0_size_len = 1usize << (flags & 0x03);
+    let chunk0_size = match chunk0_size_len {
+        1 => usize::from(bytes[pos]),
+        2 => usize::from(u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap())),
+        4 => u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize,
+        8 => u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize,
+        _ => unreachable!(),
+    };
+    let mut cur = pos + chunk0_size_len;
+    let end = cur + chunk0_size;
+    let attr_creation_order = (flags & 0x04) != 0;
+    let mut patched_dim = false;
+    let mut patched_layout = false;
+    while cur + 4 <= end {
+        let msg_type = bytes[cur];
+        let msg_size = usize::from(u16::from_le_bytes(
+            bytes[cur + 1..cur + 3].try_into().unwrap(),
+        ));
+        let body = cur + 4 + if attr_creation_order { 2 } else { 0 };
+        if msg_type == 0x01 && msg_size >= 12 {
+            // Dataspace v2: ver=2, rank=1, flags=0, type=1, dim0=0
+            let dim_pos = body + 4;
+            assert_eq!(&bytes[dim_pos..dim_pos + 8], &0u64.to_le_bytes());
+            bytes[dim_pos..dim_pos + 8].copy_from_slice(&1u64.to_le_bytes());
+            patched_dim = true;
+        } else if msg_type == 0x08 && msg_size >= 18 {
+            // Contiguous Data Layout v3/v4: ver, class=1, addr (8B), size (8B)
+            assert_eq!(bytes[body + 1], 1, "expected contiguous layout");
+            let addr_pos = body + 2;
+            assert_eq!(&bytes[addr_pos..addr_pos + 8], &u64::MAX.to_le_bytes());
+            bytes[addr_pos..addr_pos + 8].copy_from_slice(&payload_offset.to_le_bytes());
+            bytes[addr_pos + 8..addr_pos + 16].copy_from_slice(&payload_len.to_le_bytes());
+            patched_layout = true;
+        }
+        cur = body + msg_size;
+    }
+    assert!(patched_dim, "locate dataspace message");
+    assert!(patched_layout, "locate contiguous layout message");
+
+    repatch_v2_ohdr_checksum(&mut bytes, ds_ohdr);
+    // Superblock v2/v3: EOF address at [28..36], checksum at [44..48]
+    assert!(bytes[8] == 2 || bytes[8] == 3);
+    bytes[28..36].copy_from_slice(&eof_addr.to_le_bytes());
+    let sb_cksum = hdf5_lookup3(&bytes[..44]);
+    bytes[44..48].copy_from_slice(&sb_cksum.to_le_bytes());
 
     let dir = tempdir().unwrap();
     let h5_path = dir.path().join("compound_vlen.h5");
@@ -729,4 +802,93 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
         where_stdout.contains("unsupported_format") && where_stdout.contains("notes"),
         "expected unsupported_format warning for --where notes:foo: {where_stdout}"
     );
+}
+
+fn hdf5_lookup3(data: &[u8]) -> u32 {
+    fn rot(x: u32, k: u32) -> u32 {
+        x.rotate_left(k)
+    }
+    fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+        *a = a.wrapping_sub(*c);
+        *a ^= rot(*c, 4);
+        *c = c.wrapping_add(*b);
+        *b = b.wrapping_sub(*a);
+        *b ^= rot(*a, 6);
+        *a = a.wrapping_add(*c);
+        *c = c.wrapping_sub(*b);
+        *c ^= rot(*b, 8);
+        *b = b.wrapping_add(*a);
+        *a = a.wrapping_sub(*c);
+        *a ^= rot(*c, 16);
+        *c = c.wrapping_add(*b);
+        *b = b.wrapping_sub(*a);
+        *b ^= rot(*a, 19);
+        *a = a.wrapping_add(*c);
+        *c = c.wrapping_sub(*b);
+        *c ^= rot(*b, 4);
+        *b = b.wrapping_add(*a);
+    }
+    fn final_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+        *c ^= *b;
+        *c = c.wrapping_sub(rot(*b, 14));
+        *a ^= *c;
+        *a = a.wrapping_sub(rot(*c, 11));
+        *b ^= *a;
+        *b = b.wrapping_sub(rot(*a, 25));
+        *c ^= *b;
+        *c = c.wrapping_sub(rot(*b, 16));
+        *a ^= *c;
+        *a = a.wrapping_sub(rot(*c, 4));
+        *b ^= *a;
+        *b = b.wrapping_sub(rot(*a, 14));
+        *c ^= *b;
+        *c = c.wrapping_sub(rot(*b, 24));
+    }
+
+    let seed = 0xdead_beef_u32.wrapping_add(data.len() as u32);
+    let (mut a, mut b, mut c) = (seed, seed, seed);
+    let mut rem = data;
+    while rem.len() > 12 {
+        a = a.wrapping_add(u32::from_le_bytes(rem[0..4].try_into().unwrap()));
+        b = b.wrapping_add(u32::from_le_bytes(rem[4..8].try_into().unwrap()));
+        c = c.wrapping_add(u32::from_le_bytes(rem[8..12].try_into().unwrap()));
+        mix(&mut a, &mut b, &mut c);
+        rem = &rem[12..];
+    }
+    if !rem.is_empty() {
+        let mut words = [0u32; 3];
+        for (word, chunk) in words.iter_mut().zip(rem.chunks(4)) {
+            for (i, &byte) in chunk.iter().enumerate() {
+                *word |= u32::from(byte) << (8 * i);
+            }
+        }
+        a = a.wrapping_add(words[0]);
+        b = b.wrapping_add(words[1]);
+        c = c.wrapping_add(words[2]);
+        final_mix(&mut a, &mut b, &mut c);
+    }
+    c
+}
+
+fn repatch_v2_ohdr_checksum(bytes: &mut [u8], ohdr_offset: usize) {
+    assert_eq!(&bytes[ohdr_offset..ohdr_offset + 4], b"OHDR");
+    let flags = bytes[ohdr_offset + 5];
+    let mut pos = ohdr_offset + 6;
+    if (flags & 0x20) != 0 {
+        pos += 16;
+    }
+    if (flags & 0x10) != 0 {
+        pos += 4;
+    }
+    let chunk0_size_len = 1usize << (flags & 0x03);
+    let chunk0_size = match chunk0_size_len {
+        1 => usize::from(bytes[pos]),
+        2 => usize::from(u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap())),
+        4 => u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize,
+        8 => u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize,
+        _ => unreachable!(),
+    };
+    let cksum_pos = pos + chunk0_size_len + chunk0_size;
+    let cksum = hdf5_lookup3(&bytes[ohdr_offset..cksum_pos]);
+    bytes[cksum_pos..cksum_pos + 4].copy_from_slice(&cksum.to_le_bytes());
 }
