@@ -38,7 +38,13 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@v0.0.11
 
-      - run: cargo test
+      - uses: taiki-e/install-action@nextest
+
+      - run: cargo nextest run --profile ci
+        env:
+          SCCACHE_BASEDIRS: ${{ github.workspace }}
+
+      - run: cargo test --doc
         env:
           SCCACHE_BASEDIRS: ${{ github.workspace }}
 
@@ -85,7 +91,12 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@v0.0.11
 
-      - run: cargo test --no-default-features
+      - uses: taiki-e/install-action@nextest
+
+      - run: cargo nextest run --profile ci --no-default-features
+        env:
+          SCCACHE_BASEDIRS: ${{ github.workspace }}
+      - run: cargo test --no-default-features --doc
         env:
           SCCACHE_BASEDIRS: ${{ github.workspace }}
       - run: cargo clippy --no-default-features --all-targets -- -D warnings
