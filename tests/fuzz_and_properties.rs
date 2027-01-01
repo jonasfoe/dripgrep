@@ -579,3 +579,55 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn archive_deflate_bomb_respects_size_cap_and_leaves_no_temp_spills() {
+    let dir = tempdir().unwrap();
+    let zip_path = dir.path().join("bomb.zip");
+
+    // 8 MiB of repetitive CSV data compresses down to a few KiB.
+    let bomb_len = 8 * 1024 * 1024;
+    let mut bomb = Vec::with_capacity(bomb_len + 16);
+    bomb.extend_from_slice(b"col\n");
+    bomb.resize(bomb_len, b'a');
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    fs::write(
+        &zip_path,
+        build_zip_with_options(&[("big.csv", &bomb, opts)]),
+    )
+    .unwrap();
+
+    let mut cfg = SearchConfig::new("needle", vec![zip_path]);
+    cfg.walk.search_zip = true;
+    cfg.max_archive_member_size = Some(64 * 1024);
+    cfg.threads = 1;
+
+    let mut saw_too_large = false;
+    search_paths(&cfg, &mut |ev| {
+        if let SearchEvent::Warning {
+            code: Some(WarningCode::MemberTooLarge),
+            ..
+        } = ev
+        {
+            saw_too_large = true;
+        }
+    })
+    .unwrap();
+
+    assert!(
+        saw_too_large,
+        "expected WarningCode::MemberTooLarge for 8 MiB member under 64 KiB cap"
+    );
+
+    // Confirm no stray extracted files or temp directories remain inside the test dir.
+    let remaining: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "unexpected leftover files: {remaining:?}"
+    );
+}
