@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2027-01-01
+
+### Changed
+- **Updated format parsers:** Upgraded `hdf5-pure` to 0.49, `arrow`/`parquet` to 60.3, `calamine` to 0.41, `sevenz-rust2` to 0.30, and `lzma-rust2` to 0.27.
+
 ### Fixed
 - **Archive member size cap enforcement and manifest errors:** Enforced `--max-archive-member-size` uniformly across zero-copy `Stored` ZIP, uncompressed TAR, and nested archive members (no longer exempting oversized Parquet, Arrow IPC, or Excel entries), and reported `member_too_large` / read errors from `.mzpeak` and `.tacozip` JSON manifests instead of dropping them silently.
 - **HDF5 datatype formatting, categorical head cap, and cyclic group bound:** Widened HDF5 bit-width formatting for `FixedPoint` and `FloatingPoint` types to 64-bit arithmetic to avoid overflow on large byte sizes, enforced the 1M-element safety cap on categorical `categories` datasets in `--head` / MCP `head`, and capped total visited HDF5 groups at 4,096 (with a `depth_truncated` warning) to prevent exponential hangs on cyclic hard links.
