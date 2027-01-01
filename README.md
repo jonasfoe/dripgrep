@@ -37,6 +37,7 @@
 | :--- | :--- |
 | **Try instantly (`uvx`)** | `uvx dripgrep "email" ./testdata` |
 | **Homebrew** *(macOS & Linux)* | `brew install jonasfoe/tap/dripgrep` |
+| **winget** *(Windows)* | `winget install jonasfoe.dripgrep` |
 | **Scoop** *(Windows)* | `scoop bucket add jonasfoe https://github.com/jonasfoe/scoop-bucket && scoop install dripgrep` |
 | **Python (`uv` / `pip`)** | `uv tool install dripgrep` *(or `pip install dripgrep`)* |
 | **Cargo** *(Rust)* | `cargo binstall dripgrep` *(or `cargo install dripgrep`)* |
