@@ -17,6 +17,9 @@
     <a href="#current-scope"><img src="https://img.shields.io/badge/%2B_more…-06B6D4?style=flat-square" alt="and many more" /></a>
   </p>
   <p>
+    <a href="https://github.com/jonasfoe/dripgrep/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jonasfoe/dripgrep/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
+    <a href="https://crates.io/crates/dripgrep"><img src="https://img.shields.io/crates/v/dripgrep?style=flat-square" alt="crates.io" /></a>
+    <a href="https://pypi.org/project/dripgrep/"><img src="https://img.shields.io/pypi/v/dripgrep?style=flat-square" alt="PyPI" /></a>
     <a href="#ai-native-development"><img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square" alt="MIT License" /></a>
   </p>
