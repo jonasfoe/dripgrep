@@ -28,7 +28,9 @@ use crate::model::{
     ArchiveKind, DiscoveryStats, EngineClass, FileStats, Format, SearchEvent, SearchSummary,
     WarningCode,
 };
-use crate::walk::{DiscoveredItem, DiscoveredTarget, TargetKind, discover_items_streaming_with_stats};
+use crate::walk::{
+    DiscoveredItem, DiscoveredTarget, TargetKind, discover_items_streaming_with_stats,
+};
 
 /// Resolve the worker thread count (`0` = automatic based on hardware parallelism).
 pub(crate) fn effective_threads(requested: usize) -> usize {
@@ -181,9 +183,7 @@ impl QueuedWork {
                 file_id, rg_idx, ..
             } => (3, u64::MAX - *file_id, 0, usize::MAX - *rg_idx),
             // Tier 2: Loose filesystem data files ordered by size descending (LPT), then file_id ascending.
-            WorkItem::OpenFile { file_id, file }
-                if matches!(file.kind, TargetKind::Data(_)) =>
-            {
+            WorkItem::OpenFile { file_id, file } if matches!(file.kind, TargetKind::Data(_)) => {
                 (2, file.size_bytes, u64::MAX - *file_id, 0)
             }
             // Tier 1: Members of already-indexed random-access archives (lower archive_id first).
@@ -417,13 +417,15 @@ fn build_parquet_fanout_items(
     rg_coords
         .into_iter()
         .enumerate()
-        .map(|(slot_idx, (rg_idx, row_offset))| WorkItem::ParquetRowGroup {
-            file_id,
-            rg_idx,
-            slot_idx,
-            row_offset,
-            coordinator: Arc::clone(&coordinator),
-        })
+        .map(
+            |(slot_idx, (rg_idx, row_offset))| WorkItem::ParquetRowGroup {
+                file_id,
+                rg_idx,
+                slot_idx,
+                row_offset,
+                coordinator: Arc::clone(&coordinator),
+            },
+        )
         .collect()
 }
 
@@ -633,14 +635,9 @@ fn process_open_data_file(
         | Format::Hdf5
         | Format::DuckDb => {
             let mut match_events = Vec::new();
-            match search_file_cancellable(
-                &path,
-                format,
-                query,
-                file_opts,
-                cancel,
-                &mut |ev| match_events.push(ev),
-            ) {
+            match search_file_cancellable(&path, format, query, file_opts, cancel, &mut |ev| {
+                match_events.push(ev)
+            }) {
                 Ok(stats) => {
                     let mut events = Vec::with_capacity(match_events.len() + 2);
                     events.push(SearchEvent::Begin {
@@ -816,246 +813,248 @@ pub(crate) fn run_parallel_search(
             std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
-                while let Some((item, _work_guard)) = queue_ref.pop(&worker_cancel) {
-                    match item {
-                        WorkItem::OpenFile { file_id, file } => match file.kind {
-                            TargetKind::Data(format) => {
-                                if let Some(outcome) = process_open_data_file(
-                                    file_id,
-                                    file.path,
-                                    format,
-                                    query,
-                                    file_opts,
-                                    queue_ref,
-                                    budget_ref,
-                                    &worker_cancel,
-                                ) && !send_outcome(
-                                    &worker_out,
-                                    outcome,
-                                    &worker_cancel,
-                                    queue_ref,
-                                    budget_ref,
-                                    spill_budget_ref,
-                                ) {
-                                    break;
-                                }
-                            }
-                            TargetKind::Archive {
-                                kind,
-                                explicit_file,
-                                member_path,
-                            } if matches!(
-                                kind,
-                                ArchiveKind::Zip
-                                    | ArchiveKind::MzPeak
-                                    | ArchiveKind::TacoZip
-                                    | ArchiveKind::Tar
-                            ) =>
-                            {
-                                let size_bytes = file.size_bytes;
-                                let res = index_random_access_archive(
-                                    &file.path,
-                                    kind,
-                                    explicit_file,
-                                    member_path.as_deref(),
-                                    query,
-                                    &config.walk,
-                                    file_opts,
-                                    archive_opts,
-                                    budget_ref,
-                                    spill_budget_ref,
-                                    &worker_cancel,
-                                );
-                                let mut pipe_broken = false;
-                                for batch in res.immediate_events {
-                                    if !send_outcome(
+                    while let Some((item, _work_guard)) = queue_ref.pop(&worker_cancel) {
+                        match item {
+                            WorkItem::OpenFile { file_id, file } => match file.kind {
+                                TargetKind::Data(format) => {
+                                    if let Some(outcome) = process_open_data_file(
+                                        file_id,
+                                        file.path,
+                                        format,
+                                        query,
+                                        file_opts,
+                                        queue_ref,
+                                        budget_ref,
+                                        &worker_cancel,
+                                    ) && !send_outcome(
                                         &worker_out,
-                                        outcome_from_events(batch),
+                                        outcome,
                                         &worker_cancel,
                                         queue_ref,
                                         budget_ref,
                                         spill_budget_ref,
                                     ) {
-                                        pipe_broken = true;
                                         break;
                                     }
                                 }
-                                if pipe_broken {
-                                    break;
-                                }
-                                if let Some(pool) = res.pool
-                                    && !worker_cancel.load(Ordering::Acquire)
-                                {
-                                    let token_count = pool.len().min(worker_threads).max(1);
-                                    let tokens = (0..token_count)
-                                        .map(|_| WorkItem::ArchiveWorker {
-                                            archive_id: file_id,
-                                            size_bytes,
-                                            pool: Arc::clone(&pool),
-                                        })
-                                        .collect();
-                                    queue_ref.push_fanout(tokens);
-                                }
-                            }
-                            TargetKind::Archive {
-                                kind,
-                                explicit_file,
-                                member_path,
-                            } => {
-                                search_archive_cancellable(
-                                    &file.path,
+                                TargetKind::Archive {
                                     kind,
                                     explicit_file,
-                                    member_path.as_deref(),
-                                    query,
-                                    &config.walk,
-                                    file_opts,
-                                    archive_opts,
-                                    budget_ref,
-                                    spill_budget_ref,
-                                    &worker_cancel,
-                                    &mut |events| {
-                                        if worker_cancel.load(Ordering::Acquire) {
-                                            return;
-                                        }
-                                        let _ = send_outcome(
+                                    member_path,
+                                } if matches!(
+                                    kind,
+                                    ArchiveKind::Zip
+                                        | ArchiveKind::MzPeak
+                                        | ArchiveKind::TacoZip
+                                        | ArchiveKind::Tar
+                                ) =>
+                                {
+                                    let size_bytes = file.size_bytes;
+                                    let res = index_random_access_archive(
+                                        &file.path,
+                                        kind,
+                                        explicit_file,
+                                        member_path.as_deref(),
+                                        query,
+                                        &config.walk,
+                                        file_opts,
+                                        archive_opts,
+                                        budget_ref,
+                                        spill_budget_ref,
+                                        &worker_cancel,
+                                    );
+                                    let mut pipe_broken = false;
+                                    for batch in res.immediate_events {
+                                        if !send_outcome(
                                             &worker_out,
-                                            outcome_from_events(events),
+                                            outcome_from_events(batch),
                                             &worker_cancel,
                                             queue_ref,
                                             budget_ref,
                                             spill_budget_ref,
-                                        );
-                                    },
-                                );
-                                if worker_cancel.load(Ordering::Acquire) {
-                                    break;
+                                        ) {
+                                            pipe_broken = true;
+                                            break;
+                                        }
+                                    }
+                                    if pipe_broken {
+                                        break;
+                                    }
+                                    if let Some(pool) = res.pool
+                                        && !worker_cancel.load(Ordering::Acquire)
+                                    {
+                                        let token_count = pool.len().min(worker_threads).max(1);
+                                        let tokens = (0..token_count)
+                                            .map(|_| WorkItem::ArchiveWorker {
+                                                archive_id: file_id,
+                                                size_bytes,
+                                                pool: Arc::clone(&pool),
+                                            })
+                                            .collect();
+                                        queue_ref.push_fanout(tokens);
+                                    }
                                 }
-                            }
-                        },
-                        WorkItem::ArchiveWorker {
-                            archive_id,
-                            size_bytes,
-                            pool,
-                        } => {
-                            if let Some(task_idx) = pool.pop_next() {
-                                match execute_archive_task(
-                                    &pool,
-                                    task_idx,
-                                    query,
-                                    &config.walk,
-                                    file_opts,
-                                    archive_opts,
-                                    budget_ref,
-                                    spill_budget_ref,
-                                    &worker_cancel,
-                                ) {
-                                    ArchiveTaskResult::Completed(batches) => {
-                                        let mut pipe_broken = false;
-                                        for batch in batches {
-                                            if !send_outcome(
+                                TargetKind::Archive {
+                                    kind,
+                                    explicit_file,
+                                    member_path,
+                                } => {
+                                    search_archive_cancellable(
+                                        &file.path,
+                                        kind,
+                                        explicit_file,
+                                        member_path.as_deref(),
+                                        query,
+                                        &config.walk,
+                                        file_opts,
+                                        archive_opts,
+                                        budget_ref,
+                                        spill_budget_ref,
+                                        &worker_cancel,
+                                        &mut |events| {
+                                            if worker_cancel.load(Ordering::Acquire) {
+                                                return;
+                                            }
+                                            let _ = send_outcome(
                                                 &worker_out,
-                                                outcome_from_events(batch),
+                                                outcome_from_events(events),
                                                 &worker_cancel,
                                                 queue_ref,
                                                 budget_ref,
                                                 spill_budget_ref,
-                                            ) {
-                                                pipe_broken = true;
+                                            );
+                                        },
+                                    );
+                                    if worker_cancel.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                            },
+                            WorkItem::ArchiveWorker {
+                                archive_id,
+                                size_bytes,
+                                pool,
+                            } => {
+                                if let Some(task_idx) = pool.pop_next() {
+                                    match execute_archive_task(
+                                        &pool,
+                                        task_idx,
+                                        query,
+                                        &config.walk,
+                                        file_opts,
+                                        archive_opts,
+                                        budget_ref,
+                                        spill_budget_ref,
+                                        &worker_cancel,
+                                    ) {
+                                        ArchiveTaskResult::Completed(batches) => {
+                                            let mut pipe_broken = false;
+                                            for batch in batches {
+                                                if !send_outcome(
+                                                    &worker_out,
+                                                    outcome_from_events(batch),
+                                                    &worker_cancel,
+                                                    queue_ref,
+                                                    budget_ref,
+                                                    spill_budget_ref,
+                                                ) {
+                                                    pipe_broken = true;
+                                                    break;
+                                                }
+                                            }
+                                            if pipe_broken {
                                                 break;
                                             }
                                         }
-                                        if pipe_broken {
-                                            break;
-                                        }
-                                    }
-                                    ArchiveTaskResult::ParquetFanOut {
-                                        outer_path,
-                                        archive_path,
-                                        range,
-                                        plan,
-                                    } => {
-                                        if let ParquetPlan::FanOut {
-                                            metadata,
-                                            header_events,
-                                            depth_warning,
-                                            schema_matches,
-                                            metadata_matches,
-                                            columns_scanned,
-                                            row_groups,
-                                        } = *plan
-                                        {
-                                            let pq_file_id = next_file_id_workers
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            let items = build_parquet_fanout_items(
-                                                pq_file_id,
-                                                outer_path,
-                                                archive_path,
-                                                Some(range),
-                                                Format::Parquet,
+                                        ArchiveTaskResult::ParquetFanOut {
+                                            outer_path,
+                                            archive_path,
+                                            range,
+                                            plan,
+                                        } => {
+                                            if let ParquetPlan::FanOut {
                                                 metadata,
                                                 header_events,
                                                 depth_warning,
                                                 schema_matches,
                                                 metadata_matches,
                                                 columns_scanned,
-                                                file_opts.max_count,
                                                 row_groups,
-                                            );
-                                            queue_ref.push_fanout(items);
+                                            } = *plan
+                                            {
+                                                let pq_file_id = next_file_id_workers
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                let items = build_parquet_fanout_items(
+                                                    pq_file_id,
+                                                    outer_path,
+                                                    archive_path,
+                                                    Some(range),
+                                                    Format::Parquet,
+                                                    metadata,
+                                                    header_events,
+                                                    depth_warning,
+                                                    schema_matches,
+                                                    metadata_matches,
+                                                    columns_scanned,
+                                                    file_opts.max_count,
+                                                    row_groups,
+                                                );
+                                                queue_ref.push_fanout(items);
+                                            }
                                         }
                                     }
-                                }
-                                if !worker_cancel.load(Ordering::Acquire) && pool.has_remaining() {
-                                    queue_ref.push_fanout(vec![WorkItem::ArchiveWorker {
-                                        archive_id,
-                                        size_bytes,
-                                        pool,
-                                    }]);
+                                    if !worker_cancel.load(Ordering::Acquire)
+                                        && pool.has_remaining()
+                                    {
+                                        queue_ref.push_fanout(vec![WorkItem::ArchiveWorker {
+                                            archive_id,
+                                            size_bytes,
+                                            pool,
+                                        }]);
+                                    }
                                 }
                             }
-                        }
-                        WorkItem::ParquetRowGroup {
-                            rg_idx,
-                            slot_idx,
-                            row_offset,
-                            coordinator,
-                            ..
-                        } => {
-                            let res = scan_parquet_row_group(
-                                &coordinator.path,
-                                coordinator.table.as_deref(),
-                                coordinator.slice,
-                                &coordinator.metadata,
-                                &coordinator.rg_projections[slot_idx],
+                            WorkItem::ParquetRowGroup {
                                 rg_idx,
+                                slot_idx,
                                 row_offset,
-                                query,
-                                file_opts,
-                                &coordinator.matched,
-                                &worker_cancel,
-                            );
-                            {
-                                let mut slots = coordinator.slots.lock().unwrap();
-                                slots[slot_idx] = Some(res);
-                            }
-                            if coordinator.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                                && !send_outcome(
-                                    &worker_out,
-                                    assemble_parquet_outcome(&coordinator),
+                                coordinator,
+                                ..
+                            } => {
+                                let res = scan_parquet_row_group(
+                                    &coordinator.path,
+                                    coordinator.table.as_deref(),
+                                    coordinator.slice,
+                                    &coordinator.metadata,
+                                    &coordinator.rg_projections[slot_idx],
+                                    rg_idx,
+                                    row_offset,
+                                    query,
+                                    file_opts,
+                                    &coordinator.matched,
                                     &worker_cancel,
-                                    queue_ref,
-                                    budget_ref,
-                                    spill_budget_ref,
-                                )
-                            {
-                                break;
+                                );
+                                {
+                                    let mut slots = coordinator.slots.lock().unwrap();
+                                    slots[slot_idx] = Some(res);
+                                }
+                                if coordinator.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                                    && !send_outcome(
+                                        &worker_out,
+                                        assemble_parquet_outcome(&coordinator),
+                                        &worker_cancel,
+                                        queue_ref,
+                                        budget_ref,
+                                        spill_budget_ref,
+                                    )
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-            })
-            .expect("spawn worker thread");
+                })
+                .expect("spawn worker thread");
         }
         drop(out_tx);
 
@@ -1320,10 +1319,16 @@ mod tests {
 
         // Tier 1: ArchiveWorker pops ahead of opening new archives, ordered by archive_id ascending (10 before 20).
         let (t1a, g1a) = queue.pop(&cancel).unwrap();
-        assert!(matches!(t1a, WorkItem::ArchiveWorker { archive_id: 10, .. }));
+        assert!(matches!(
+            t1a,
+            WorkItem::ArchiveWorker { archive_id: 10, .. }
+        ));
         drop(g1a);
         let (t1b, g1b) = queue.pop(&cancel).unwrap();
-        assert!(matches!(t1b, WorkItem::ArchiveWorker { archive_id: 20, .. }));
+        assert!(matches!(
+            t1b,
+            WorkItem::ArchiveWorker { archive_id: 20, .. }
+        ));
         drop(g1b);
 
         // Tier 0: Unopened archives pop last, ordered by size_bytes descending (2 before 1).
@@ -1423,7 +1428,10 @@ mod tests {
             q_cancel.store(true, Ordering::Release);
             // Worker observing cancel in pop() must notify space_cv so pusher unblocks.
             assert!(queue.pop(&q_cancel).is_none());
-            assert!(!pusher.join().unwrap(), "blocked pusher must return false on cancel");
+            assert!(
+                !pusher.join().unwrap(),
+                "blocked pusher must return false on cancel"
+            );
         });
     }
 }

@@ -36,7 +36,9 @@ use crate::matcher::{ColumnFilter, Matcher, SearchQuery, TableFilter};
 use crate::model::{
     FileStats, Format, MatchKind, SearchEvent, WarningCode, is_gzip_path, is_zstd_path,
 };
-use crate::text::{ArrowScanOptions, NestedPlan, column_allowed, contains_printable_type, contains_text_type};
+use crate::text::{
+    ArrowScanOptions, NestedPlan, column_allowed, contains_printable_type, contains_text_type,
+};
 
 /// Default safety cap for descending into nested struct/list/map/JSON structures.
 pub const DEFAULT_MAX_FIELD_DEPTH: usize = 64;
@@ -135,7 +137,10 @@ impl FileSearchOptions {
     pub(crate) fn effective_column_filter(&self) -> Result<Cow<'_, ColumnFilter>, DripError> {
         match &self.compiled_column_filter {
             Some(filter) => Ok(Cow::Borrowed(filter)),
-            None => Ok(Cow::Owned(ColumnFilter::new(&self.columns, &self.icolumns)?)),
+            None => Ok(Cow::Owned(ColumnFilter::new(
+                &self.columns,
+                &self.icolumns,
+            )?)),
         }
     }
 
@@ -354,7 +359,8 @@ pub(crate) fn search_file_cancellable(
         Format::DuckDb => duckdb::search_duckdb_cancellable(path, query, opts, cancel, sink),
         #[cfg(not(feature = "duckdb"))]
         Format::DuckDb => Err(DripError::DuckDb(
-            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)".to_owned(),
+            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)"
+                .to_owned(),
         )),
     }
 }
@@ -379,7 +385,8 @@ pub(crate) fn head_file_cancellable(
         Format::DuckDb => duckdb::head_duckdb_cancellable(path, opts, cancel),
         #[cfg(not(feature = "duckdb"))]
         Format::DuckDb => Err(DripError::DuckDb(
-            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)".to_owned(),
+            "DuckDB support is disabled in this build (rebuild with `--features duckdb`)"
+                .to_owned(),
         )),
     }
 }

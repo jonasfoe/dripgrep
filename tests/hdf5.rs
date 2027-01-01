@@ -65,10 +65,7 @@ fn build_anndata_sample_bytes() -> Vec<u8> {
         .with_shape(&[3, 2]);
 
     fb.create_group_with("uns", |uns| {
-        uns.set_attr(
-            "protocol",
-            AttrValue::String("10x-v3-chemistry".to_owned()),
-        );
+        uns.set_attr("protocol", AttrValue::String("10x-v3-chemistry".to_owned()));
         Ok(())
     })
     .unwrap();
@@ -352,7 +349,10 @@ fn hdf5_anndata_search_schema_tables_metadata_values_and_filters() {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v["type"] == "match")
         .collect();
-    assert!(zero_matches.is_empty(), "expected zero hits for non-matching row AND");
+    assert!(
+        zero_matches.is_empty(),
+        "expected zero hits for non-matching row AND"
+    );
 
     // -m limit + -j 1 vs -j 4 parity
     let mut lim_cfg = SearchConfig::new("berlin", vec![h5ad_path.clone()]);
@@ -369,7 +369,10 @@ fn hdf5_anndata_search_schema_tables_metadata_values_and_filters() {
     full_j1.threads = 1;
     let mut full_j4 = full_j1.clone();
     full_j4.threads = 4;
-    assert_eq!(collect_events(&full_j1).len(), collect_events(&full_j4).len());
+    assert_eq!(
+        collect_events(&full_j1).len(),
+        collect_events(&full_j4).len()
+    );
 }
 
 #[test]
@@ -418,7 +421,10 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
     let nc3_path = dir.path().join("climate_v3.nc");
     fs::write(&nc3_path, b"CDF\x01\x00\x00\x00\x00classic_netcdf3_bytes").unwrap();
 
-    let nc_evs = collect_events(&SearchConfig::new("berlin", vec![nc4_path.clone(), nc3_path.clone()]));
+    let nc_evs = collect_events(&SearchConfig::new(
+        "berlin",
+        vec![nc4_path.clone(), nc3_path.clone()],
+    ));
     assert!(
         nc_evs.iter().any(|ev| matches!(
             ev,
@@ -451,13 +457,27 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
     );
 
     let nc_dir = tempfile::tempdir().unwrap();
-    fs::write(nc_dir.path().join("climate_v4.nc"), build_anndata_sample_bytes()).unwrap();
-    fs::write(nc_dir.path().join("climate_v3.nc"), b"CDF\x01\x00\x00\x00\x00classic_netcdf3_bytes").unwrap();
+    fs::write(
+        nc_dir.path().join("climate_v4.nc"),
+        build_anndata_sample_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        nc_dir.path().join("climate_v3.nc"),
+        b"CDF\x01\x00\x00\x00\x00classic_netcdf3_bytes",
+    )
+    .unwrap();
     let nc_walk_cfg = SearchConfig::new("berlin", vec![nc_dir.path().to_path_buf()]);
     let mut nc_walk_evs = Vec::new();
     let nc_walk_sum = search_paths(&nc_walk_cfg, &mut |ev| nc_walk_evs.push(ev)).unwrap();
-    assert_eq!(nc_walk_sum.warnings, 0, "directory walk should skip classic NetCDF-3 silently: {nc_walk_evs:?}");
-    assert_eq!(nc_walk_sum.discovery.skipped_unsupported.get(".nc"), Some(&1));
+    assert_eq!(
+        nc_walk_sum.warnings, 0,
+        "directory walk should skip classic NetCDF-3 silently: {nc_walk_evs:?}"
+    );
+    assert_eq!(
+        nc_walk_sum.discovery.skipped_unsupported.get(".nc"),
+        Some(&1)
+    );
 
     // 3. Corrupt .h5 emits non-fatal WarningCode::Corrupt
     let corrupt_path = dir.path().join("broken.h5");
@@ -481,7 +501,10 @@ fn hdf5_compound_netcdf4_corrupt_and_zip_archive() {
         build_stored_zip(&[("nested/experiment.h5ad", &build_anndata_sample_bytes())]),
     )
     .unwrap();
-    let zip_evs = collect_events(&SearchConfig::new("T-cell|PBMC Atlas", vec![zip_path.clone()]));
+    let zip_evs = collect_events(&SearchConfig::new(
+        "T-cell|PBMC Atlas",
+        vec![zip_path.clone()],
+    ));
     assert!(
         zip_evs.iter().any(|ev| matches!(
             ev,
@@ -520,16 +543,16 @@ fn hdf5_where_respects_schema_only() {
     let comp_path = dir.path().join("telemetry.h5");
     fs::write(&comp_path, build_compound_h5_bytes()).unwrap();
 
-    let mut cfg = SearchConfig::new_where(
-        vec!["id:101".to_owned()],
-        vec![comp_path],
-    );
+    let mut cfg = SearchConfig::new_where(vec!["id:101".to_owned()], vec![comp_path]);
     cfg.scope = SearchScope::schema_only();
     let evs = collect_events(&cfg);
     assert!(
         !evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+            SearchEvent::Match {
+                kind: MatchKind::Value { .. },
+                ..
+            }
         )),
         "HDF5 --where must respect --schema-only: {evs:?}"
     );
@@ -541,15 +564,19 @@ fn hdf5_group_depth_cap_emits_depth_truncated_warning() {
 
     fn add_nested(gb: &mut GroupBuilder, remaining: usize) -> Result<(), hdf5_pure::FormatError> {
         if remaining == 0 {
-            gb.create_dataset("leaf").with_vlen_strings(&["unreachable_deep"]);
+            gb.create_dataset("leaf")
+                .with_vlen_strings(&["unreachable_deep"]);
             return Ok(());
         }
-        gb.create_group_with(&format!("g{remaining}"), |sub| add_nested(sub, remaining - 1))
+        gb.create_group_with(&format!("g{remaining}"), |sub| {
+            add_nested(sub, remaining - 1)
+        })
     }
 
     let mut fb = FileBuilder::new();
     fb.create_dataset("top").with_vlen_strings(&["shallow_hit"]);
-    fb.create_group_with("root_g", |sub| add_nested(sub, 33)).unwrap();
+    fb.create_group_with("root_g", |sub| add_nested(sub, 33))
+        .unwrap();
     let bytes = fb.finish().unwrap();
 
     let dir = tempdir().unwrap();
@@ -589,14 +616,13 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
         VariableLengthType,
     };
 
-    let vlen_str_dt =
-        Datatype::VariableLength(VariableLengthType::string(
-            StringPadding::NullTerminate,
-            CharacterSet::Utf8,
-        ));
-    let vlen_seq_dt = Datatype::VariableLength(VariableLengthType::sequence(
-        Datatype::FixedPoint(FixedPointType::i32()),
+    let vlen_str_dt = Datatype::VariableLength(VariableLengthType::string(
+        StringPadding::NullTerminate,
+        CharacterSet::Utf8,
     ));
+    let vlen_seq_dt = Datatype::VariableLength(VariableLengthType::sequence(Datatype::FixedPoint(
+        FixedPointType::i32(),
+    )));
     let dt = CompoundTypeBuilder::new()
         .i64_field("id")
         .field(
@@ -619,7 +645,8 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
     record[8..8 + label.len()].copy_from_slice(label);
 
     let mut fb = FileBuilder::new();
-    fb.create_dataset("events").with_compound_data(dt, record, 1);
+    fb.create_dataset("events")
+        .with_compound_data(dt, record, 1);
     let bytes = fb.finish().unwrap();
 
     let dir = tempdir().unwrap();
@@ -693,12 +720,7 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
 
     // 4. --where notes:foo warns instead of silently dropping
     let where_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
-        .args([
-            "--where",
-            "notes:foo",
-            "--json",
-            h5_path.to_str().unwrap(),
-        ])
+        .args(["--where", "notes:foo", "--json", h5_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(where_out.status.code(), Some(1));
@@ -708,6 +730,3 @@ fn hdf5_compound_vlen_classifies_types_and_warns_without_silent_drop() {
         "expected unsupported_format warning for --where notes:foo: {where_stdout}"
     );
 }
-
-
-

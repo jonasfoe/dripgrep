@@ -24,8 +24,7 @@ use super::render::{
     render_files_response, render_head_response, render_search_response, truncate_chars,
 };
 use super::{
-    build_root_labels, json_error, json_result, relativize_path, resolve_confined_paths,
-    tool_error,
+    build_root_labels, json_error, json_result, relativize_path, resolve_confined_paths, tool_error,
 };
 
 const DEFAULT_MAX_FILES: usize = 200;
@@ -103,7 +102,6 @@ Defaults: `.gitignore` is NOT respected by default; hidden files/dot-directories
     )
 }
 
-
 fn read_only_annotations() -> Value {
     json!({
         "readOnlyHint": true,
@@ -122,7 +120,8 @@ pub(super) fn tool_definitions(allow_any_path: bool) -> Value {
         "Optional files, directories, or virtual 'archive!/member' paths (nested 'outer!/inner!/member' supported) inside allowed workspace root(s). Virtual paths target only that member and implicitly enable compressed-archive access."
     };
     let tables_desc = "Optional case-insensitive table/sheet/group globs for multi-table containers (DuckDB, SQLite, Excel, HDF5) only; single-table files (CSV, Parquet, Arrow, JSONL) are skipped when set.";
-    let types_desc = "Include only these format IDs/aliases (plain JSON is off in directory walks by default).";
+    let types_desc =
+        "Include only these format IDs/aliases (plain JSON is off in directory walks by default).";
 
     json!([
         {
@@ -567,7 +566,6 @@ pub(super) fn handle_tools_call(
     }
 }
 
-
 fn get_bool(args: &Value, key: &str) -> Result<bool, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(false),
@@ -604,8 +602,7 @@ fn get_string_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
 fn parse_formats(raw: &[String], key: &str) -> Result<Vec<Format>, String> {
     raw.iter()
         .map(|s| {
-            Format::parse_type_name(s)
-                .ok_or_else(|| format!("unknown format '{s}' in '{key}'"))
+            Format::parse_type_name(s).ok_or_else(|| format!("unknown format '{s}' in '{key}'"))
         })
         .collect()
 }
@@ -635,7 +632,6 @@ fn parse_scope(raw: &[String]) -> Result<SearchScope, String> {
     Ok(scope)
 }
 
-
 fn no_env_passwords() -> PasswordConfig {
     PasswordConfig {
         rules: Vec::new(),
@@ -663,7 +659,6 @@ fn build_walk_options(args: &Value) -> Result<WalkOptions, String> {
         ..WalkOptions::default()
     })
 }
-
 
 fn call_catalog(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<String, String> {
     let raw_paths = get_string_array(args, "paths")?;
@@ -762,7 +757,6 @@ fn call_catalog(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result
     ))
 }
 
-
 fn call_head(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<String, String> {
     let raw_paths = get_string_array(args, "paths")?;
     let paths = resolve_confined_paths(roots, allow_any_path, &raw_paths)?;
@@ -853,7 +847,6 @@ fn call_head(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<St
     ))
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpSearchOutputMode {
     Matches,
@@ -872,7 +865,9 @@ fn parse_output_mode(args: &Value) -> Result<McpSearchOutputMode, String> {
                 "invalid output_mode '{other}' (expected 'matches', 'files', or 'count')"
             )),
         },
-        Some(_) => Err("'output_mode' must be a string ('matches', 'files', or 'count')".to_owned()),
+        Some(_) => {
+            Err("'output_mode' must be a string ('matches', 'files', or 'count')".to_owned())
+        }
     }
 }
 
@@ -996,7 +991,6 @@ fn call_where(roots: &[PathBuf], allow_any_path: bool, args: &Value) -> Result<S
 
     run_search_tool(roots, &cfg, max_total, per_file_cap, output_mode)
 }
-
 
 fn run_search_tool(
     roots: &[PathBuf],
@@ -1152,4 +1146,3 @@ fn run_search_tool(
         ),
     })
 }
-

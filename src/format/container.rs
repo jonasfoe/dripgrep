@@ -129,7 +129,9 @@ impl Read for FileSliceCursor {
             return Ok(0);
         }
         self.file.seek(SeekFrom::Start(self.offset + self.pos))?;
-        let to_read = buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let to_read = buf
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
         let n = (&self.file).take(remaining).read(&mut buf[..to_read])?;
         self.pos += n as u64;
         Ok(n)
@@ -173,9 +175,10 @@ impl ChunkReader for FileSlice {
                 self.len
             )));
         }
-        let abs_start = self.offset.checked_add(start).ok_or_else(|| {
-            ParquetError::General("container slice offset overflow".to_owned())
-        })?;
+        let abs_start = self
+            .offset
+            .checked_add(start)
+            .ok_or_else(|| ParquetError::General("container slice offset overflow".to_owned()))?;
         let mut reader = self.file.try_clone()?;
         reader.seek(SeekFrom::Start(abs_start))?;
         Ok(BufReader::new(reader).take(self.len - start))
@@ -184,18 +187,19 @@ impl ChunkReader for FileSlice {
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
         let req_len = u64::try_from(length)
             .map_err(|_| ParquetError::General("slice length exceeds u64".to_owned()))?;
-        let end = start.checked_add(req_len).ok_or_else(|| {
-            ParquetError::EOF("slice byte range overflows u64".to_owned())
-        })?;
+        let end = start
+            .checked_add(req_len)
+            .ok_or_else(|| ParquetError::EOF("slice byte range overflows u64".to_owned()))?;
         if end > self.len {
             return Err(ParquetError::EOF(format!(
                 "Expected range [{start}..{end}) within slice length {}",
                 self.len
             )));
         }
-        let abs_start = self.offset.checked_add(start).ok_or_else(|| {
-            ParquetError::General("container slice offset overflow".to_owned())
-        })?;
+        let abs_start = self
+            .offset
+            .checked_add(start)
+            .ok_or_else(|| ParquetError::General("container slice offset overflow".to_owned()))?;
 
         let mut buffer = Vec::with_capacity(length);
         let mut reader = self.file.try_clone()?;
@@ -270,10 +274,14 @@ mod tests {
     #[test]
     fn file_slice_reads_bounded_range_without_bleed() {
         let mut tmp = NamedTempFile::new().unwrap();
-        tmp.write_all(b"GARBAGE_HEAD__PAYLOAD_DATA__GARBAGE_TAIL").unwrap();
+        tmp.write_all(b"GARBAGE_HEAD__PAYLOAD_DATA__GARBAGE_TAIL")
+            .unwrap();
         tmp.flush().unwrap();
 
-        let range = ByteRange { offset: 14, len: 12 };
+        let range = ByteRange {
+            offset: 14,
+            len: 12,
+        };
         let slice = FileSlice::open(tmp.path(), range).unwrap();
         assert_eq!(slice.range(), range);
         assert_eq!(slice.len(), 12);
@@ -285,11 +293,19 @@ mod tests {
         assert_eq!(&sub[..], b"DATA");
 
         let mut read_buf = String::new();
-        slice.get_read(0).unwrap().read_to_string(&mut read_buf).unwrap();
+        slice
+            .get_read(0)
+            .unwrap()
+            .read_to_string(&mut read_buf)
+            .unwrap();
         assert_eq!(read_buf, "PAYLOAD_DATA");
 
         let mut tail_buf = String::new();
-        slice.get_read(8).unwrap().read_to_string(&mut tail_buf).unwrap();
+        slice
+            .get_read(8)
+            .unwrap()
+            .read_to_string(&mut tail_buf)
+            .unwrap();
         assert_eq!(tail_buf, "DATA");
     }
 
@@ -300,7 +316,16 @@ mod tests {
         tmp.flush().unwrap();
 
         assert!(FileSlice::open(tmp.path(), ByteRange { offset: 6, len: 5 }).is_err());
-        assert!(FileSlice::open(tmp.path(), ByteRange { offset: u64::MAX, len: 1 }).is_err());
+        assert!(
+            FileSlice::open(
+                tmp.path(),
+                ByteRange {
+                    offset: u64::MAX,
+                    len: 1
+                }
+            )
+            .is_err()
+        );
 
         let slice = FileSlice::open(tmp.path(), ByteRange { offset: 2, len: 5 }).unwrap();
         assert!(slice.get_bytes(0, 6).is_err());

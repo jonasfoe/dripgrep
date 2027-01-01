@@ -299,19 +299,12 @@ pub enum ArchiveKind {
 
 impl ArchiveKind {
     /// Archive extensions traversed by default without `-z`.
-    pub const DEFAULT_EXTENSIONS: &'static [&'static str] = &[".tar", ".zip", ".mzpeak", ".tacozip"];
+    pub const DEFAULT_EXTENSIONS: &'static [&'static str] =
+        &[".tar", ".zip", ".mzpeak", ".tacozip"];
 
     /// Compressed archive extensions requiring `-z` / `search_zip: true` during directory walks.
     pub const COMPRESSED_EXTENSIONS: &'static [&'static str] = &[
-        ".tar.gz",
-        ".tgz",
-        ".tar.zst",
-        ".tzst",
-        ".tar.bz2",
-        ".tbz2",
-        ".tbz",
-        ".tar.xz",
-        ".txz",
+        ".tar.gz", ".tgz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz",
         ".7z",
     ];
 
@@ -320,15 +313,13 @@ impl ArchiveKind {
     /// Non-data ZIP disguises (`.jar`, `.whl`, `.vsix`, `.docx`, `.pptx`, `.apk`, `.epub`, `.xlsx`)
     /// are excluded and return `None`.
     pub fn from_name(name: &str) -> Option<Self> {
-        let lower = Path::new(name)
-            .file_name()?
-            .to_str()?
-            .to_ascii_lowercase();
+        let lower = Path::new(name).file_name()?.to_str()?.to_ascii_lowercase();
         if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
             Some(Self::TarGz)
         } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
             Some(Self::TarZst)
-        } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz") {
+        } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz")
+        {
             Some(Self::TarBz2)
         } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
             Some(Self::TarXz)
@@ -686,7 +677,10 @@ impl DiscoveryStats {
 
     /// Record a scanned file or archive member of format `fmt`.
     pub fn record_scanned(&mut self, fmt: Format) {
-        *self.scanned_by_format.entry(fmt.id().to_owned()).or_insert(0) += 1;
+        *self
+            .scanned_by_format
+            .entry(fmt.id().to_owned())
+            .or_insert(0) += 1;
     }
 
     /// Record a skipped file with an unsupported data extension (e.g. `".xls"`).

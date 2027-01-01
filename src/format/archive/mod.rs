@@ -26,8 +26,8 @@ use tempfile::{NamedTempFile, TempPath};
 use zip::result::ZipError;
 
 use crate::error::DripError;
-use crate::format::hdf5::{head_hdf5_bytes, head_hdf5_path, search_hdf5_bytes, search_hdf5_path};
 use crate::format::FileSearchOptions;
+use crate::format::hdf5::{head_hdf5_bytes, head_hdf5_path, search_hdf5_bytes, search_hdf5_path};
 use crate::head::{HeadEntry, HeadEvent, HeadFileOptions, HeadTable};
 use crate::matcher::SearchQuery;
 use crate::model::{ArchiveKind, FileStats, Format, SearchEvent, WarningCode};
@@ -36,7 +36,6 @@ use crate::walk::WalkOptions;
 
 pub(crate) use pool::*;
 use scan::{ArchiveContext, ArchiveMode};
-
 
 /// Default per-member decompression/extraction ceiling (`512 MiB`).
 pub const DEFAULT_MAX_ARCHIVE_MEMBER_SIZE: u64 = 512 * 1024 * 1024;
@@ -407,8 +406,7 @@ pub(super) fn might_accept_db_member(walk: &WalkOptions) -> bool {
         !walk.exclude_types.contains(&Format::Sqlite)
             || !walk.exclude_types.contains(&Format::DuckDb)
     } else {
-        walk.include_types.contains(&Format::Sqlite)
-            || walk.include_types.contains(&Format::DuckDb)
+        walk.include_types.contains(&Format::Sqlite) || walk.include_types.contains(&Format::DuckDb)
     }
 }
 
@@ -418,9 +416,7 @@ pub(super) fn is_container_json_manifest(outer_kind: ArchiveKind, normalized_mem
         ArchiveKind::MzPeak => {
             lower == "mzpeak_index.json" || lower.ends_with("/mzpeak_index.json")
         }
-        ArchiveKind::TacoZip => {
-            lower == "collection.json" || lower.ends_with("/collection.json")
-        }
+        ArchiveKind::TacoZip => lower == "collection.json" || lower.ends_with("/collection.json"),
         _ => false,
     }
 }
@@ -671,10 +667,14 @@ fn run_archive_dispatch(
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::TarZst => match File::open(path) {
-            Ok(file) => match zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, file)) {
-                Ok(decoder) => ctx.scan_tar_archive(decoder, false, Vec::new(), 0, target_member),
-                Err(err) => Err(DripError::Io(err)),
-            },
+            Ok(file) => {
+                match zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, file)) {
+                    Ok(decoder) => {
+                        ctx.scan_tar_archive(decoder, false, Vec::new(), 0, target_member)
+                    }
+                    Err(err) => Err(DripError::Io(err)),
+                }
+            }
             Err(err) => Err(DripError::Io(err)),
         },
         ArchiveKind::TarBz2 => match File::open(path) {
@@ -716,7 +716,9 @@ mod tests {
 
         // Single-thread re-entrancy when combined charges exceed max_bytes.
         let p1 = budget.acquire(80, &cancel).expect("outer permit");
-        let p2 = budget.acquire(80, &cancel).expect("nested permit must not deadlock");
+        let p2 = budget
+            .acquire(80, &cancel)
+            .expect("nested permit must not deadlock");
         drop(p2);
         drop(p1);
         assert_eq!(*budget.used.lock().unwrap(), 0);

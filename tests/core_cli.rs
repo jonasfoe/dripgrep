@@ -225,17 +225,13 @@ fn corrupt_file_emits_non_fatal_warning_and_continues() {
     assert_eq!(summary.files_searched, 2);
     assert_eq!(summary.warnings, 1);
     assert_eq!(summary.total_matches, 1);
-    assert!(
-        events
-            .iter()
-            .any(|ev| matches!(
-                ev,
-                SearchEvent::Warning {
-                    code: Some(WarningCode::Corrupt),
-                    ..
-                }
-            ))
-    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        SearchEvent::Warning {
+            code: Some(WarningCode::Corrupt),
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -621,16 +617,15 @@ fn no_text_flag_and_parallel_flat_files_parity() {
         "{\"id\":1,\"email\":\"bob@berlin.de\"}\n",
     )
     .unwrap();
-    write_gz(&dir.path().join("e.csv.gz"), &[b"id,email\n1,bob@berlin.de\n"]);
+    write_gz(
+        &dir.path().join("e.csv.gz"),
+        &[b"id,email\n1,bob@berlin.de\n"],
+    );
     write_gz(
         &dir.path().join("f.jsonl.gz"),
         &[b"{\"id\":1,\"email\":\"bob@berlin.de\"}\n"],
     );
-    fs::write(
-        dir.path().join("g_corrupt.csv.gz"),
-        b"not valid gzip bytes",
-    )
-    .unwrap();
+    fs::write(dir.path().join("g_corrupt.csv.gz"), b"not valid gzip bytes").unwrap();
 
     // `--no-text` skips all text-based formats (bare and `.gz`) across `-j 1` and `-j 4`, keeping binary formats only
     for threads in [1, 4] {
@@ -652,7 +647,10 @@ fn no_text_flag_and_parallel_flat_files_parity() {
         assert!(!paths.contains(&"d.jsonl".to_owned()), "threads={threads}");
         assert!(paths.contains(&"a.parquet".to_owned()), "threads={threads}");
         assert!(!paths.contains(&"e.csv.gz".to_owned()), "threads={threads}");
-        assert!(!paths.contains(&"f.jsonl.gz".to_owned()), "threads={threads}");
+        assert!(
+            !paths.contains(&"f.jsonl.gz".to_owned()),
+            "threads={threads}"
+        );
         assert!(
             !paths.contains(&"g_corrupt.csv.gz".to_owned()),
             "threads={threads}"
@@ -788,7 +786,9 @@ fn type_list_and_type_filters_with_default_excluded_json() {
             && e["kind"] == "value"
             && e["row"] == 1
             && e["column"] == "city"
-            && e["path"].as_str().is_some_and(|p| p.ends_with("items.json"))
+            && e["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("items.json"))
     }));
     assert!(json_events.iter().any(|e| {
         e["type"] == "match"
@@ -796,7 +796,9 @@ fn type_list_and_type_filters_with_default_excluded_json() {
             && e["row"] == 0
             && e["column"] == "meta"
             && e["field_path"] == "city"
-            && e["path"].as_str().is_some_and(|p| p.ends_with("config.json.gz"))
+            && e["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("config.json.gz"))
     }));
 
     // `-t json --where id:20` works on JSON arrays too (matches items.json, not config.json.gz)
@@ -862,18 +864,33 @@ fn cli_color_flag_auto_always_ansi_never_and_json() {
         .unwrap();
     assert!(piped.status.success());
     let piped_str = String::from_utf8(piped.stdout).unwrap();
-    assert!(!piped_str.contains('\x1b'), "unexpected ANSI in piped auto: {piped_str}");
+    assert!(
+        !piped_str.contains('\x1b'),
+        "unexpected ANSI in piped auto: {piped_str}"
+    );
 
     // --color always and --color ansi emit ANSI escapes even when piped
     for mode in ["always", "ansi"] {
         let out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
-            .args(["--color", mode, "--heading", "Queen", csv_path.to_str().unwrap()])
+            .args([
+                "--color",
+                mode,
+                "--heading",
+                "Queen",
+                csv_path.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert!(out.status.success());
         let s = String::from_utf8(out.stdout).unwrap();
-        assert!(s.contains("\x1b[35m"), "expected path color for --color {mode}: {s:?}");
-        assert!(s.contains("\x1b[1;31mQueen\x1b[0m"), "expected highlighted span for --color {mode}: {s:?}");
+        assert!(
+            s.contains("\x1b[35m"),
+            "expected path color for --color {mode}: {s:?}"
+        );
+        assert!(
+            s.contains("\x1b[1;31mQueen\x1b[0m"),
+            "expected highlighted span for --color {mode}: {s:?}"
+        );
     }
 
     // --color never suppresses ANSI escapes
@@ -883,16 +900,28 @@ fn cli_color_flag_auto_always_ansi_never_and_json() {
         .unwrap();
     assert!(never.status.success());
     let never_str = String::from_utf8(never.stdout).unwrap();
-    assert!(!never_str.contains('\x1b'), "unexpected ANSI for --color never: {never_str}");
+    assert!(
+        !never_str.contains('\x1b'),
+        "unexpected ANSI for --color never: {never_str}"
+    );
 
     // --color always combined with --json must never emit ANSI into NDJSON
     let json_out = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
-        .args(["--color", "always", "--json", "Queen", csv_path.to_str().unwrap()])
+        .args([
+            "--color",
+            "always",
+            "--json",
+            "Queen",
+            csv_path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(json_out.status.success());
     let json_str = String::from_utf8(json_out.stdout).unwrap();
-    assert!(!json_str.contains('\x1b'), "ANSI leaked into --json: {json_str}");
+    assert!(
+        !json_str.contains('\x1b'),
+        "ANSI leaked into --json: {json_str}"
+    );
     for line in json_str.lines() {
         let _: serde_json::Value = serde_json::from_str(line).unwrap();
     }
@@ -1026,11 +1055,18 @@ fn two_pass_table_first_schema_ordering_under_max_count_and_scope_flag() {
     meta.insert("Orders".to_owned(), "parquet_note".to_owned());
     let batch = build_fixture_batch();
     let schema = std::sync::Arc::new(batch.schema().as_ref().clone().with_metadata(meta));
-    let batch_with_meta = arrow_array::RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
+    let batch_with_meta =
+        arrow_array::RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
     write_parquet(&pq_path, &batch_with_meta);
 
     let tables_cli = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
-        .args(["--json", "--scope", "tables", "Orders", xlsx_path.to_str().unwrap()])
+        .args([
+            "--json",
+            "--scope",
+            "tables",
+            "Orders",
+            xlsx_path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(tables_cli.status.success());
@@ -1068,7 +1104,13 @@ fn two_pass_table_first_schema_ordering_under_max_count_and_scope_flag() {
     assert!(combo_kinds.contains(&"metadata".to_owned()));
 
     let conflict_cli = Command::new(env!("CARGO_BIN_EXE_dripgrep"))
-        .args(["--scope", "schema", "--schema-only", "Orders", xlsx_path.to_str().unwrap()])
+        .args([
+            "--scope",
+            "schema",
+            "--schema-only",
+            "Orders",
+            xlsx_path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(conflict_cli.status.code(), Some(2));
@@ -1096,7 +1138,14 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
     for flag in ["-l", "--files-with-matches"] {
         for layout in ["--heading", "--no-heading"] {
             let out = Command::new(bin)
-                .args([flag, layout, "--color", "never", "failed", dir.path().to_str().unwrap()])
+                .args([
+                    flag,
+                    layout,
+                    "--color",
+                    "never",
+                    "failed",
+                    dir.path().to_str().unwrap(),
+                ])
                 .output()
                 .unwrap();
             assert_eq!(out.status.code(), Some(0));
@@ -1118,7 +1167,13 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
 
     // -l with --color always emits ANSI, --color never does not
     let l_color = Command::new(bin)
-        .args(["-l", "--color", "always", "failed", csv_hit.to_str().unwrap()])
+        .args([
+            "-l",
+            "--color",
+            "always",
+            "failed",
+            csv_hit.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(String::from_utf8(l_color.stdout).unwrap().contains("\x1b["));
@@ -1139,7 +1194,14 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
 
     // -l --json emits type: "file" and warnings, no ANSI
     let l_json = Command::new(bin)
-        .args(["-l", "--json", "--color", "always", "failed", dir.path().to_str().unwrap()])
+        .args([
+            "-l",
+            "--json",
+            "--color",
+            "always",
+            "failed",
+            dir.path().to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(l_json.status.code(), Some(0));
@@ -1149,16 +1211,20 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(
-        l_events.iter().filter(|e| e["type"] == "file").count(),
-        2
-    );
+    assert_eq!(l_events.iter().filter(|e| e["type"] == "file").count(), 2);
     assert!(l_events.iter().any(|e| e["type"] == "warning"));
 
     // 2. --count across pattern, --where, -m cap, --heading/--no-heading, and archives
     for layout in ["--heading", "--no-heading"] {
         let out = Command::new(bin)
-            .args(["--count", layout, "--color", "never", "failed", dir.path().to_str().unwrap()])
+            .args([
+                "--count",
+                layout,
+                "--color",
+                "never",
+                "failed",
+                dir.path().to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0));
@@ -1188,7 +1254,13 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
     );
 
     let c_where = Command::new(bin)
-        .args(["--count", "--where", "status:failed", csv_hit.to_str().unwrap(), csv_miss.to_str().unwrap()])
+        .args([
+            "--count",
+            "--where",
+            "status:failed",
+            csv_hit.to_str().unwrap(),
+            csv_miss.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(c_where.status.code(), Some(0));
@@ -1198,7 +1270,13 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
     );
 
     let c_scope = Command::new(bin)
-        .args(["--count", "--scope", "schema", "status", csv_hit.to_str().unwrap()])
+        .args([
+            "--count",
+            "--scope",
+            "schema",
+            "status",
+            csv_hit.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -1227,7 +1305,11 @@ fn cli_files_with_matches_and_count_modes_and_conflicts() {
 
     // --count with no matches exits 1
     let c_miss = Command::new(bin)
-        .args(["--count", "definitely_absent_token", csv_hit.to_str().unwrap()])
+        .args([
+            "--count",
+            "definitely_absent_token",
+            csv_hit.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(c_miss.status.code(), Some(1));
@@ -1308,7 +1390,11 @@ fn cli_stats_explicit_json_and_no_silent_drop_warnings() {
             .unwrap();
         assert!(out.status.success(), "{flag} failed");
         let last: Value = serde_json::from_str(
-            String::from_utf8(out.stdout).unwrap().lines().last().unwrap(),
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(last["type"], "summary");
@@ -1324,7 +1410,11 @@ fn cli_stats_explicit_json_and_no_silent_drop_warnings() {
         .output()
         .unwrap();
     assert!(explicit_search.status.success());
-    assert!(String::from_utf8(explicit_search.stdout).unwrap().contains("items.json"));
+    assert!(
+        String::from_utf8(explicit_search.stdout)
+            .unwrap()
+            .contains("items.json")
+    );
 
     let explicit_where = Command::new(bin)
         .args(["--json", "--where", "id:20", json_path.to_str().unwrap()])
@@ -1346,7 +1436,11 @@ fn cli_stats_explicit_json_and_no_silent_drop_warnings() {
 
     // 5. Explicit unsupported file emits unsupported_format; explicit filtered file emits excluded_by_filter
     let unsup_out = Command::new(bin)
-        .args(["--json", "anything", dir.path().join("notes.txt").to_str().unwrap()])
+        .args([
+            "--json",
+            "anything",
+            dir.path().join("notes.txt").to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(unsup_out.status.code(), Some(1));
@@ -1372,7 +1466,13 @@ fn cli_stats_explicit_json_and_no_silent_drop_warnings() {
 
     // Explicit -T json overrides explicit .json auto-enable
     let excl_json = Command::new(bin)
-        .args(["--json", "-T", "json", "berlin", json_path.to_str().unwrap()])
+        .args([
+            "--json",
+            "-T",
+            "json",
+            "berlin",
+            json_path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(excl_json.status.code(), Some(1));
@@ -1408,7 +1508,11 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
     let dir = tempdir().unwrap();
 
     // Visible files
-    fs::write(dir.path().join("alpha.csv"), "id,code,note\n1,US,Region: US\n2,AUSTRALIA,foo\n").unwrap();
+    fs::write(
+        dir.path().join("alpha.csv"),
+        "id,code,note\n1,US,Region: US\n2,AUSTRALIA,foo\n",
+    )
+    .unwrap();
     fs::write(dir.path().join("beta_2025.csv"), "id,val,note\n1,-42,bar\n").unwrap();
     fs::write(dir.path().join("BROKEN.parquet"), b"not parquet").unwrap();
 
@@ -1420,9 +1524,17 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
     // Hidden file, hidden dir (.cache), and .git dir
     fs::write(dir.path().join(".hidden.csv"), "id,city\n1,oslo\n").unwrap();
     fs::create_dir_all(dir.path().join(".cache")).unwrap();
-    fs::write(dir.path().join(".cache").join("cached.csv"), "id,city\n1,vienna\n").unwrap();
+    fs::write(
+        dir.path().join(".cache").join("cached.csv"),
+        "id,city\n1,vienna\n",
+    )
+    .unwrap();
     fs::create_dir_all(dir.path().join(".git")).unwrap();
-    fs::write(dir.path().join(".git").join("ignored.csv"), "id,city\n1,gitsecret\n").unwrap();
+    fs::write(
+        dir.path().join(".git").join("ignored.csv"),
+        "id,city\n1,gitsecret\n",
+    )
+    .unwrap();
 
     // 1. Hidden files skipped by default; --hidden / -. includes .hidden.csv and .cache/cached.csv while skipping .git/
     let def_hidden = Command::new(bin)
@@ -1441,7 +1553,10 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
     let hidden_out = String::from_utf8(with_hidden.stdout).unwrap();
     assert!(hidden_out.contains(".hidden.csv"), "{hidden_out}");
     assert!(hidden_out.contains("cached.csv"), "{hidden_out}");
-    assert!(!hidden_out.contains("ignored.csv"), ".git/ should be skipped: {hidden_out}");
+    assert!(
+        !hidden_out.contains("ignored.csv"),
+        ".git/ should be skipped: {hidden_out}"
+    );
 
     // 2. -d / --max-depth / --maxdepth 1 skips nested/deep/deep.csv
     for args in [
@@ -1454,7 +1569,11 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
             .arg(dir.path())
             .output()
             .unwrap();
-        assert_eq!(shallow.status.code(), Some(1), "expected exit 1 for {args:?}");
+        assert_eq!(
+            shallow.status.code(),
+            Some(1),
+            "expected exit 1 for {args:?}"
+        );
     }
 
     let deep_ok = Command::new(bin)
@@ -1481,7 +1600,11 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
         .output()
         .unwrap();
     assert!(iglob_out.status.success());
-    assert!(String::from_utf8(iglob_out.stdout).unwrap().contains("alpha.csv"));
+    assert!(
+        String::from_utf8(iglob_out.stdout)
+            .unwrap()
+            .contains("alpha.csv")
+    );
 
     let bad_glob = Command::new(bin)
         .args(["-g", "[unclosed", "foo"])
@@ -1535,7 +1658,15 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
 
     // 6. -e / --regexp (repeatable OR + leading-dash pattern with positional path)
     let multi_e = Command::new(bin)
-        .args(["-l", "--all-types", "-e", "foo", "-e", "-42", dir.path().to_str().unwrap()])
+        .args([
+            "-l",
+            "--all-types",
+            "-e",
+            "foo",
+            "-e",
+            "-42",
+            dir.path().to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(multi_e.status.success());
@@ -1545,7 +1676,13 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
 
     // 7. -w / --word-regexp matches word boundaries only
     let word_out = Command::new(bin)
-        .args(["--json", "--values-only", "-w", "US", dir.path().join("alpha.csv").to_str().unwrap()])
+        .args([
+            "--json",
+            "--values-only",
+            "-w",
+            "US",
+            dir.path().join("alpha.csv").to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(word_out.status.success());
@@ -1580,33 +1717,66 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
     assert!(!with_warn.stderr.is_empty());
 
     let no_msg = Command::new(bin)
-        .args(["-l", "--no-messages", "Region", dir.path().to_str().unwrap()])
+        .args([
+            "-l",
+            "--no-messages",
+            "Region",
+            dir.path().to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(no_msg.status.success());
-    assert!(no_msg.stderr.is_empty(), "expected empty stderr: {}", String::from_utf8_lossy(&no_msg.stderr));
+    assert!(
+        no_msg.stderr.is_empty(),
+        "expected empty stderr: {}",
+        String::from_utf8_lossy(&no_msg.stderr)
+    );
 
     // 10. --sort path produces deterministic sorted file order across search, --catalog, --head
     let sort_search = Command::new(bin)
-        .args(["-l", "--sort", "path", "--no-messages", "id", dir.path().to_str().unwrap()])
+        .args([
+            "-l",
+            "--sort",
+            "path",
+            "--no-messages",
+            "id",
+            dir.path().to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(sort_search.status.success());
-    let sorted_lines: Vec<&str> = std::str::from_utf8(&sort_search.stdout).unwrap().lines().collect();
+    let sorted_lines: Vec<&str> = std::str::from_utf8(&sort_search.stdout)
+        .unwrap()
+        .lines()
+        .collect();
     let mut expected_sorted = sorted_lines.clone();
     expected_sorted.sort_unstable();
     assert_eq!(sorted_lines, expected_sorted);
 
     for flag in ["--catalog", "--head"] {
         let out = Command::new(bin)
-            .args([flag, "--json", "--sort", "path", "--no-messages", "-g", "*.csv", dir.path().to_str().unwrap()])
+            .args([
+                flag,
+                "--json",
+                "--sort",
+                "path",
+                "--no-messages",
+                "-g",
+                "*.csv",
+                dir.path().to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert!(out.status.success(), "{flag} failed");
         let paths: Vec<String> = String::from_utf8(out.stdout)
             .unwrap()
             .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap()["path"].as_str().unwrap().to_owned())
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["path"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
         let mut sorted = paths.clone();
         sorted.sort();
@@ -1616,10 +1786,10 @@ fn cli_ripgrep_aligned_flags_and_nonexistent_paths() {
 
 #[test]
 fn early_cancel_summary_matches_delivered_events_single_and_multi_thread() {
+    use dripgrep::search_paths_cancellable;
     use std::ops::ControlFlow;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use dripgrep::search_paths_cancellable;
 
     let dir = tempdir().unwrap();
     for i in 0..4 {
@@ -1664,4 +1834,3 @@ fn early_cancel_summary_matches_delivered_events_single_and_multi_thread() {
         );
     }
 }
-

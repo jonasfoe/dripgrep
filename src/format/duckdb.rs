@@ -159,9 +159,8 @@ fn matches_duckdb_value(
         ValueRef::UHugeInt(v) => u64::try_from(v)
             .ok()
             .and_then(|uv| matches_u64_pred(pred, uv)),
-        ValueRef::Float(f) => (f.is_finite()
-            && pred.value_f64().is_some_and(|t| f == (t as f32)))
-        .then(|| f.to_string()),
+        ValueRef::Float(f) => (f.is_finite() && pred.value_f64().is_some_and(|t| f == (t as f32)))
+            .then(|| f.to_string()),
         ValueRef::Double(f) => {
             (f.is_finite() && pred.value_f64().is_some_and(|t| t == f)).then(|| f.to_string())
         }
@@ -309,8 +308,7 @@ pub(crate) fn search_duckdb_file(
     let max_depth = opts.effective_max_field_depth();
     let mut depth_truncated = false;
 
-    let Some(conn) =
-        open_duckdb_connection(disk_path, logical_path, archive_path, opts, cancel)?
+    let Some(conn) = open_duckdb_connection(disk_path, logical_path, archive_path, opts, cancel)?
     else {
         return Ok(FileStats::default());
     };
@@ -361,7 +359,11 @@ pub(crate) fn search_duckdb_file(
                 let schema_name = row.get::<_, String>(0)?;
                 let table_name = row.get::<_, String>(1)?;
                 let est = row.get::<_, Option<i64>>(2)?;
-                Ok((schema_name, table_name, est.and_then(|v| u64::try_from(v).ok())))
+                Ok((
+                    schema_name,
+                    table_name,
+                    est.and_then(|v| u64::try_from(v).ok()),
+                ))
             })?;
             let mut map = HashMap::new();
             for entry in mapped.flatten() {
@@ -436,7 +438,9 @@ pub(crate) fn search_duckdb_file(
 
         let nested_candidates: Vec<&str> = cols
             .iter()
-            .filter(|c| is_duckdb_nested_type(&c.data_type) && col_filter.may_match_container(&c.name))
+            .filter(|c| {
+                is_duckdb_nested_type(&c.data_type) && col_filter.may_match_container(&c.name)
+            })
             .map(|c| c.name.as_str())
             .collect();
         let arrow_nested = probe_duckdb_arrow_schema(&conn, &qualified_table, &nested_candidates);
@@ -614,9 +618,7 @@ fn search_duckdb_table_pattern(
                     None
                 };
                 col_slots.push((col.name.as_str(), val_slot, typeof_slot));
-            } else if is_duckdb_text_type(&col.data_type)
-                || is_duckdb_blob_type(&col.data_type)
-            {
+            } else if is_duckdb_text_type(&col.data_type) || is_duckdb_blob_type(&col.data_type) {
                 select_exprs.push(quoted);
                 col_slots.push((col.name.as_str(), val_slot, None));
             } else {
@@ -1119,8 +1121,8 @@ fn search_duckdb_sql_where(
                 for &col_idx in pred_cols {
                     let pos = idx_to_pos[&col_idx];
                     if let Some(val) =
-                    matches_duckdb_value(pred, row.get_ref(pos)?, opts.binary_as_utf8)
-                {
+                        matches_duckdb_value(pred, row.get_ref(pos)?, opts.binary_as_utf8)
+                    {
                         this_pred_hit = true;
                         row_hits.push((col_idx, val));
                     }
@@ -1216,7 +1218,11 @@ pub(crate) fn head_duckdb_file(
                 let schema_name = row.get::<_, String>(0)?;
                 let table_name = row.get::<_, String>(1)?;
                 let est = row.get::<_, Option<i64>>(2)?;
-                Ok((schema_name, table_name, est.and_then(|v| u64::try_from(v).ok())))
+                Ok((
+                    schema_name,
+                    table_name,
+                    est.and_then(|v| u64::try_from(v).ok()),
+                ))
             })?;
             let mut map = HashMap::new();
             for entry in mapped.flatten() {

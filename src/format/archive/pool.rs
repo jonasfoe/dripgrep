@@ -8,9 +8,9 @@ use tar::{Archive as TarArchive, EntryType};
 use zip::ZipArchive;
 
 use crate::error::DripError;
+use crate::format::FileSearchOptions;
 use crate::format::container::{ByteRange, normalize_archive_member};
 use crate::format::parquet::{ParquetPlan, prepare_parquet_source};
-use crate::format::FileSearchOptions;
 use crate::matcher::SearchQuery;
 use crate::model::{ArchiveKind, Format, SearchEvent, WarningCode};
 use crate::scheduler::EngineBudget;
@@ -168,7 +168,9 @@ pub(crate) fn index_random_access_archive(
                     immediate_events.push(make_archive_warning(
                         path,
                         Vec::new(),
-                        DripError::Io(err).warning_code().or(Some(WarningCode::Corrupt)),
+                        DripError::Io(err)
+                            .warning_code()
+                            .or(Some(WarningCode::Corrupt)),
                         msg,
                     ));
                     return IndexArchiveResult {
@@ -205,7 +207,8 @@ pub(crate) fn index_random_access_archive(
                     return None;
                 }
                 let raw_name = entry.name().ok()?;
-                (normalize_archive_member(&raw_name).as_deref() == Some(want.as_str())).then_some(idx)
+                (normalize_archive_member(&raw_name).as_deref() == Some(want.as_str()))
+                    .then_some(idx)
             });
             let indices: Vec<usize> = match fast_hit {
                 Some(idx) => vec![idx],
@@ -274,9 +277,12 @@ pub(crate) fn index_random_access_archive(
                         }
                         continue;
                     }
-                    if !encrypted && is_stored
-                        && let Some(offset) =
-                            archive.by_index_raw(i).ok().and_then(|raw| raw.data_start())
+                    if !encrypted
+                        && is_stored
+                        && let Some(offset) = archive
+                            .by_index_raw(i)
+                            .ok()
+                            .and_then(|raw| raw.data_start())
                     {
                         tasks.push(ArchiveTask::ZeroCopyNestedArchive {
                             child_path,
@@ -333,8 +339,7 @@ pub(crate) fn index_random_access_archive(
                                 emit: &mut |ev| immediate_events.push(ev),
                             },
                         };
-                        let _ =
-                            ctx.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored);
+                        let _ = ctx.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored);
                         if target_split.is_some() {
                             break;
                         }
@@ -373,9 +378,12 @@ pub(crate) fn index_random_access_archive(
                     continue;
                 }
 
-                if !encrypted && is_stored
-                    && let Some(offset) =
-                        archive.by_index_raw(i).ok().and_then(|raw| raw.data_start())
+                if !encrypted
+                    && is_stored
+                    && let Some(offset) = archive
+                        .by_index_raw(i)
+                        .ok()
+                        .and_then(|raw| raw.data_start())
                 {
                     tasks.push(ArchiveTask::ZeroCopyData {
                         child_path,
@@ -428,7 +436,10 @@ pub(crate) fn index_random_access_archive(
                 ));
             }
 
-            if tasks.iter().any(|t| matches!(t, ArchiveTask::ZipEntry { .. })) {
+            if tasks
+                .iter()
+                .any(|t| matches!(t, ArchiveTask::ZipEntry { .. }))
+            {
                 initial_zip_handle = Some(archive);
             }
         }
@@ -440,7 +451,9 @@ pub(crate) fn index_random_access_archive(
                     immediate_events.push(make_archive_warning(
                         path,
                         Vec::new(),
-                        DripError::Io(err).warning_code().or(Some(WarningCode::Corrupt)),
+                        DripError::Io(err)
+                            .warning_code()
+                            .or(Some(WarningCode::Corrupt)),
                         msg,
                     ));
                     return IndexArchiveResult {
@@ -906,11 +919,7 @@ pub(crate) fn execute_archive_task(
                                 && !cancel.load(Ordering::Relaxed)
                             {
                                 let code = err.warning_code().or(Some(WarningCode::Corrupt));
-                                ctx.emit_warning(
-                                    child_path.clone(),
-                                    code,
-                                    err.to_string(),
-                                );
+                                ctx.emit_warning(child_path.clone(), code, err.to_string());
                             }
                         }
                         Err(err) => {
@@ -941,4 +950,3 @@ pub(crate) fn execute_archive_task(
         }
     }
 }
-

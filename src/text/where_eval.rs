@@ -167,10 +167,7 @@ impl WherePlan {
         depth: usize,
         depth_truncated: &mut bool,
     ) -> Option<Self> {
-        let full_path = format_full_column_path(
-            top_column,
-            (!prefix.is_empty()).then_some(prefix),
-        );
+        let full_path = format_full_column_path(top_column, (!prefix.is_empty()).then_some(prefix));
         if inherited
             && pred.matches_column(&full_path)
             && pred.is_compatible_scalar_type_with_binary(dt, scan.binary_as_utf8)
@@ -931,91 +928,141 @@ fn scan_where_scalar_array(
             _ => {}
         },
         DataType::Int8 => {
-            let Some(target) = pred.value_i64().and_then(|v| i8::try_from(v).ok()) else { return; };
+            let Some(target) = pred.value_i64().and_then(|v| i8::try_from(v).ok()) else {
+                return;
+            };
             let arr = array.as_primitive::<Int8Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::Int16 => {
-            let Some(target) = pred.value_i64().and_then(|v| i16::try_from(v).ok()) else { return; };
+            let Some(target) = pred.value_i64().and_then(|v| i16::try_from(v).ok()) else {
+                return;
+            };
             let arr = array.as_primitive::<Int16Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::Int32 => {
-            let Some(target) = pred.value_i64().and_then(|v| i32::try_from(v).ok()) else { return; };
+            let Some(target) = pred.value_i64().and_then(|v| i32::try_from(v).ok()) else {
+                return;
+            };
             let arr = array.as_primitive::<Int32Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::Int64 => {
-            let Some(target) = pred.value_i64() else { return; };
+            let Some(target) = pred.value_i64() else {
+                return;
+            };
             let arr = array.as_primitive::<Int64Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::UInt8 => {
-            let Some(target) = pred.value_u64().and_then(|v| u8::try_from(v).ok()) else { return; };
+            let Some(target) = pred.value_u64().and_then(|v| u8::try_from(v).ok()) else {
+                return;
+            };
             let arr = array.as_primitive::<UInt8Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::UInt16 => {
-            let Some(target) = pred.value_u64().and_then(|v| u16::try_from(v).ok()) else { return; };
+            let Some(target) = pred.value_u64().and_then(|v| u16::try_from(v).ok()) else {
+                return;
+            };
             let arr = array.as_primitive::<UInt16Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::UInt32 => {
-            let Some(target) = pred.value_u64().and_then(|v| u32::try_from(v).ok()) else { return; };
+            let Some(target) = pred.value_u64().and_then(|v| u32::try_from(v).ok()) else {
+                return;
+            };
             let arr = array.as_primitive::<UInt32Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::UInt64 => {
-            let Some(target) = pred.value_u64() else { return; };
+            let Some(target) = pred.value_u64() else {
+                return;
+            };
             let arr = array.as_primitive::<UInt64Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
         }
         DataType::Float32 => {
-            let Some(target) = pred.value_f64().map(|v| v as f32) else { return; };
+            let Some(target) = pred.value_f64().map(|v| v as f32) else {
+                return;
+            };
             let arr = array.as_primitive::<Float32Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), arr.value(i).to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), arr.value(i).to_string())
+                {
                     break;
                 }
             }
         }
         DataType::Float64 => {
-            let Some(target) = pred.value_f64() else { return; };
+            let Some(target) = pred.value_f64() else {
+                return;
+            };
             let arr = array.as_primitive::<Float64Type>();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), arr.value(i).to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), arr.value(i).to_string())
+                {
                     break;
                 }
             }
@@ -1043,10 +1090,15 @@ fn scan_where_scalar_array(
             }
         }
         DataType::Boolean => {
-            let Some(target) = pred.value_bool() else { return; };
+            let Some(target) = pred.value_bool() else {
+                return;
+            };
             let arr = array.as_boolean();
             for i in 0..arr.len() {
-                if arr.is_valid(i) && arr.value(i) == target && !on_hit(i, owned_fp.clone(), target.to_string()) {
+                if arr.is_valid(i)
+                    && arr.value(i) == target
+                    && !on_hit(i, owned_fp.clone(), target.to_string())
+                {
                     break;
                 }
             }
@@ -1070,19 +1122,31 @@ fn scan_where_dict<K>(
         DataType::Utf8 => {
             let arr = values.as_string::<i32>();
             (0..arr.len())
-                .map(|i| arr.is_valid(i).then(|| arr.value(i)).filter(|s| pred.matches_str(s)))
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| arr.value(i))
+                        .filter(|s| pred.matches_str(s))
+                })
                 .collect()
         }
         DataType::LargeUtf8 => {
             let arr = values.as_string::<i64>();
             (0..arr.len())
-                .map(|i| arr.is_valid(i).then(|| arr.value(i)).filter(|s| pred.matches_str(s)))
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| arr.value(i))
+                        .filter(|s| pred.matches_str(s))
+                })
                 .collect()
         }
         DataType::Utf8View => {
             let arr = values.as_string_view();
             (0..arr.len())
-                .map(|i| arr.is_valid(i).then(|| arr.value(i)).filter(|s| pred.matches_str(s)))
+                .map(|i| {
+                    arr.is_valid(i)
+                        .then(|| arr.value(i))
+                        .filter(|s| pred.matches_str(s))
+                })
                 .collect()
         }
         DataType::Binary if binary_as_utf8 => {

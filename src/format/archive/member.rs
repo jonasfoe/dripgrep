@@ -86,9 +86,7 @@ impl<'a> ArchiveContext<'a> {
         let mut ran_ok = true;
         let mut fatal_err: Option<DripError> = None;
 
-        if allow_meta
-            && let crate::matcher::SearchQuery::Pattern(matcher) = *query
-        {
+        if allow_meta && let crate::matcher::SearchQuery::Pattern(matcher) = *query {
             match serde_json::from_slice::<Value>(&buf) {
                 Ok(val) => {
                     let mut pairs = Vec::new();
@@ -364,14 +362,11 @@ impl<'a> ArchiveContext<'a> {
             } => {
                 let mut inner_events = Vec::new();
                 let result = match fmt {
-                    Format::Sqlite => search_sqlite_file(
-                        &tf,
-                        outer_path,
-                        query,
-                        file_opts,
-                        cancel,
-                        &mut |ev| inner_events.push(ev),
-                    ),
+                    Format::Sqlite => {
+                        search_sqlite_file(&tf, outer_path, query, file_opts, cancel, &mut |ev| {
+                            inner_events.push(ev)
+                        })
+                    }
                     Format::DuckDb => {
                         #[cfg(feature = "duckdb")]
                         {
@@ -458,11 +453,8 @@ impl<'a> ArchiveContext<'a> {
                 }
             };
             // Bound inflated plaintext bytes as well as raw compressed entry bytes.
-            let bounded_decompressed = BoundedReader::new(
-                decompressed,
-                self.archive_opts.max_member_size,
-                self.cancel,
-            );
+            let bounded_decompressed =
+                BoundedReader::new(decompressed, self.archive_opts.max_member_size, self.cancel);
             Box::new(BufReader::with_capacity(64 * 1024, bounded_decompressed))
         } else {
             Box::new(BufReader::with_capacity(64 * 1024, reader))
@@ -478,10 +470,17 @@ impl<'a> ArchiveContext<'a> {
                 emit,
             } => {
                 let mut inner_events = Vec::new();
-                let res =
-                    dispatch_text_search(fmt, outer_path, bufread, query, file_opts, cancel, &mut |ev| {
+                let res = dispatch_text_search(
+                    fmt,
+                    outer_path,
+                    bufread,
+                    query,
+                    file_opts,
+                    cancel,
+                    &mut |ev| {
                         inner_events.push(ev);
-                    });
+                    },
+                );
                 if !cancel.load(Ordering::Relaxed) {
                     emit_member_result(
                         outer_path,
@@ -688,7 +687,8 @@ impl<'a> ArchiveContext<'a> {
                 }
             }
             ArchiveMode::Head { head_opts, emit } => {
-                let res = head_hdf5_bounded_member(reader, head_opts, max_size, spill_budget, cancel);
+                let res =
+                    head_hdf5_bounded_member(reader, head_opts, max_size, spill_budget, cancel);
                 if !cancel.load(Ordering::Relaxed) {
                     emit_head_member_result(
                         outer_path,
@@ -714,8 +714,12 @@ fn dispatch_text_search<R: BufRead>(
     sink: &mut dyn FnMut(crate::model::SearchEvent),
 ) -> Result<FileStats, DripError> {
     match fmt {
-        Format::Csv => search_delimited_reader(outer_path, bufread, b',', query, file_opts, cancel, sink),
-        Format::Tsv => search_delimited_reader(outer_path, bufread, b'\t', query, file_opts, cancel, sink),
+        Format::Csv => {
+            search_delimited_reader(outer_path, bufread, b',', query, file_opts, cancel, sink)
+        }
+        Format::Tsv => {
+            search_delimited_reader(outer_path, bufread, b'\t', query, file_opts, cancel, sink)
+        }
         Format::Jsonl => search_jsonl_reader(outer_path, bufread, query, file_opts, cancel, sink),
         Format::Json => search_json_reader(outer_path, bufread, query, file_opts, cancel, sink),
         _ => unreachable!(),

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
-use msoffice_crypto::{Error as OfficeCryptoError, IntegrityPolicy, decrypt_ooxml_to, is_cfb_office_from};
+use msoffice_crypto::{
+    Error as OfficeCryptoError, IntegrityPolicy, decrypt_ooxml_to, is_cfb_office_from,
+};
 
 use crate::credentials::CredentialTarget;
 use crate::error::DripError;
@@ -115,9 +117,10 @@ fn open_xlsx_workbook<R: Read + Seek>(
         decrypted.clear();
         match decrypt_ooxml_to(&mut reader, &mut decrypted, pw, IntegrityPolicy::default()) {
             Ok(_) => {
-                let workbook =
-                    open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(std::mem::take(&mut decrypted)))
-                        .map_err(|e| DripError::Xlsx(e.to_string()))?;
+                let workbook = open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(std::mem::take(
+                    &mut decrypted,
+                )))
+                .map_err(|e| DripError::Xlsx(e.to_string()))?;
                 return Ok(Some(OpenedXlsx::Decrypted(workbook)));
             }
             Err(OfficeCryptoError::WrongPassword) => continue,
@@ -169,12 +172,26 @@ pub(crate) fn search_xlsx_reader<R: Read + Seek>(
         return Ok(FileStats::default());
     };
     match &mut opened {
-        OpenedXlsx::Plain(wb) => {
-            search_xlsx_workbook(path, archive_path, wb, query, &col_filter, opts, cancel, sink)
-        }
-        OpenedXlsx::Decrypted(wb) => {
-            search_xlsx_workbook(path, archive_path, wb, query, &col_filter, opts, cancel, sink)
-        }
+        OpenedXlsx::Plain(wb) => search_xlsx_workbook(
+            path,
+            archive_path,
+            wb,
+            query,
+            &col_filter,
+            opts,
+            cancel,
+            sink,
+        ),
+        OpenedXlsx::Decrypted(wb) => search_xlsx_workbook(
+            path,
+            archive_path,
+            wb,
+            query,
+            &col_filter,
+            opts,
+            cancel,
+            sink,
+        ),
     }
 }
 
@@ -314,7 +331,9 @@ fn search_xlsx_workbook<RS: Read + Seek>(
     crate::format::emit_table_matches(
         path,
         archive_path,
-        sheet_names.iter().map(|s| std::borrow::Cow::Borrowed(s.as_str())),
+        sheet_names
+            .iter()
+            .map(|s| std::borrow::Cow::Borrowed(s.as_str())),
         "sheet",
         query,
         col_filter,

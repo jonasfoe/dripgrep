@@ -135,7 +135,9 @@ pub(crate) fn search_sqlite_file(
     crate::format::emit_table_matches(
         logical_path,
         &[],
-        tables.iter().map(|t| std::borrow::Cow::Borrowed(t.as_str())),
+        tables
+            .iter()
+            .map(|t| std::borrow::Cow::Borrowed(t.as_str())),
         "table",
         query,
         &col_filter,
@@ -214,7 +216,10 @@ pub(crate) fn search_sqlite_file(
     Ok(stats)
 }
 
-fn open_sqlite_conn(disk_path: &Path, immutable_uri: Option<&str>) -> Result<Connection, DripError> {
+fn open_sqlite_conn(
+    disk_path: &Path,
+    immutable_uri: Option<&str>,
+) -> Result<Connection, DripError> {
     let conn = if let Some(uri) = immutable_uri {
         Connection::open_with_flags(
             uri,
@@ -527,7 +532,9 @@ fn search_sqlite_table_where(
                     break;
                 }
                 let pos = idx_to_pos[&col_idx];
-                if let Some(val) = matches_sqlite_value(pred, row.get_ref(pos)?, opts.binary_as_utf8) {
+                if let Some(val) =
+                    matches_sqlite_value(pred, row.get_ref(pos)?, opts.binary_as_utf8)
+                {
                     stats.value_matches += 1;
                     let len = val.len();
                     sink(SearchEvent::Match {
@@ -551,7 +558,9 @@ fn search_sqlite_table_where(
                 let mut this_pred_hit = false;
                 for &col_idx in pred_cols {
                     let pos = idx_to_pos[&col_idx];
-                    if let Some(val) = matches_sqlite_value(pred, row.get_ref(pos)?, opts.binary_as_utf8) {
+                    if let Some(val) =
+                        matches_sqlite_value(pred, row.get_ref(pos)?, opts.binary_as_utf8)
+                    {
                         this_pred_hit = true;
                         row_hits.push((col_idx, val));
                     }

@@ -138,7 +138,11 @@ pub fn run_mcp_server_with_options<R: BufRead, W: Write>(
 
         let responses = match serde_json::from_str::<Value>(trimmed) {
             Ok(msg) => session.handle_message(&msg),
-            Err(err) => vec![json_error(Value::Null, -32700, format!("Parse error: {err}"))],
+            Err(err) => vec![json_error(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            )],
         };
 
         for resp in responses {
@@ -479,14 +483,12 @@ pub(super) fn json_error(id: Value, code: i64, message: impl Into<String>) -> Va
     })
 }
 
-
 pub(super) fn tool_error(message: impl Into<String>) -> Value {
     json!({
         "content": [{ "type": "text", "text": message.into() }],
         "isError": true,
     })
 }
-
 
 enum PathResolveError {
     OutsideRoot,
@@ -757,7 +759,6 @@ pub(super) fn relativize_path(roots: &[PathBuf], path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::file_uri_to_path_for;
@@ -806,5 +807,4 @@ mod tests {
         assert!(file_uri_to_path_for("file:///bad%ZZencoding", false).is_err());
         assert!(file_uri_to_path_for("file://", false).is_err());
     }
-
 }

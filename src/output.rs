@@ -150,7 +150,13 @@ impl<W: Write, E: Write> Printer<W, E> {
         }
     }
 
-    fn write_warning(&mut self, path: &Path, archive_path: &[String], message: &str, event: &SearchEvent) -> io::Result<()> {
+    fn write_warning(
+        &mut self,
+        path: &Path,
+        archive_path: &[String],
+        message: &str,
+        event: &SearchEvent,
+    ) -> io::Result<()> {
         match self.format {
             OutputFormat::Json => {
                 serde_json::to_writer(&mut self.out, event).map_err(io::Error::other)?;
@@ -333,12 +339,15 @@ impl<W: Write, E: Write> Printer<W, E> {
                     }
                     match kind {
                         MatchKind::Table {
-                            object_type,
-                            spans,
-                            ..
+                            object_type, spans, ..
                         } => {
                             let tbl = table.as_deref().unwrap_or("");
-                            write_styled(&mut self.out, &format!("[{object_type}]"), ANSI_TAG, color)?;
+                            write_styled(
+                                &mut self.out,
+                                &format!("[{object_type}]"),
+                                ANSI_TAG,
+                                color,
+                            )?;
                             self.out.write_all(b" ")?;
                             write_highlighted(&mut self.out, tbl, spans, color)?;
                             writeln!(self.out)
@@ -397,12 +406,15 @@ impl<W: Write, E: Write> Printer<W, E> {
                     }
                     match kind {
                         MatchKind::Table {
-                            object_type,
-                            spans,
-                            ..
+                            object_type, spans, ..
                         } => {
                             let tbl = table.as_deref().unwrap_or("");
-                            write_styled(&mut self.out, &format!("[{object_type}]"), ANSI_TAG, color)?;
+                            write_styled(
+                                &mut self.out,
+                                &format!("[{object_type}]"),
+                                ANSI_TAG,
+                                color,
+                            )?;
                             self.out.write_all(b":")?;
                             write_highlighted(&mut self.out, tbl, spans, color)?;
                             writeln!(self.out)
@@ -490,7 +502,12 @@ pub(crate) fn single_line(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub(crate) fn write_styled<W: Write>(out: &mut W, text: &str, style: &str, color: bool) -> io::Result<()> {
+pub(crate) fn write_styled<W: Write>(
+    out: &mut W,
+    text: &str,
+    style: &str,
+    color: bool,
+) -> io::Result<()> {
     if color {
         out.write_all(style.as_bytes())?;
         out.write_all(text.as_bytes())?;
@@ -508,7 +525,11 @@ fn write_styled_u64<W: Write>(out: &mut W, num: u64, style: &str, color: bool) -
     }
 }
 
-pub(crate) fn write_type_parens<W: Write>(out: &mut W, data_type: &str, color: bool) -> io::Result<()> {
+pub(crate) fn write_type_parens<W: Write>(
+    out: &mut W,
+    data_type: &str,
+    color: bool,
+) -> io::Result<()> {
     if color {
         write!(out, "{ANSI_TYPE}({data_type}){ANSI_RESET}")
     } else {
@@ -662,18 +683,15 @@ pub(crate) fn write_stats_human<E: Write>(
                 format_with_commas(report.discovery.skipped_opt_in_json)
             ));
         }
-        let compressed =
-            report.discovery.skipped_compressed_archives + report.discovery.skipped_compressed_members;
+        let compressed = report.discovery.skipped_compressed_archives
+            + report.discovery.skipped_compressed_members;
         if compressed > 0 {
             let word = if compressed == 1 {
                 "compressed archive"
             } else {
                 "compressed archives"
             };
-            parts.push(format!(
-                "{} {word} (-z)",
-                format_with_commas(compressed)
-            ));
+            parts.push(format!("{} {word} (-z)", format_with_commas(compressed)));
         }
         if report.discovery.skipped_by_filter > 0 {
             parts.push(format!(
@@ -829,8 +847,14 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines[0]["archive_path"], serde_json::json!(["analytics/app.sqlite"]));
-        assert_eq!(lines[1]["archive_path"], serde_json::json!(["analytics/app.sqlite"]));
+        assert_eq!(
+            lines[0]["archive_path"],
+            serde_json::json!(["analytics/app.sqlite"])
+        );
+        assert_eq!(
+            lines[1]["archive_path"],
+            serde_json::json!(["analytics/app.sqlite"])
+        );
         assert_eq!(lines[2]["code"], "depth_truncated");
         assert_eq!(lines[3]["code"], "encrypted");
     }
@@ -900,8 +924,8 @@ mod tests {
         let mut out_head = Vec::new();
         let mut err_head = Vec::new();
         {
-            let mut printer = Printer::new(OutputFormat::Human, &mut out_head, &mut err_head)
-                .with_heading(true);
+            let mut printer =
+                Printer::new(OutputFormat::Human, &mut out_head, &mut err_head).with_heading(true);
             for ev in &events {
                 printer.write_event(ev).unwrap();
             }
@@ -921,8 +945,8 @@ mod tests {
         let mut out_flat = Vec::new();
         let mut err_flat = Vec::new();
         {
-            let mut printer = Printer::new(OutputFormat::Human, &mut out_flat, &mut err_flat)
-                .with_heading(false);
+            let mut printer =
+                Printer::new(OutputFormat::Human, &mut out_flat, &mut err_flat).with_heading(false);
             for ev in &events {
                 printer.write_event(ev).unwrap();
             }
@@ -1025,8 +1049,8 @@ mod tests {
         let mut json_out = Vec::new();
         let mut json_err = Vec::new();
         {
-            let mut printer = Printer::new(OutputFormat::Json, &mut json_out, &mut json_err)
-                .with_color(true);
+            let mut printer =
+                Printer::new(OutputFormat::Json, &mut json_out, &mut json_err).with_color(true);
             for ev in &events {
                 printer.write_event(ev).unwrap();
             }
@@ -1164,7 +1188,9 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8(l_col_out).unwrap(),
-            format!("{ANSI_PATH}a.zip!/users.parquet{ANSI_RESET}\n{ANSI_PATH}notes.csv{ANSI_RESET}\n")
+            format!(
+                "{ANSI_PATH}a.zip!/users.parquet{ANSI_RESET}\n{ANSI_PATH}notes.csv{ANSI_RESET}\n"
+            )
         );
 
         // -l json (omits empty archive_path, ignores color)
@@ -1184,7 +1210,10 @@ mod tests {
             .collect();
         assert_eq!(l_lines.len(), 3);
         assert_eq!(l_lines[0]["type"], "file");
-        assert_eq!(l_lines[0]["archive_path"], serde_json::json!(["users.parquet"]));
+        assert_eq!(
+            l_lines[0]["archive_path"],
+            serde_json::json!(["users.parquet"])
+        );
         assert_eq!(l_lines[0]["format"], "parquet");
         assert_eq!(l_lines[1]["type"], "warning");
         assert_eq!(l_lines[2]["type"], "file");

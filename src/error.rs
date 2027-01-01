@@ -135,7 +135,10 @@ impl DripError {
                 Some(WarningCode::PermissionDenied)
             }
             Self::Io(err)
-                if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
+                if matches!(
+                    err.kind(),
+                    ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
             {
                 Some(WarningCode::Corrupt)
             }

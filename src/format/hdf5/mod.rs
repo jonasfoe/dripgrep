@@ -113,7 +113,9 @@ fn search_hdf5_file(
         for df in &discovered.dataframes {
             if let Some(first_col) = df.columns.first() {
                 let first_dim = match &first_col.source {
-                    DataFrameColSource::Scalar(ds) => ds.shape().ok().and_then(|s| s.first().copied()),
+                    DataFrameColSource::Scalar(ds) => {
+                        ds.shape().ok().and_then(|s| s.first().copied())
+                    }
                     DataFrameColSource::Categorical { codes, .. } => {
                         codes.shape().ok().and_then(|s| s.first().copied())
                     }
@@ -219,7 +221,17 @@ fn search_hdf5_file(
         if limit_or_cancel(opts, &stats, cancel) {
             return Ok(stats);
         }
-        search_dataframe(path, archive_path, df, query, &col_filter, opts, &mut stats, cancel, sink)?;
+        search_dataframe(
+            path,
+            archive_path,
+            df,
+            query,
+            &col_filter,
+            opts,
+            &mut stats,
+            cancel,
+            sink,
+        )?;
     }
 
     // Pass 2c: standalone and Compound datasets.
@@ -371,7 +383,10 @@ fn search_df_col_pattern(
 ) -> Result<Option<u64>, DripError> {
     match &col.source {
         DataFrameColSource::Categorical { categories, codes } => {
-            let cat_elems = categories.shape().ok().map_or(0, |s| shape_element_count(&s));
+            let cat_elems = categories
+                .shape()
+                .ok()
+                .map_or(0, |s| shape_element_count(&s));
             let code_shape = codes.shape().ok().unwrap_or_default();
             let code_elems = shape_element_count(&code_shape);
             if cat_elems > MAX_MATRIX_ELEMENTS || code_elems > MAX_MATRIX_ELEMENTS {
@@ -514,7 +529,8 @@ fn search_dataframe_where(
     }
 
     // Projection: materialize only the referenced columns.
-    let mut loaded: HashMap<usize, Vec<ColumnCellValue>> = HashMap::with_capacity(unique_cols.len());
+    let mut loaded: HashMap<usize, Vec<ColumnCellValue>> =
+        HashMap::with_capacity(unique_cols.len());
     let mut max_rows = 0usize;
     for &col_idx in &unique_cols {
         if cancel.load(Ordering::Relaxed) {
@@ -522,9 +538,14 @@ fn search_dataframe_where(
         }
         let col = &df.columns[col_idx];
         let elems = match &col.source {
-            DataFrameColSource::Scalar(ds) => ds.shape().ok().map_or(0, |s| shape_element_count(&s)),
+            DataFrameColSource::Scalar(ds) => {
+                ds.shape().ok().map_or(0, |s| shape_element_count(&s))
+            }
             DataFrameColSource::Categorical { categories, codes } => {
-                let c1 = categories.shape().ok().map_or(0, |s| shape_element_count(&s));
+                let c1 = categories
+                    .shape()
+                    .ok()
+                    .map_or(0, |s| shape_element_count(&s));
                 let c2 = codes.shape().ok().map_or(0, |s| shape_element_count(&s));
                 c1.max(c2)
             }
@@ -635,7 +656,8 @@ fn search_standalone_dataset(
                 }
             }
 
-            if opts.scope.metadata && col_filter.is_empty() && !limit_or_cancel(opts, stats, cancel) {
+            if opts.scope.metadata && col_filter.is_empty() && !limit_or_cancel(opts, stats, cancel)
+            {
                 emit_metadata_entries(
                     path,
                     archive_path,
@@ -781,7 +803,8 @@ fn search_compound_dataset(
                 }
             }
 
-            if opts.scope.metadata && col_filter.is_empty() && !limit_or_cancel(opts, stats, cancel) {
+            if opts.scope.metadata && col_filter.is_empty() && !limit_or_cancel(opts, stats, cancel)
+            {
                 emit_metadata_entries(
                     path,
                     archive_path,

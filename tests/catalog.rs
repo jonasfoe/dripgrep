@@ -268,7 +268,11 @@ fn catalog_cli_modes_and_exit_codes() {
         .map(|l| serde_json::from_str(l).expect("valid ndjson"))
         .collect();
     assert!(!lines.is_empty());
-    assert!(lines.iter().all(|v| v["type"] == "catalog" || v["type"] == "warning"));
+    assert!(
+        lines
+            .iter()
+            .all(|v| v["type"] == "catalog" || v["type"] == "warning")
+    );
     let pq_json = lines
         .iter()
         .find(|v| {

@@ -35,10 +35,7 @@ pub(super) struct DataFrameColumn {
 
 pub(super) enum DataFrameColSource {
     Scalar(Dataset),
-    Categorical {
-        categories: Dataset,
-        codes: Dataset,
-    },
+    Categorical { categories: Dataset, codes: Dataset },
 }
 
 pub(super) struct Hdf5Standalone {
@@ -75,7 +72,9 @@ pub(super) fn discover_group(
 
     let mut child_groups = group.groups().map_err(|e| DripError::Hdf5(e.to_string()))?;
     child_groups.sort();
-    let mut child_datasets = group.datasets().map_err(|e| DripError::Hdf5(e.to_string()))?;
+    let mut child_datasets = group
+        .datasets()
+        .map_err(|e| DripError::Hdf5(e.to_string()))?;
     child_datasets.sort();
 
     if let Some(ref df_table) = table_name
@@ -121,10 +120,9 @@ pub(super) fn discover_group(
     }
 
     if depth >= MAX_HDF5_DEPTH {
-        if child_groups
-            .iter()
-            .any(|sub_name| normalize_container_table(&join_hdf5_path(raw_path, sub_name)).is_some())
-        {
+        if child_groups.iter().any(|sub_name| {
+            normalize_container_table(&join_hdf5_path(raw_path, sub_name)).is_some()
+        }) {
             out.depth_truncated = true;
         }
         return Ok(());
@@ -287,14 +285,20 @@ fn push_standalone_dataset(
     let (shape, dtype) = match cached_meta {
         Some(v) => v,
         None => (
-            dataset.shape().map_err(|e| DripError::Hdf5(e.to_string()))?,
-            dataset.dtype().map_err(|e| DripError::Hdf5(e.to_string()))?,
+            dataset
+                .shape()
+                .map_err(|e| DripError::Hdf5(e.to_string()))?,
+            dataset
+                .dtype()
+                .map_err(|e| DripError::Hdf5(e.to_string()))?,
         ),
     };
     let datatype = dataset
         .datatype()
         .map_err(|e| DripError::Hdf5(e.to_string()))?;
-    let attrs = dataset.attrs().map_err(|e| DripError::Hdf5(e.to_string()))?;
+    let attrs = dataset
+        .attrs()
+        .map_err(|e| DripError::Hdf5(e.to_string()))?;
     out.dataset_tables.push(table.clone());
     out.standalones.push(Hdf5Standalone {
         table,
@@ -360,8 +364,7 @@ fn is_categorical_group(attrs: &HashMap<String, AttrValue>, datasets: &[String])
         .and_then(|v| v.as_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("categorical"))
     {
-        return datasets.iter().any(|d| d == "categories")
-            && datasets.iter().any(|d| d == "codes");
+        return datasets.iter().any(|d| d == "categories") && datasets.iter().any(|d| d == "codes");
     }
     datasets.iter().any(|d| d == "categories") && datasets.iter().any(|d| d == "codes")
 }
@@ -450,4 +453,3 @@ fn format_slice_display<T: ToString>(items: &[T]) -> String {
     let parts: Vec<String> = items.iter().map(ToString::to_string).collect();
     format!("[{}]", parts.join(", "))
 }
-

@@ -26,8 +26,10 @@ pub(super) enum StandaloneData {
     Floats(Vec<f64>),
 }
 
-
-pub(super) fn read_standalone_cells(ds: &Dataset, dtype: &DType) -> Result<Vec<ColumnCellValue>, DripError> {
+pub(super) fn read_standalone_cells(
+    ds: &Dataset,
+    dtype: &DType,
+) -> Result<Vec<ColumnCellValue>, DripError> {
     match read_typed_data(ds, dtype, true)? {
         StandaloneData::Strings(vals) => Ok(vals
             .into_iter()
@@ -35,7 +37,9 @@ pub(super) fn read_standalone_cells(ds: &Dataset, dtype: &DType) -> Result<Vec<C
             .collect()),
         StandaloneData::Ints(vals) => Ok(vals.into_iter().map(ColumnCellValue::Int).collect()),
         StandaloneData::UInts(vals) => Ok(vals.into_iter().map(ColumnCellValue::UInt).collect()),
-        StandaloneData::Floats32(vals) => Ok(vals.into_iter().map(ColumnCellValue::Float32).collect()),
+        StandaloneData::Floats32(vals) => {
+            Ok(vals.into_iter().map(ColumnCellValue::Float32).collect())
+        }
         StandaloneData::Floats(vals) => Ok(vals.into_iter().map(ColumnCellValue::Float).collect()),
     }
 }
@@ -81,32 +85,52 @@ fn read_typed_data(
             Ok(StandaloneData::Strings(vals))
         }
         DType::I8 if include_numeric => Ok(StandaloneData::Ints(
-            ds.read_i8().map_err(map_err)?.into_iter().map(i64::from).collect(),
+            ds.read_i8()
+                .map_err(map_err)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
         )),
         DType::I16 if include_numeric => Ok(StandaloneData::Ints(
-            ds.read_i16().map_err(map_err)?.into_iter().map(i64::from).collect(),
+            ds.read_i16()
+                .map_err(map_err)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
         )),
         DType::I32 if include_numeric => Ok(StandaloneData::Ints(
-            ds.read_i32().map_err(map_err)?.into_iter().map(i64::from).collect(),
+            ds.read_i32()
+                .map_err(map_err)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
         )),
-        DType::I64 if include_numeric => {
-            Ok(StandaloneData::Ints(ds.read_i64().map_err(map_err)?))
-        }
+        DType::I64 if include_numeric => Ok(StandaloneData::Ints(ds.read_i64().map_err(map_err)?)),
         DType::U8 if include_numeric => Ok(StandaloneData::UInts(
-            ds.read_u8().map_err(map_err)?.into_iter().map(u64::from).collect(),
+            ds.read_u8()
+                .map_err(map_err)?
+                .into_iter()
+                .map(u64::from)
+                .collect(),
         )),
         DType::U16 if include_numeric => Ok(StandaloneData::UInts(
-            ds.read_u16().map_err(map_err)?.into_iter().map(u64::from).collect(),
+            ds.read_u16()
+                .map_err(map_err)?
+                .into_iter()
+                .map(u64::from)
+                .collect(),
         )),
         DType::U32 if include_numeric => Ok(StandaloneData::UInts(
-            ds.read_u32().map_err(map_err)?.into_iter().map(u64::from).collect(),
+            ds.read_u32()
+                .map_err(map_err)?
+                .into_iter()
+                .map(u64::from)
+                .collect(),
         )),
-        DType::U64 if include_numeric => {
-            Ok(StandaloneData::UInts(ds.read_u64().map_err(map_err)?))
+        DType::U64 if include_numeric => Ok(StandaloneData::UInts(ds.read_u64().map_err(map_err)?)),
+        DType::F32 if include_numeric => {
+            Ok(StandaloneData::Floats32(ds.read_f32().map_err(map_err)?))
         }
-        DType::F32 if include_numeric => Ok(StandaloneData::Floats32(
-            ds.read_f32().map_err(map_err)?,
-        )),
         DType::F64 if include_numeric => {
             Ok(StandaloneData::Floats(ds.read_f64().map_err(map_err)?))
         }
@@ -118,13 +142,43 @@ pub(super) fn read_codes_i64(ds: &Dataset) -> Result<Vec<i64>, DripError> {
     let dtype = ds.dtype().map_err(|e| DripError::Hdf5(e.to_string()))?;
     let map_err = |e: hdf5_pure::Error| DripError::Hdf5(e.to_string());
     match dtype {
-        DType::I8 => Ok(ds.read_i8().map_err(map_err)?.into_iter().map(i64::from).collect()),
-        DType::I16 => Ok(ds.read_i16().map_err(map_err)?.into_iter().map(i64::from).collect()),
-        DType::I32 => Ok(ds.read_i32().map_err(map_err)?.into_iter().map(i64::from).collect()),
+        DType::I8 => Ok(ds
+            .read_i8()
+            .map_err(map_err)?
+            .into_iter()
+            .map(i64::from)
+            .collect()),
+        DType::I16 => Ok(ds
+            .read_i16()
+            .map_err(map_err)?
+            .into_iter()
+            .map(i64::from)
+            .collect()),
+        DType::I32 => Ok(ds
+            .read_i32()
+            .map_err(map_err)?
+            .into_iter()
+            .map(i64::from)
+            .collect()),
         DType::I64 => ds.read_i64().map_err(map_err),
-        DType::U8 => Ok(ds.read_u8().map_err(map_err)?.into_iter().map(i64::from).collect()),
-        DType::U16 => Ok(ds.read_u16().map_err(map_err)?.into_iter().map(i64::from).collect()),
-        DType::U32 => Ok(ds.read_u32().map_err(map_err)?.into_iter().map(i64::from).collect()),
+        DType::U8 => Ok(ds
+            .read_u8()
+            .map_err(map_err)?
+            .into_iter()
+            .map(i64::from)
+            .collect()),
+        DType::U16 => Ok(ds
+            .read_u16()
+            .map_err(map_err)?
+            .into_iter()
+            .map(i64::from)
+            .collect()),
+        DType::U32 => Ok(ds
+            .read_u32()
+            .map_err(map_err)?
+            .into_iter()
+            .map(i64::from)
+            .collect()),
         DType::U64 => Ok(ds
             .read_u64()
             .map_err(map_err)?
@@ -196,7 +250,10 @@ pub(super) fn decode_compound_member_text(
     }
 }
 
-pub(super) fn decode_compound_member_cell(record: &[u8], member: &CompoundMember) -> ColumnCellValue {
+pub(super) fn decode_compound_member_cell(
+    record: &[u8],
+    member: &CompoundMember,
+) -> ColumnCellValue {
     let Ok(offset) = usize::try_from(member.byte_offset) else {
         return ColumnCellValue::Missing;
     };
@@ -247,10 +304,7 @@ fn decode_fixed_string(bytes: &[u8], padding: &StringPadding) -> String {
             &bytes[..end]
         }
         StringPadding::NullPad => {
-            let end = bytes
-                .iter()
-                .rposition(|&b| b != 0)
-                .map_or(0, |idx| idx + 1);
+            let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
             &bytes[..end]
         }
         StringPadding::SpacePad => {
@@ -289,33 +343,57 @@ fn decode_fixed_point_cell(
         (true, 1) => Some(ColumnCellValue::Int(i64::from(bytes[0] as i8))),
         (true, 2) => {
             let arr: [u8; 2] = bytes.try_into().ok()?;
-            let v = if le { i16::from_le_bytes(arr) } else { i16::from_be_bytes(arr) };
+            let v = if le {
+                i16::from_le_bytes(arr)
+            } else {
+                i16::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::Int(i64::from(v)))
         }
         (true, 4) => {
             let arr: [u8; 4] = bytes.try_into().ok()?;
-            let v = if le { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) };
+            let v = if le {
+                i32::from_le_bytes(arr)
+            } else {
+                i32::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::Int(i64::from(v)))
         }
         (true, 8) => {
             let arr: [u8; 8] = bytes.try_into().ok()?;
-            let v = if le { i64::from_le_bytes(arr) } else { i64::from_be_bytes(arr) };
+            let v = if le {
+                i64::from_le_bytes(arr)
+            } else {
+                i64::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::Int(v))
         }
         (false, 1) => Some(ColumnCellValue::UInt(u64::from(bytes[0]))),
         (false, 2) => {
             let arr: [u8; 2] = bytes.try_into().ok()?;
-            let v = if le { u16::from_le_bytes(arr) } else { u16::from_be_bytes(arr) };
+            let v = if le {
+                u16::from_le_bytes(arr)
+            } else {
+                u16::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::UInt(u64::from(v)))
         }
         (false, 4) => {
             let arr: [u8; 4] = bytes.try_into().ok()?;
-            let v = if le { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) };
+            let v = if le {
+                u32::from_le_bytes(arr)
+            } else {
+                u32::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::UInt(u64::from(v)))
         }
         (false, 8) => {
             let arr: [u8; 8] = bytes.try_into().ok()?;
-            let v = if le { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) };
+            let v = if le {
+                u64::from_le_bytes(arr)
+            } else {
+                u64::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::UInt(v))
         }
         _ => None,
@@ -331,18 +409,25 @@ fn decode_float_cell(bytes: &[u8], byte_order: DatatypeByteOrder) -> Option<Colu
     match bytes.len() {
         4 => {
             let arr: [u8; 4] = bytes.try_into().ok()?;
-            let v = if le { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) };
+            let v = if le {
+                f32::from_le_bytes(arr)
+            } else {
+                f32::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::Float32(v))
         }
         8 => {
             let arr: [u8; 8] = bytes.try_into().ok()?;
-            let v = if le { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) };
+            let v = if le {
+                f64::from_le_bytes(arr)
+            } else {
+                f64::from_be_bytes(arr)
+            };
             Some(ColumnCellValue::Float(v))
         }
         _ => None,
     }
 }
-
 
 pub(super) fn is_text_like_dtype(dtype: &DType) -> bool {
     matches!(
@@ -359,7 +444,6 @@ pub(super) fn is_text_like_datatype(dt: &Datatype) -> bool {
             | Datatype::VariableLength(VariableLengthType::String(_))
     )
 }
-
 
 pub(super) fn format_dtype(dtype: &DType, shape: &[u64]) -> String {
     let base = match dtype {
@@ -415,4 +499,3 @@ pub(super) fn shape_element_count(shape: &[u64]) -> u64 {
         shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d))
     }
 }
-

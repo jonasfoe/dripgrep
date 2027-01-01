@@ -81,15 +81,20 @@ fn delimited_csv_tsv_plain_and_gzip_features_and_where() {
     )));
 
     // `--where user_id*:1000` matches integer string "1000" AND R/float "1000.0" AND tsv.gz `user_id_foreign`
-    let where_cfg =
-        SearchConfig::new_where(vec!["user_id*:1000".to_owned()], vec![dir.path().to_path_buf()]);
+    let where_cfg = SearchConfig::new_where(
+        vec!["user_id*:1000".to_owned()],
+        vec![dir.path().to_path_buf()],
+    );
     let where_events = collect_events(&where_cfg);
     let where_hits: Vec<(PathBuf, u64, String, String)> = where_events
         .iter()
         .filter_map(|ev| match ev {
             SearchEvent::Match {
                 path,
-                kind: MatchKind::Value { row, column, value, .. },
+                kind:
+                    MatchKind::Value {
+                        row, column, value, ..
+                    },
                 ..
             } => Some((path.clone(), *row, column.clone(), value.clone())),
             _ => None,
@@ -97,9 +102,24 @@ fn delimited_csv_tsv_plain_and_gzip_features_and_where() {
         .collect();
     assert_eq!(where_hits.len(), 4);
     assert!(where_hits.contains(&(csv_path.clone(), 0, "user_id".to_owned(), "1000".to_owned())));
-    assert!(where_hits.contains(&(csv_path.clone(), 1, "user_id".to_owned(), "1000.0".to_owned())));
-    assert!(where_hits.contains(&(tsv_gz_path.clone(), 0, "user_id_foreign".to_owned(), "1000".to_owned())));
-    assert!(where_hits.contains(&(tsv_gz_path.clone(), 1, "user_id_foreign".to_owned(), "1000".to_owned())));
+    assert!(where_hits.contains(&(
+        csv_path.clone(),
+        1,
+        "user_id".to_owned(),
+        "1000.0".to_owned()
+    )));
+    assert!(where_hits.contains(&(
+        tsv_gz_path.clone(),
+        0,
+        "user_id_foreign".to_owned(),
+        "1000".to_owned()
+    )));
+    assert!(where_hits.contains(&(
+        tsv_gz_path.clone(),
+        1,
+        "user_id_foreign".to_owned(),
+        "1000".to_owned()
+    )));
 
     // Multi-clause --where AND + schema-header file skipping (rows_scanned == 0 when missing header)
     let and_cfg = SearchConfig::new_where(
@@ -202,7 +222,13 @@ fn jsonl_and_ndjson_gzip_nested_where_and_corrupt_handling() {
         .iter()
         .filter_map(|ev| match ev {
             SearchEvent::Match {
-                kind: MatchKind::Value { row, column, field_path, .. },
+                kind:
+                    MatchKind::Value {
+                        row,
+                        column,
+                        field_path,
+                        ..
+                    },
                 ..
             } => Some((*row, column.clone(), field_path.clone())),
             _ => None,
@@ -312,7 +338,11 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
     let mut meta_cfg = SearchConfig::new("^events$", vec![sqlite_path.clone()]);
     meta_cfg.scope = SearchScope::metadata_only();
     let meta_events = collect_events(&meta_cfg);
-    assert!(meta_events.iter().all(|ev| !matches!(ev, SearchEvent::Match { .. })));
+    assert!(
+        meta_events
+            .iter()
+            .all(|ev| !matches!(ev, SearchEvent::Match { .. }))
+    );
 
     // `--where` across integer, 0/1 boolean, and multi-clause AND (`user_id*:36` AND `status:failed`)
     let and_cfg = SearchConfig::new_where(
@@ -340,7 +370,8 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
     );
 
     // SQLite 0/1 boolean match (`active:true` -> row 0 in `users`)
-    let bool_cfg = SearchConfig::new_where(vec!["active:true".to_owned()], vec![sqlite_path.clone()]);
+    let bool_cfg =
+        SearchConfig::new_where(vec!["active:true".to_owned()], vec![sqlite_path.clone()]);
     let bool_events = collect_events(&bool_cfg);
     assert!(bool_events.iter().any(|ev| matches!(
         ev,
@@ -352,8 +383,10 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
     )));
 
     // Schema-header table skipping when no table has matching columns (`rows_scanned == 0`)
-    let skip_cfg =
-        SearchConfig::new_where(vec!["nonexistent_col:123".to_owned()], vec![sqlite_path.clone()]);
+    let skip_cfg = SearchConfig::new_where(
+        vec!["nonexistent_col:123".to_owned()],
+        vec![sqlite_path.clone()],
+    );
     let skip_events = collect_events(&skip_cfg);
     assert!(skip_events.iter().any(|ev| matches!(
         ev,
@@ -381,10 +414,7 @@ fn sqlite_multi_table_search_where_magic_db_and_corrupt() {
             })
             .collect();
         assert_eq!(cust_rows[0], ("Customer".to_owned(), 35));
-        assert_eq!(
-            cust_rows.iter().filter(|(t, _)| t == "Invoice").count(),
-            7
-        );
+        assert_eq!(cust_rows.iter().filter(|(t, _)| t == "Invoice").count(), 7);
     }
 
     // 4. Busy/exclusive lock triggers automatic `?mode=ro&immutable=1` fallback without failing
@@ -423,7 +453,10 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
         let evs = collect_events(&cfg);
         assert!(evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Begin { format: Format::Xlsx, .. }
+            SearchEvent::Begin {
+                format: Format::Xlsx,
+                ..
+            }
         )));
         assert!(evs.iter().any(|ev| matches!(
             ev,
@@ -434,10 +467,8 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
             } if t == "Customer" && column == "City"
         )));
 
-        let where_cfg = SearchConfig::new_where(
-            vec!["CustomerId:36".to_owned()],
-            vec![chinook_xlsx],
-        );
+        let where_cfg =
+            SearchConfig::new_where(vec!["CustomerId:36".to_owned()], vec![chinook_xlsx]);
         let where_evs = collect_events(&where_cfg);
         let cust_rows: Vec<(String, u64)> = where_evs
             .iter()
@@ -517,10 +548,8 @@ fn xlsx_and_duckdb_multi_table_search_where_and_chinook_parity() {
         )));
 
         if chinook_duck.exists() {
-            let chinook_cfg = SearchConfig::new_where(
-                vec!["CustomerId:36".to_owned()],
-                vec![chinook_duck],
-            );
+            let chinook_cfg =
+                SearchConfig::new_where(vec!["CustomerId:36".to_owned()], vec![chinook_duck]);
             let chinook_evs = collect_events(&chinook_cfg);
             let cust_rows: Vec<(String, u64)> = chinook_evs
                 .iter()
@@ -674,7 +703,10 @@ fn all_types_and_duckdb_variant_search() {
     let evs_default = collect_events(&cfg_num_default);
     assert!(!evs_default.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
+        SearchEvent::Match {
+            kind: MatchKind::Value { .. },
+            ..
+        } | SearchEvent::Warning { .. }
     )));
 
     #[cfg(feature = "duckdb")]
@@ -683,7 +715,10 @@ fn all_types_and_duckdb_variant_search() {
         let evs_var_num = collect_events(&cfg_var_num_default);
         assert!(!evs_var_num.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Match { kind: MatchKind::Value { .. }, .. } | SearchEvent::Warning { .. }
+            SearchEvent::Match {
+                kind: MatchKind::Value { .. },
+                ..
+            } | SearchEvent::Warning { .. }
         )));
 
         // Default mode still searches string & complex VARIANT values (Option A).
@@ -719,7 +754,11 @@ fn all_types_and_duckdb_variant_search() {
 
     let evs_all_j1 = collect_events(&cfg_all_j1);
     let evs_all_j4 = collect_events(&cfg_all_j4);
-    assert!(!evs_all_j1.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+    assert!(
+        !evs_all_j1
+            .iter()
+            .any(|ev| matches!(ev, SearchEvent::Warning { .. }))
+    );
 
     type ValueCoord = (String, Option<String>, u64, String, Option<String>);
     let value_coords = |evs: &[SearchEvent]| -> Vec<ValueCoord> {
@@ -754,10 +793,22 @@ fn all_types_and_duckdb_variant_search() {
     assert_eq!(coords_j1, value_coords(&evs_all_j4));
     assert!(coords_j1.contains(&("multi.parquet".to_owned(), None, 0, "id".to_owned(), None)));
     assert!(coords_j1.contains(&("sample.arrow".to_owned(), None, 0, "id".to_owned(), None)));
-    assert!(coords_j1.contains(&("sample.sqlite".to_owned(), Some("items".to_owned()), 0, "id".to_owned(), None)));
+    assert!(coords_j1.contains(&(
+        "sample.sqlite".to_owned(),
+        Some("items".to_owned()),
+        0,
+        "id".to_owned(),
+        None
+    )));
     assert!(coords_j1.contains(&("sample.jsonl".to_owned(), None, 0, "id".to_owned(), None)));
     #[cfg(feature = "duckdb")]
-    assert!(coords_j1.contains(&("sample.duckdb".to_owned(), Some("metrics".to_owned()), 0, "id".to_owned(), None)));
+    assert!(coords_j1.contains(&(
+        "sample.duckdb".to_owned(),
+        Some("metrics".to_owned()),
+        0,
+        "id".to_owned(),
+        None
+    )));
 
     // Nested Parquet non-text leaf + numeric VARIANT + booleans found with all_types = true
     let mut cfg_nested_num = SearchConfig::new("77", vec![pq_path.clone()]);
@@ -812,15 +863,23 @@ fn all_types_and_duckdb_variant_search() {
     let evs_bin = collect_events(&cfg_bin);
     assert!(!evs_bin.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+        SearchEvent::Match {
+            kind: MatchKind::Value { .. },
+            ..
+        }
     )));
 
     // DuckDB --where on VARIANT must not fail on LogicalTypeId::Variant
     #[cfg(feature = "duckdb")]
     {
-        let cfg_where_var = SearchConfig::new_where(vec!["payload:999888".to_owned()], vec![duck_path.clone()]);
+        let cfg_where_var =
+            SearchConfig::new_where(vec!["payload:999888".to_owned()], vec![duck_path.clone()]);
         let evs_where_var = collect_events(&cfg_where_var);
-        assert!(!evs_where_var.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })));
+        assert!(
+            !evs_where_var
+                .iter()
+                .any(|ev| matches!(ev, SearchEvent::Warning { .. }))
+        );
         assert!(evs_where_var.iter().any(|ev| matches!(
             ev,
             SearchEvent::Match {
@@ -943,7 +1002,10 @@ fn xlsx_synthetic_multi_sheet_search_where_all_types_and_corrupt() {
     let default_num = SearchConfig::new("^36$", vec![xlsx_path.clone()]);
     assert!(!collect_events(&default_num).iter().any(|ev| matches!(
         ev,
-        SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+        SearchEvent::Match {
+            kind: MatchKind::Value { .. },
+            ..
+        }
     )));
 
     let mut all_types_num = SearchConfig::new("^36$", vec![xlsx_path.clone()]);
@@ -1084,7 +1146,10 @@ fn encrypted_xlsx_agile_standard_and_default_passwords() {
         .args(["--json", "--try-default-passwords", "berlin"])
         .arg(dir.path())
         .env("DRIPGREP_PASSWORD_FILE", &pw_file_path)
-        .env("DRIPGREP_PASSWORDS", "# env comment\nagile.xlsx:top:secret\n")
+        .env(
+            "DRIPGREP_PASSWORDS",
+            "# env comment\nagile.xlsx:top:secret\n",
+        )
         .output()
         .expect("run dripgrep with password env vars");
     assert!(out.status.success());
@@ -1221,14 +1286,22 @@ fn json_and_jsonl_strip_leading_utf8_bom() {
     fs::write(&bom_json, json_bytes).unwrap();
 
     let mut jsonl_bytes = b"\xEF\xBB\xBF".to_vec();
-    jsonl_bytes.extend_from_slice(b"{\"id\":1,\"city\":\"berlin\"}\n{\"id\":2,\"city\":\"paris\"}\n");
+    jsonl_bytes
+        .extend_from_slice(b"{\"id\":1,\"city\":\"berlin\"}\n{\"id\":2,\"city\":\"paris\"}\n");
     fs::write(&bom_jsonl, jsonl_bytes).unwrap();
 
     for path in [&bom_json, &bom_jsonl] {
         // Search
         let mut s_evs = Vec::new();
-        let s_sum = search_paths(&SearchConfig::new("berlin", vec![path.clone()]), &mut |ev| s_evs.push(ev)).unwrap();
-        assert_eq!(s_sum.warnings, 0, "unexpected warnings for {path:?}: {s_evs:?}");
+        let s_sum = search_paths(
+            &SearchConfig::new("berlin", vec![path.clone()]),
+            &mut |ev| s_evs.push(ev),
+        )
+        .unwrap();
+        assert_eq!(
+            s_sum.warnings, 0,
+            "unexpected warnings for {path:?}: {s_evs:?}"
+        );
         assert_eq!(s_sum.total_matches, 1, "expected 1 match for {path:?}");
 
         // --where
@@ -1238,19 +1311,34 @@ fn json_and_jsonl_strip_leading_utf8_bom() {
             &mut |ev| w_evs.push(ev),
         )
         .unwrap();
-        assert_eq!(w_sum.warnings, 0, "unexpected where warnings for {path:?}: {w_evs:?}");
+        assert_eq!(
+            w_sum.warnings, 0,
+            "unexpected where warnings for {path:?}: {w_evs:?}"
+        );
         assert_eq!(w_sum.total_matches, 1);
 
         // --catalog
         let mut c_evs = Vec::new();
-        let c_sum = catalog_paths(&SearchConfig::new("", vec![path.clone()]), &mut |ev| c_evs.push(ev)).unwrap();
-        assert_eq!(c_sum.warnings, 0, "unexpected catalog warnings for {path:?}: {c_evs:?}");
+        let c_sum = catalog_paths(&SearchConfig::new("", vec![path.clone()]), &mut |ev| {
+            c_evs.push(ev)
+        })
+        .unwrap();
+        assert_eq!(
+            c_sum.warnings, 0,
+            "unexpected catalog warnings for {path:?}: {c_evs:?}"
+        );
         assert_eq!(c_sum.files_cataloged, 1);
 
         // --head
         let mut h_evs = Vec::new();
-        let h_sum = head_paths(&HeadConfig::new(vec![path.clone()]), &mut |ev| h_evs.push(ev)).unwrap();
-        assert_eq!(h_sum.warnings, 0, "unexpected head warnings for {path:?}: {h_evs:?}");
+        let h_sum = head_paths(&HeadConfig::new(vec![path.clone()]), &mut |ev| {
+            h_evs.push(ev)
+        })
+        .unwrap();
+        assert_eq!(
+            h_sum.warnings, 0,
+            "unexpected head warnings for {path:?}: {h_evs:?}"
+        );
         assert_eq!(h_sum.files_sampled, 1);
     }
 }
@@ -1265,13 +1353,17 @@ fn duckdb_corrupt_file_in_encrypted_path_is_not_classified_encrypted() {
 
     let evs = collect_events(&SearchConfig::new("hello", vec![bad_db.clone()]));
     assert!(
-        evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { path, .. } if path == &bad_db)),
+        evs.iter()
+            .any(|ev| matches!(ev, SearchEvent::Warning { path, .. } if path == &bad_db)),
         "expected warning for corrupt duckdb file: {evs:?}"
     );
     assert!(
         !evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Warning { code: Some(WarningCode::Encrypted), .. }
+            SearchEvent::Warning {
+                code: Some(WarningCode::Encrypted),
+                ..
+            }
         )),
         "path containing 'encrypt' must not misclassify corrupt duckdb as Encrypted: {evs:?}"
     );
@@ -1315,7 +1407,10 @@ fn sqlite_broken_virtual_table_warns_and_continues_in_search_and_catalog() {
 
     // 2. Catalog warns on `bad_vt` but still catalogs `good_table`
     let mut cat_evs = Vec::new();
-    catalog_paths(&SearchConfig::new("", vec![db_path]), &mut |ev| cat_evs.push(ev)).unwrap();
+    catalog_paths(&SearchConfig::new("", vec![db_path]), &mut |ev| {
+        cat_evs.push(ev)
+    })
+    .unwrap();
     assert!(
         cat_evs.iter().any(|ev| matches!(
             ev,
@@ -1331,7 +1426,10 @@ fn sqlite_broken_virtual_table_warns_and_continues_in_search_and_catalog() {
         })
         .expect("expected catalog entry for sqlite db with broken virtual table");
     assert!(
-        entry.tables.iter().any(|t| t.name.as_deref() == Some("good_table") && !t.columns.is_empty()),
+        entry
+            .tables
+            .iter()
+            .any(|t| t.name.as_deref() == Some("good_table") && !t.columns.is_empty()),
         "expected good_table columns in catalog: {entry:?}"
     );
 }
@@ -1411,11 +1509,17 @@ fn xlsx_schema_only_streams_sparse_and_offset_header_row() {
     }
 
     // Full search schema matches
-    let full_evs = collect_events(&SearchConfig::new("alpha|beta|column_", vec![xlsx_path.clone()]));
+    let full_evs = collect_events(&SearchConfig::new(
+        "alpha|beta|column_",
+        vec![xlsx_path.clone()],
+    ));
     let full_cols: Vec<String> = full_evs
         .iter()
         .filter_map(|ev| match ev {
-            SearchEvent::Match { kind: MatchKind::Schema { column, .. }, .. } => Some(column.clone()),
+            SearchEvent::Match {
+                kind: MatchKind::Schema { column, .. },
+                ..
+            } => Some(column.clone()),
             _ => None,
         })
         .collect();
@@ -1427,7 +1531,10 @@ fn xlsx_schema_only_streams_sparse_and_offset_header_row() {
     let schema_cols: Vec<String> = schema_evs
         .iter()
         .filter_map(|ev| match ev {
-            SearchEvent::Match { kind: MatchKind::Schema { column, .. }, .. } => Some(column.clone()),
+            SearchEvent::Match {
+                kind: MatchKind::Schema { column, .. },
+                ..
+            } => Some(column.clone()),
             _ => None,
         })
         .collect();
@@ -1451,4 +1558,3 @@ fn xlsx_schema_only_streams_sparse_and_offset_header_row() {
         .collect();
     assert_eq!(cat_cols, vec!["alpha", "column_1", "beta"]);
 }
-

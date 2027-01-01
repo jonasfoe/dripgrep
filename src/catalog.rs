@@ -12,10 +12,12 @@ use serde::Serialize;
 use crate::SearchConfig;
 use crate::error::DripError;
 use crate::format::SearchScope;
-use crate::model::{DiscoveryStats, Format, MatchKind, SearchEvent, WarningCode, format_event_path};
+use crate::model::{
+    DiscoveryStats, Format, MatchKind, SearchEvent, WarningCode, format_event_path,
+};
 use crate::output::{
-    ANSI_PATH, ANSI_RESET, ANSI_TABLE, ANSI_TAG, ANSI_WARN, OutputFormat,
-    format_column_path, write_styled, write_type_parens,
+    ANSI_PATH, ANSI_RESET, ANSI_TABLE, ANSI_TAG, ANSI_WARN, OutputFormat, format_column_path,
+    write_styled, write_type_parens,
 };
 use crate::search_paths_internal;
 
@@ -267,9 +269,7 @@ pub fn catalog_paths_cancellable(
                     columns_truncated: None,
                 });
             }
-            if cur.tables.len() == 1
-                && cur.tables[0].name.is_none()
-                && cur.tables[0].rows.is_none()
+            if cur.tables.len() == 1 && cur.tables[0].name.is_none() && cur.tables[0].rows.is_none()
             {
                 cur.tables[0].rows = stats.rows_total;
             }

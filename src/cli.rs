@@ -116,7 +116,12 @@ pub struct Cli {
     pub mcp: bool,
 
     /// Workspace directory root allowed in --mcp mode (repeatable; defaults to client roots/cwd).
-    #[arg(long = "mcp-root", value_name = "DIR", help_heading = "Modes", requires = "mcp")]
+    #[arg(
+        long = "mcp-root",
+        value_name = "DIR",
+        help_heading = "Modes",
+        requires = "mcp"
+    )]
     pub mcp_roots: Vec<PathBuf>,
 
     /// Allow --mcp tool calls to access any filesystem path (for externally sandboxed agents).
@@ -140,7 +145,11 @@ pub struct Cli {
     pub head: bool,
 
     /// Restrict search, where, catalog, or head to tables/sheets/groups matching GLOB (case-insensitive; repeatable).
-    #[arg(long = "table", value_name = "GLOB", help_heading = "Filtering & Limits")]
+    #[arg(
+        long = "table",
+        value_name = "GLOB",
+        help_heading = "Filtering & Limits"
+    )]
     pub tables: Vec<String>,
 
     /// Typed COLUMN_GLOB:VALUE predicate (repeatable, ANDed per row; skips PATTERN).
@@ -212,19 +221,37 @@ pub struct Cli {
     pub metadata_only: bool,
 
     /// Restrict search to columns matching GLOB (case-sensitive, supports nested paths like address.city; repeatable).
-    #[arg(short = 'c', long = "column", value_name = "GLOB", help_heading = "Filtering & Limits")]
+    #[arg(
+        short = 'c',
+        long = "column",
+        value_name = "GLOB",
+        help_heading = "Filtering & Limits"
+    )]
     pub columns: Vec<String>,
 
     /// Restrict search to columns matching GLOB (case-insensitive, supports nested paths; repeatable).
-    #[arg(long = "icolumn", value_name = "GLOB", help_heading = "Filtering & Limits")]
+    #[arg(
+        long = "icolumn",
+        value_name = "GLOB",
+        help_heading = "Filtering & Limits"
+    )]
     pub icolumns: Vec<String>,
 
     /// Limit per-file matches (search/where), displayed columns per table (--catalog), or rows per table (--head).
-    #[arg(short = 'm', long = "max-count", value_name = "N", help_heading = "Filtering & Limits")]
+    #[arg(
+        short = 'm',
+        long = "max-count",
+        value_name = "N",
+        help_heading = "Filtering & Limits"
+    )]
     pub max_count: Option<u64>,
 
     /// Maximum nested field depth to descend (0 = top-level columns only; default safety cap 64 emits a warning when exceeded).
-    #[arg(long = "max-field-depth", value_name = "N", help_heading = "Filtering & Limits")]
+    #[arg(
+        long = "max-field-depth",
+        value_name = "N",
+        help_heading = "Filtering & Limits"
+    )]
     pub max_field_depth: Option<usize>,
 
     /// Emit streaming NDJSON events instead of human-readable output.
@@ -288,7 +315,11 @@ pub struct Cli {
     pub heading: bool,
 
     /// Print file path prefix on every match line (default when stdout is piped).
-    #[arg(long = "no-heading", help_heading = "Output", overrides_with = "heading")]
+    #[arg(
+        long = "no-heading",
+        help_heading = "Output",
+        overrides_with = "heading"
+    )]
     pub no_heading: bool,
 
     /// Controls when to use ANSI colors in human-readable output (auto, always, ansi, never).
@@ -324,11 +355,20 @@ pub struct Cli {
     pub max_depth: Option<usize>,
 
     /// Include or exclude files/directories matching GLOB (case-sensitive; prefix with `!` to exclude; repeatable).
-    #[arg(short = 'g', long = "glob", value_name = "GLOB", help_heading = "Filtering & Limits")]
+    #[arg(
+        short = 'g',
+        long = "glob",
+        value_name = "GLOB",
+        help_heading = "Filtering & Limits"
+    )]
     pub globs: Vec<String>,
 
     /// Include or exclude files/directories matching GLOB (case-insensitive; prefix with `!` to exclude; repeatable).
-    #[arg(long = "iglob", value_name = "GLOB", help_heading = "Filtering & Limits")]
+    #[arg(
+        long = "iglob",
+        value_name = "GLOB",
+        help_heading = "Filtering & Limits"
+    )]
     pub iglobs: Vec<String>,
 
     /// Skip text-based formats (CSV, TSV, JSONL, JSON), including compressed and archived copies, searching binary formats only.
@@ -336,7 +376,11 @@ pub struct Cli {
     pub no_text: bool,
 
     /// Search inside compressed archives (.zip Deflate/Zstd, .tar.gz, .tgz, .tar.zst, .tzst, .tar.bz2, .tbz2, .tbz, .tar.xz, .txz, .7z).
-    #[arg(short = 'z', long = "search-zip", help_heading = "Archives & Encryption")]
+    #[arg(
+        short = 'z',
+        long = "search-zip",
+        help_heading = "Archives & Encryption"
+    )]
     pub search_zip: bool,
 
     /// Disable all archive traversal (including uncompressed .tar, Stored .zip, and .mzpeak).
@@ -344,11 +388,19 @@ pub struct Cli {
     pub no_archives: bool,
 
     /// Maximum decompressed/extracted bytes allowed per archive member (e.g. 512M, 1G, or 0 for unlimited).
-    #[arg(long = "max-archive-member-size", value_name = "SIZE", help_heading = "Archives & Encryption")]
+    #[arg(
+        long = "max-archive-member-size",
+        value_name = "SIZE",
+        help_heading = "Archives & Encryption"
+    )]
     pub max_archive_member_size: Option<String>,
 
     /// Maximum nested archive-in-archive recursion depth (default 1).
-    #[arg(long = "max-archive-depth", value_name = "N", help_heading = "Archives & Encryption")]
+    #[arg(
+        long = "max-archive-depth",
+        value_name = "N",
+        help_heading = "Archives & Encryption"
+    )]
     pub max_archive_depth: Option<usize>,
 
     /// Search non-text scalar values (numbers, booleans, dates, VARIANT) in addition to strings.
@@ -360,11 +412,21 @@ pub struct Cli {
     pub binary_as_utf8: bool,
 
     /// Only search files matching TYPE (repeatable; run --type-list to see types).
-    #[arg(short = 't', long = "type", value_name = "TYPE", help_heading = "Filtering & Limits")]
+    #[arg(
+        short = 't',
+        long = "type",
+        value_name = "TYPE",
+        help_heading = "Filtering & Limits"
+    )]
     pub include_types: Vec<String>,
 
     /// Exclude files matching TYPE (repeatable; run --type-list to see types).
-    #[arg(short = 'T', long = "type-not", value_name = "TYPE", help_heading = "Filtering & Limits")]
+    #[arg(
+        short = 'T',
+        long = "type-not",
+        value_name = "TYPE",
+        help_heading = "Filtering & Limits"
+    )]
     pub exclude_types: Vec<String>,
 
     /// List all supported file format types and extensions, then exit.
@@ -372,15 +434,29 @@ pub struct Cli {
     pub type_list: bool,
 
     /// Number of worker threads (0 = automatic).
-    #[arg(short = 'j', long = "threads", value_name = "NUM", default_value_t = 0, help_heading = "Performance")]
+    #[arg(
+        short = 'j',
+        long = "threads",
+        value_name = "NUM",
+        default_value_t = 0,
+        help_heading = "Performance"
+    )]
     pub threads: usize,
 
     /// Password rule (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`; repeatable; prefer `--password-file` for real secrets).
-    #[arg(long = "password", value_name = "RULE", help_heading = "Archives & Encryption")]
+    #[arg(
+        long = "password",
+        value_name = "RULE",
+        help_heading = "Archives & Encryption"
+    )]
     pub passwords: Vec<String>,
 
     /// File containing one password rule per line (`#` comments and empty lines ignored; repeatable).
-    #[arg(long = "password-file", value_name = "FILE", help_heading = "Archives & Encryption")]
+    #[arg(
+        long = "password-file",
+        value_name = "FILE",
+        help_heading = "Archives & Encryption"
+    )]
     pub password_files: Vec<PathBuf>,
 
     /// Try conservative built-in default passwords (Excel's VelvetSweatshop, empty, password, 1234, 123456) after user-supplied rules.
@@ -390,9 +466,7 @@ pub struct Cli {
 
 fn parse_format_list(raw: &[String]) -> Result<Vec<Format>, DripError> {
     raw.iter()
-        .map(|s| {
-            Format::parse_type_name(s).ok_or_else(|| DripError::UnknownFormat(s.clone()))
-        })
+        .map(|s| Format::parse_type_name(s).ok_or_else(|| DripError::UnknownFormat(s.clone())))
         .collect()
 }
 
@@ -437,26 +511,28 @@ impl Cli {
             ));
         }
 
-        let (pattern, paths) =
-            if self.catalog || self.head || !self.where_clauses.is_empty() || !self.patterns.is_empty()
-            {
-                let paths = if self.args.is_empty() {
-                    vec![PathBuf::from(".")]
-                } else {
-                    self.args.into_iter().map(PathBuf::from).collect()
-                };
-                (String::new(), paths)
+        let (pattern, paths) = if self.catalog
+            || self.head
+            || !self.where_clauses.is_empty()
+            || !self.patterns.is_empty()
+        {
+            let paths = if self.args.is_empty() {
+                vec![PathBuf::from(".")]
             } else {
-                let mut it = self.args.into_iter();
-                let pattern = it.next().unwrap_or_default();
-                let rest: Vec<PathBuf> = it.map(PathBuf::from).collect();
-                let paths = if rest.is_empty() {
-                    vec![PathBuf::from(".")]
-                } else {
-                    rest
-                };
-                (pattern, paths)
+                self.args.into_iter().map(PathBuf::from).collect()
             };
+            (String::new(), paths)
+        } else {
+            let mut it = self.args.into_iter();
+            let pattern = it.next().unwrap_or_default();
+            let rest: Vec<PathBuf> = it.map(PathBuf::from).collect();
+            let paths = if rest.is_empty() {
+                vec![PathBuf::from(".")]
+            } else {
+                rest
+            };
+            (pattern, paths)
+        };
 
         let threads = if self.sort == Some(SortChoice::Path) {
             1
@@ -645,7 +721,10 @@ pub fn run() -> ExitCode {
     if cli.catalog
         && !cli.scopes.is_empty()
         && !cli.scopes.iter().any(|s| {
-            matches!(s, ScopeChoice::All | ScopeChoice::Schema | ScopeChoice::Tables)
+            matches!(
+                s,
+                ScopeChoice::All | ScopeChoice::Schema | ScopeChoice::Tables
+            )
         })
     {
         eprintln!("dripgrep: --catalog only supports --scope schema, tables, or all");
@@ -698,10 +777,9 @@ pub fn run() -> ExitCode {
         } else {
             ErrWriter::Stream(stderr.lock())
         };
-        let mut printer =
-            HeadPrinter::new(output_format, BufWriter::new(stdout.lock()), err_out)
-                .with_heading(heading)
-                .with_color_streams(color_out, color_err);
+        let mut printer = HeadPrinter::new(output_format, BufWriter::new(stdout.lock()), err_out)
+            .with_heading(heading)
+            .with_color_streams(color_out, color_err);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut io_err: Option<io::Error> = None;
         let res = head_paths_cancellable(&head_config, cancel, &mut |event| {

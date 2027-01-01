@@ -27,7 +27,9 @@ use crate::format::archive::{
     DEFAULT_MAX_CONCURRENT_TEMP_BYTES, TempSpillBudget, search_archive_cancellable,
 };
 use crate::format::{FileSearchOptions, SearchScope, search_file_cancellable};
-use crate::matcher::{ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery, TableFilter};
+use crate::matcher::{
+    ColumnFilter, FieldPredicate, Matcher, MatcherOptions, SearchQuery, TableFilter,
+};
 use crate::model::{DiscoveryStats, Format, SearchEvent, SearchSummary, WarningCode};
 use crate::scheduler::{EngineBudget, effective_threads, run_parallel_search};
 use crate::walk::{DiscoveredItem, TargetKind, WalkOptions, discover_items_with_stats};

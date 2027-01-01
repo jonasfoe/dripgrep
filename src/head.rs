@@ -402,7 +402,10 @@ pub fn head_paths_cancellable(
 
     let mut summary = HeadSummary::default();
     let walk_stats = Arc::new(Mutex::new(DiscoveryStats::default()));
-    let mut handle_item = |item: DiscoveredItem, seen_paths: &mut HashSet<(PathBuf, Option<Vec<String>>)>, seen_warnings: &mut HashSet<(PathBuf, Option<WarningCode>, String)>| -> bool {
+    let mut handle_item = |item: DiscoveredItem,
+                           seen_paths: &mut HashSet<(PathBuf, Option<Vec<String>>)>,
+                           seen_warnings: &mut HashSet<(PathBuf, Option<WarningCode>, String)>|
+     -> bool {
         if cancel.load(Ordering::Relaxed) {
             return true;
         }
@@ -692,7 +695,12 @@ impl<W: Write, E: Write> HeadPrinter<W, E> {
         Ok(())
     }
 
-    fn write_aligned_table(&mut self, tbl: &HeadTable, indent: &str, color: bool) -> io::Result<()> {
+    fn write_aligned_table(
+        &mut self,
+        tbl: &HeadTable,
+        indent: &str,
+        color: bool,
+    ) -> io::Result<()> {
         if tbl.columns.is_empty() && tbl.columns_truncated.is_none() {
             return Ok(());
         }
@@ -718,7 +726,8 @@ impl<W: Write, E: Write> HeadPrinter<W, E> {
                             Some(val) => {
                                 let escaped = escape_tsv_cell(val);
                                 (
-                                    truncate_preview_chars(&escaped, TTY_MAX_CELL_CHARS).into_owned(),
+                                    truncate_preview_chars(&escaped, TTY_MAX_CELL_CHARS)
+                                        .into_owned(),
                                     false,
                                 )
                             }
@@ -758,7 +767,11 @@ impl<W: Write, E: Write> HeadPrinter<W, E> {
                         self.out.write_all(b"  ")?;
                     }
                     let pad = if idx + 1 < row.len() {
-                        widths.get(idx).copied().unwrap_or(0).saturating_sub(text.chars().count())
+                        widths
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_sub(text.chars().count())
                     } else {
                         0
                     };
@@ -797,7 +810,11 @@ impl<W: Write, E: Write> HeadPrinter<W, E> {
                     entry.format.id()
                 )?;
             } else {
-                writeln!(self.out, "# {display_path} [{}, {summary}]", entry.format.id())?;
+                writeln!(
+                    self.out,
+                    "# {display_path} [{}, {summary}]",
+                    entry.format.id()
+                )?;
             }
 
             for (idx, col) in tbl.columns.iter().enumerate() {
@@ -858,7 +875,10 @@ mod tests {
 
     #[test]
     fn row_summary_and_tsv_escaping() {
-        assert_eq!(format_row_summary(5, Some(3503), true), "showing 5 of 3,503 rows");
+        assert_eq!(
+            format_row_summary(5, Some(3503), true),
+            "showing 5 of 3,503 rows"
+        );
         assert_eq!(format_row_summary(1, Some(1), false), "1 row");
         assert_eq!(format_row_summary(3, Some(3), false), "3 rows");
         assert_eq!(format_row_summary(5, None, true), "first 5+ rows");

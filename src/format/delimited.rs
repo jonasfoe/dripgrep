@@ -225,7 +225,8 @@ pub(crate) fn search_delimited_reader<R: Read>(
                     &record,
                     preds,
                     &where_col_indices,
-                    opts.max_count.map(|l| l.saturating_sub(stats.total_matches())),
+                    opts.max_count
+                        .map(|l| l.saturating_sub(stats.total_matches())),
                     sink,
                 );
             }

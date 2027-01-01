@@ -303,7 +303,11 @@ pub fn write_minimal_xlsx(path: &Path) {
 }
 
 pub fn build_two_rg_parquet_bytes() -> Vec<u8> {
-    let schema = Arc::new(Schema::new(vec![Field::new("email", DataType::Utf8, false)]));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "email",
+        DataType::Utf8,
+        false,
+    )]));
     let b1 = RecordBatch::try_new(
         schema.clone(),
         vec![Arc::new(StringArray::from(vec!["alice@example.org"]))],
@@ -359,9 +363,7 @@ pub fn add_tar_bytes(builder: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8
     builder.append_data(&mut header, name, data).unwrap();
 }
 
-pub fn build_zip_with_options(
-    entries: &[(&str, &[u8], zip::write::SimpleFileOptions)],
-) -> Vec<u8> {
+pub fn build_zip_with_options(entries: &[(&str, &[u8], zip::write::SimpleFileOptions)]) -> Vec<u8> {
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut cursor);
@@ -374,7 +376,9 @@ pub fn build_zip_with_options(
     cursor.into_inner()
 }
 
-pub fn sorted_match_signatures(events: &[SearchEvent]) -> Vec<(PathBuf, Vec<String>, Option<String>, &'static str)> {
+pub fn sorted_match_signatures(
+    events: &[SearchEvent],
+) -> Vec<(PathBuf, Vec<String>, Option<String>, &'static str)> {
     let mut out: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -399,4 +403,3 @@ pub fn sorted_match_signatures(events: &[SearchEvent]) -> Vec<(PathBuf, Vec<Stri
     out.sort();
     out
 }
-

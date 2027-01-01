@@ -177,9 +177,7 @@ fn bloom_prune_where_leaf<R: ChunkReader + 'static>(
             .value_i64()
             .and_then(|v| i32::try_from(v).ok())
             .is_some_and(|v| !sbbf.check(&v)),
-        (DataType::Int64, PhysicalType::INT64) => {
-            pred.value_i64().is_some_and(|v| !sbbf.check(&v))
-        }
+        (DataType::Int64, PhysicalType::INT64) => pred.value_i64().is_some_and(|v| !sbbf.check(&v)),
         (DataType::UInt8 | DataType::UInt16 | DataType::UInt32, PhysicalType::INT32) => pred
             .value_u64()
             .and_then(|v| u32::try_from(v).ok())
@@ -198,16 +196,15 @@ fn bloom_prune_where_leaf<R: ChunkReader + 'static>(
                     !sbbf.check(&v)
                 }
             }),
-        (DataType::Float64, PhysicalType::DOUBLE) => pred
-            .value_f64()
-            .filter(|v| v.is_finite())
-            .is_some_and(|v| {
+        (DataType::Float64, PhysicalType::DOUBLE) => {
+            pred.value_f64().filter(|v| v.is_finite()).is_some_and(|v| {
                 if v == 0.0 {
                     !sbbf.check(&0.0_f64) && !sbbf.check(&(-0.0_f64))
                 } else {
                     !sbbf.check(&v)
                 }
-            }),
+            })
+        }
         (_, PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY)
             if is_text_type(dt) || (binary_as_utf8 && is_binary_type(dt)) =>
         {
@@ -223,8 +220,7 @@ fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
         return false;
     }
     if let Some(mask) = col_meta.page_encoding_stats_mask() {
-        return mask.is_only(Encoding::PLAIN_DICTIONARY)
-            || mask.is_only(Encoding::RLE_DICTIONARY);
+        return mask.is_only(Encoding::PLAIN_DICTIONARY) || mask.is_only(Encoding::RLE_DICTIONARY);
     }
     if let Some(stats) = col_meta.page_encoding_stats() {
         let mut saw_data_page = false;

@@ -20,7 +20,11 @@ fn archive_uncompressed_tar_zip_and_mzpeak_default_on() {
     {
         let mut builder = tar::Builder::new(Vec::new());
         add_tar_bytes(&mut builder, "nested/two_rg.parquet", &two_rg_pq);
-        add_tar_bytes(&mut builder, "nested/users.csv", b"id,email\n1,csv@berlin.de\n");
+        add_tar_bytes(
+            &mut builder,
+            "nested/users.csv",
+            b"id,email\n1,csv@berlin.de\n",
+        );
         add_tar_bytes(&mut builder, "sub/events.jsonl", b"{\"city\":\"berlin\"}\n");
         add_tar_bytes(&mut builder, "work/book.xlsx", &xlsx_bytes);
         let mut sym = tar::Header::new_gnu();
@@ -60,7 +64,11 @@ fn archive_uncompressed_tar_zip_and_mzpeak_default_on() {
 
     // 4. Ignored .jar ZIP disguise (must NOT be traversed)
     let jar_path = dir.path().join("plugin.jar");
-    fs::write(&jar_path, build_stored_zip(&[("data.csv", b"email\nhidden@berlin.de\n")])).unwrap();
+    fs::write(
+        &jar_path,
+        build_stored_zip(&[("data.csv", b"email\nhidden@berlin.de\n")]),
+    )
+    .unwrap();
 
     // Verify exact parity between -j 1 and -j 4 (breadth-first + idle-worker fan-out + ParquetRG fan-out)
     let mut cfg_seq = SearchConfig::new("berlin", vec![dir.path().to_path_buf()]);
@@ -73,11 +81,22 @@ fn archive_uncompressed_tar_zip_and_mzpeak_default_on() {
     let mut evs_par = Vec::new();
     let sum_par = search_paths(&cfg_par, &mut |ev| evs_par.push(ev)).unwrap();
 
-    assert_eq!(sum_seq.warnings, 0, "unexpected seq warnings: {:?}", evs_seq);
-    assert_eq!(sum_par.warnings, 0, "unexpected par warnings: {:?}", evs_par);
+    assert_eq!(
+        sum_seq.warnings, 0,
+        "unexpected seq warnings: {:?}",
+        evs_seq
+    );
+    assert_eq!(
+        sum_par.warnings, 0,
+        "unexpected par warnings: {:?}",
+        evs_par
+    );
     assert_eq!(sum_seq.files_searched, sum_par.files_searched);
     assert_eq!(sum_seq.total_matches, sum_par.total_matches);
-    assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));
+    assert_eq!(
+        sorted_match_signatures(&evs_seq),
+        sorted_match_signatures(&evs_par)
+    );
 
     // Must find loose CSV, .tar members (no symlink), .zip DBs (no ../escape.csv), .mzpeak manifest + parquet, NO .jar
     assert!(evs_par.iter().any(|ev| matches!(
@@ -170,8 +189,8 @@ fn archive_compressed_zip_tar_gz_tar_zst_and_single_file_zst() {
     let compressed_zip = dir.path().join("compressed.zip");
     let deflate_opt = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
-    let zstd_opt = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Zstd);
+    let zstd_opt =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Zstd);
     fs::write(
         &compressed_zip,
         build_zip_with_options(&[
@@ -215,7 +234,8 @@ fn archive_compressed_zip_tar_gz_tar_zst_and_single_file_zst() {
     let mut default_cfg_par = default_cfg_seq.clone();
     default_cfg_par.threads = 4;
     let mut default_evs_par = Vec::new();
-    let default_sum_par = search_paths(&default_cfg_par, &mut |ev| default_evs_par.push(ev)).unwrap();
+    let default_sum_par =
+        search_paths(&default_cfg_par, &mut |ev| default_evs_par.push(ev)).unwrap();
     assert_eq!(default_sum_seq.discovery, default_sum_par.discovery);
     assert_eq!(default_sum_seq.discovery.skipped_compressed_archives, 2);
     assert_eq!(default_sum_seq.discovery.skipped_compressed_members, 1);
@@ -258,7 +278,10 @@ fn archive_compressed_zip_tar_gz_tar_zst_and_single_file_zst() {
     let sum_z_par = search_paths(&z_par, &mut |ev| evs_z_par.push(ev)).unwrap();
 
     assert_eq!(sum_z_par.warnings, 0);
-    assert_eq!(sorted_match_signatures(&evs_z_seq), sorted_match_signatures(&evs_z_par));
+    assert_eq!(
+        sorted_match_signatures(&evs_z_seq),
+        sorted_match_signatures(&evs_z_par)
+    );
     assert_eq!(sum_z_par.total_matches, 9); // 2 single .zst + 3 zip + 2 tgz + 2 tar.zst
 
     // Explicit compressed archive path auto-enables -z even without search_zip=true
@@ -349,8 +372,8 @@ fn archive_guardrails_size_depth_filters_and_no_text() {
     let big_csv = format!("email\n{}\n", "berlin-padding-".repeat(25));
     let two_rg_pq = build_two_rg_parquet_bytes();
     assert!(two_rg_pq.len() > 200);
-    let stored_opt = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let stored_opt =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let deflate_opt = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     fs::write(
@@ -649,7 +672,10 @@ fn archive_tar_bz2_and_tar_xz_with_z_and_explicit() {
     cfg_par.threads = 4;
     let evs_par = collect_events(&cfg_par);
 
-    assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));
+    assert_eq!(
+        sorted_match_signatures(&evs_seq),
+        sorted_match_signatures(&evs_par)
+    );
     for archive in [&p_tar_bz2, &p_tbz2, &p_tar_xz, &p_txz] {
         for member in [
             "data/users.csv",
@@ -706,7 +732,11 @@ fn archive_tar_bz2_and_tar_xz_with_z_and_explicit() {
     let mut no_arch_cfg = SearchConfig::new("berlin", vec![p_tar_bz2.clone()]);
     no_arch_cfg.walk.no_archives = true;
     let no_arch_evs = collect_events(&no_arch_cfg);
-    assert_eq!(no_arch_evs.len(), 1, "expected single ExcludedByFilter warning: {no_arch_evs:?}");
+    assert_eq!(
+        no_arch_evs.len(),
+        1,
+        "expected single ExcludedByFilter warning: {no_arch_evs:?}"
+    );
     assert!(matches!(
         &no_arch_evs[0],
         SearchEvent::Warning {
@@ -762,10 +792,7 @@ fn archive_sevenz_codecs_guardrails_and_nested() {
     let bzip2_bytes = fs::read(&bzip2_7z).unwrap();
     fs::write(
         &outer_zip,
-        build_stored_zip(&[
-            ("arc/sub.7z", &bzip2_bytes),
-            ("arc/sub.tar.xz", &inner_txz),
-        ]),
+        build_stored_zip(&[("arc/sub.7z", &bzip2_bytes), ("arc/sub.tar.xz", &inner_txz)]),
     )
     .unwrap();
 
@@ -790,7 +817,10 @@ fn archive_sevenz_codecs_guardrails_and_nested() {
     cfg_par.threads = 4;
     let evs_par = collect_events(&cfg_par);
 
-    assert_eq!(sorted_match_signatures(&evs_seq), sorted_match_signatures(&evs_par));
+    assert_eq!(
+        sorted_match_signatures(&evs_seq),
+        sorted_match_signatures(&evs_par)
+    );
     assert!(evs_par.iter().any(|ev| matches!(
         ev,
         SearchEvent::Match { path, archive_path, .. }
@@ -837,7 +867,10 @@ fn archive_sevenz_codecs_guardrails_and_nested() {
     assert!(
         size_evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Warning { code: Some(WarningCode::MemberTooLarge), .. }
+            SearchEvent::Warning {
+                code: Some(WarningCode::MemberTooLarge),
+                ..
+            }
         )),
         "expected MemberTooLarge warning: {size_evs:?}"
     );
@@ -866,7 +899,8 @@ fn archive_sevenz_encrypted_passwords() {
     let mk_methods = |pw: &str| {
         vec![
             sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2),
-            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(pw)).into(),
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(pw))
+                .into(),
         ]
     };
 
@@ -939,7 +973,9 @@ fn archive_sevenz_encrypted_passwords() {
         "expected match in encrypted-header 7z: {pw_evs:?}"
     );
     assert!(
-        !pw_evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+        !pw_evs
+            .iter()
+            .any(|ev| matches!(ev, SearchEvent::Warning { .. })),
         "unexpected warning on valid encrypted-header 7z probe: {pw_evs:?}"
     );
 
@@ -958,7 +994,9 @@ fn archive_sevenz_encrypted_passwords() {
         "expected match in encrypted-content 7z: {file_evs:?}"
     );
     assert!(
-        !file_evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+        !file_evs
+            .iter()
+            .any(|ev| matches!(ev, SearchEvent::Warning { .. })),
         "unexpected warning on valid encrypted-content 7z probe: {file_evs:?}"
     );
 
@@ -1018,7 +1056,11 @@ fn virtual_archive_member_path_targets_single_member_without_scanning_siblings()
     {
         let mut builder = tar::Builder::new(Vec::new());
         add_tar_bytes(&mut builder, "inner.zip", &inner_zip_bytes);
-        add_tar_bytes(&mut builder, "outer_sibling.csv", b"id,city\n12,Berlin outer\n");
+        add_tar_bytes(
+            &mut builder,
+            "outer_sibling.csv",
+            b"id,city\n12,Berlin outer\n",
+        );
         fs::write(&outer_tar, builder.into_inner().unwrap()).unwrap();
     }
 
@@ -1070,7 +1112,8 @@ fn virtual_archive_member_path_targets_single_member_without_scanning_siblings()
         cfg.threads = threads;
         let evs = collect_events(&cfg);
         assert!(
-            !evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+            !evs.iter()
+                .any(|ev| matches!(ev, SearchEvent::Warning { .. })),
             "unexpected sibling warning (threads={threads}): {evs:?}"
         );
         let hits: Vec<_> = evs
@@ -1080,7 +1123,11 @@ fn virtual_archive_member_path_targets_single_member_without_scanning_siblings()
                 _ => None,
             })
             .collect();
-        assert_eq!(hits, vec![vec!["target.csv".to_owned()]], "threads={threads}");
+        assert_eq!(
+            hits,
+            vec![vec!["target.csv".to_owned()]],
+            "threads={threads}"
+        );
     }
 
     // Verify multiple virtual paths into the same archive are both searched without deduplicating each other
@@ -1099,13 +1146,19 @@ fn virtual_archive_member_path_targets_single_member_without_scanning_siblings()
         hits.sort();
         assert_eq!(
             hits,
-            vec![vec!["sibling.csv".to_owned()], vec!["target.csv".to_owned()]],
+            vec![
+                vec!["sibling.csv".to_owned()],
+                vec!["target.csv".to_owned()]
+            ],
             "threads={threads}"
         );
     }
 
     // Verify nested outer.tar!/inner.zip!/inner_target.csv (only inner_target.csv matched)
-    let nested_target = PathBuf::from(format!("{}!/inner.zip!/inner_target.csv", outer_tar.display()));
+    let nested_target = PathBuf::from(format!(
+        "{}!/inner.zip!/inner_target.csv",
+        outer_tar.display()
+    ));
     for threads in [1, 4] {
         let mut cfg = SearchConfig::new("Berlin", vec![nested_target.clone()]);
         cfg.threads = threads;
@@ -1218,12 +1271,15 @@ fn virtual_archive_member_path_targets_single_member_without_scanning_siblings()
     // Verify missing member emits a warning with archive member not found (code: None)
     let missing_zip = PathBuf::from(format!("{}!/does_not_exist.csv", zip_path.display()));
     let miss_evs = collect_events(&SearchConfig::new("Berlin", vec![missing_zip]));
-    assert!(miss_evs.iter().any(|ev| matches!(
-        ev,
-        SearchEvent::Warning { archive_path, code: None, message, .. }
-            if archive_path == &vec!["does_not_exist.csv".to_owned()]
-                && message.contains("archive member not found")
-    )), "expected missing member warning: {miss_evs:?}");
+    assert!(
+        miss_evs.iter().any(|ev| matches!(
+            ev,
+            SearchEvent::Warning { archive_path, code: None, message, .. }
+                if archive_path == &vec!["does_not_exist.csv".to_owned()]
+                    && message.contains("archive member not found")
+        )),
+        "expected missing member warning: {miss_evs:?}"
+    );
 
     // Verify traversal segment fails CLI with exit code 2
     let bin = env!("CARGO_BIN_EXE_dripgrep");
@@ -1251,7 +1307,10 @@ fn compressed_text_member_enforces_max_archive_member_size_after_inflation() {
         enc.write_all(plaintext.as_bytes()).unwrap();
         enc.finish().unwrap();
     }
-    assert!(gz_bytes.len() < 4096, "fixture should compress well below limit");
+    assert!(
+        gz_bytes.len() < 4096,
+        "fixture should compress well below limit"
+    );
 
     let file = File::create(&tar_path).unwrap();
     let mut builder = tar::Builder::new(file);
@@ -1313,7 +1372,10 @@ fn sevenz_encrypted_content_parquet_rejects_wrong_password_without_corrupt_warni
     assert!(
         !wrong_evs.iter().any(|ev| matches!(
             ev,
-            SearchEvent::Warning { code: Some(WarningCode::Corrupt), .. }
+            SearchEvent::Warning {
+                code: Some(WarningCode::Corrupt),
+                ..
+            }
         )),
         "wrong pw must not emit Corrupt warning: {wrong_evs:?}"
     );
@@ -1331,8 +1393,8 @@ fn sevenz_encrypted_content_parquet_rejects_wrong_password_without_corrupt_warni
         "expected match in encrypted-content 7z parquet: {evs:?}"
     );
     assert!(
-        !evs.iter().any(|ev| matches!(ev, SearchEvent::Warning { .. })),
+        !evs.iter()
+            .any(|ev| matches!(ev, SearchEvent::Warning { .. })),
         "unexpected warnings on valid probe after wrong pw: {evs:?}"
     );
 }
-

@@ -19,17 +19,14 @@ use crate::format::FileSearchOptions;
 use crate::format::container::{ByteRange, FileSliceCursor, normalize_archive_member};
 use crate::head::{HeadEvent, HeadFileOptions};
 use crate::matcher::SearchQuery;
-use crate::model::{
-    ArchiveKind, Format, SearchEvent, WarningCode,
-};
+use crate::model::{ArchiveKind, Format, SearchEvent, WarningCode};
 use crate::scheduler::EngineBudget;
 use crate::walk::WalkOptions;
 
 use super::{
-    ArchiveOptions, BoundedReader, ExtractedData, TempSpillBudget,
-    accept_member_format, emit_head_member_result, emit_member_result, extract_bounded,
-    is_container_json_manifest, is_zip_encrypted_error, make_archive_warning,
-    might_accept_db_member,
+    ArchiveOptions, BoundedReader, ExtractedData, TempSpillBudget, accept_member_format,
+    emit_head_member_result, emit_member_result, extract_bounded, is_container_json_manifest,
+    is_zip_encrypted_error, make_archive_warning, might_accept_db_member,
 };
 
 pub(super) enum ArchiveMode<'a> {
@@ -100,7 +97,12 @@ impl<'a> ArchiveContext<'a> {
         }
     }
 
-    pub(super) fn emit_member_error(&mut self, archive_path: Vec<String>, fmt: Format, err: DripError) {
+    pub(super) fn emit_member_error(
+        &mut self,
+        archive_path: Vec<String>,
+        fmt: Format,
+        err: DripError,
+    ) {
         if self.cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -118,7 +120,14 @@ impl<'a> ArchiveContext<'a> {
                 );
             }
             ArchiveMode::Head { emit, .. } => {
-                emit_head_member_result(self.outer_path, archive_path, fmt, Err(err), max_size, *emit);
+                emit_head_member_result(
+                    self.outer_path,
+                    archive_path,
+                    fmt,
+                    Err(err),
+                    max_size,
+                    *emit,
+                );
             }
         }
     }
@@ -223,8 +232,10 @@ impl<'a> ArchiveContext<'a> {
                 }
                 ArchiveKind::TarZst => {
                     let cursor = FileSliceCursor::open(self.outer_path, range)?;
-                    let decoder =
-                        zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, cursor))?;
+                    let decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(
+                        64 * 1024,
+                        cursor,
+                    ))?;
                     return self.scan_tar_archive(decoder, false, child_path, depth, target_member);
                 }
                 ArchiveKind::TarBz2 => {
@@ -307,12 +318,7 @@ impl<'a> ArchiveContext<'a> {
                 let Some(norm) = normalize_archive_member(&raw_name) else {
                     continue;
                 };
-                (
-                    norm,
-                    entry.compression(),
-                    entry.encrypted(),
-                    entry.size(),
-                )
+                (norm, entry.compression(), entry.encrypted(), entry.size())
             };
 
             let nested_target = if let Some((want, rest)) = target_split {
@@ -596,11 +602,8 @@ impl<'a> ArchiveContext<'a> {
             }
             match archive.by_index_decrypt(index, pw.as_bytes()) {
                 Ok(mut zf) => {
-                    let bounded = BoundedReader::new(
-                        &mut zf,
-                        self.archive_opts.max_member_size,
-                        self.cancel,
-                    );
+                    let bounded =
+                        BoundedReader::new(&mut zf, self.archive_opts.max_member_size, self.cancel);
                     match extract_bounded(
                         bounded,
                         self.archive_opts.max_member_size,
@@ -627,11 +630,7 @@ impl<'a> ArchiveContext<'a> {
                             return;
                         }
                         Err(DripError::MemberTooLarge(msg)) => {
-                            self.emit_warning(
-                                child_path,
-                                Some(WarningCode::MemberTooLarge),
-                                msg,
-                            );
+                            self.emit_warning(child_path, Some(WarningCode::MemberTooLarge), msg);
                             return;
                         }
                         Err(_) => continue,
@@ -691,11 +690,8 @@ impl<'a> ArchiveContext<'a> {
                 Ok(mut zf) => {
                     // Buffer decrypted payload up to cap so any ZipCrypto false-positive
                     // read failure can still try remaining password candidates.
-                    let bounded = BoundedReader::new(
-                        &mut zf,
-                        self.archive_opts.max_member_size,
-                        self.cancel,
-                    );
+                    let bounded =
+                        BoundedReader::new(&mut zf, self.archive_opts.max_member_size, self.cancel);
                     match extract_bounded(
                         bounded,
                         self.archive_opts.max_member_size,
@@ -737,7 +733,8 @@ impl<'a> ArchiveContext<'a> {
                 }
                 Err(ref err) if is_zip_encrypted_error(err) => continue,
                 Err(err) => {
-                    let drip_err = DripError::Archive(format!("failed to decrypt ZIP entry: {err}"));
+                    let drip_err =
+                        DripError::Archive(format!("failed to decrypt ZIP entry: {err}"));
                     if let Some(fmt) = known_fmt {
                         self.emit_member_error(child_path, fmt, drip_err);
                     } else {
@@ -784,8 +781,8 @@ impl<'a> ArchiveContext<'a> {
             if self.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let mut entry = entry_res
-                .map_err(|e| DripError::Archive(format!("corrupt TAR entry: {e}")))?;
+            let mut entry =
+                entry_res.map_err(|e| DripError::Archive(format!("corrupt TAR entry: {e}")))?;
 
             let entry_type = entry.header().entry_type();
             if !matches!(entry_type, EntryType::Regular | EntryType::Continuous) {
@@ -932,7 +929,8 @@ impl<'a> ArchiveContext<'a> {
         target_member: Option<&[String]>,
     ) -> Result<(), DripError> {
         reader.seek(SeekFrom::Start(0))?;
-        let header_encrypted = match SevenZArchiveReader::new(&mut reader, SevenZPassword::empty()) {
+        let header_encrypted = match SevenZArchiveReader::new(&mut reader, SevenZPassword::empty())
+        {
             Ok(mut sz) if !sevenz_archive_is_encrypted(sz.archive()) => {
                 return self
                     .scan_sevenz_entries(
@@ -960,9 +958,10 @@ impl<'a> ArchiveContext<'a> {
             }
         };
 
-        let candidates = self.password_candidates(
-            CredentialTarget::archive_member(self.outer_path, &parent_archive_path),
-        );
+        let candidates = self.password_candidates(CredentialTarget::archive_member(
+            self.outer_path,
+            &parent_archive_path,
+        ));
         if candidates.is_empty() {
             return Err(DripError::Encrypted(
                 "encrypted 7z archive requires a password (use --password, --password-file, or --try-default-passwords)"
@@ -1157,9 +1156,7 @@ impl<'a> ArchiveContext<'a> {
                     self.emit_warning(
                         child_path,
                         Some(WarningCode::MemberTooLarge),
-                        format!(
-                            "archive member exceeded max size limit ({max_member_size} bytes)"
-                        ),
+                        format!("archive member exceeded max size limit ({max_member_size} bytes)"),
                     );
                     return Ok(if target_split.is_some() {
                         SevenZEntryDecision::Stop
@@ -1194,7 +1191,8 @@ impl<'a> ArchiveContext<'a> {
                     return Err(SevenZError::PasswordRequired);
                 }
                 if let Err(err) = nested_res {
-                    if probing_password && !header_encrypted && !verified_password && !entry.has_crc {
+                    if probing_password && !header_encrypted && !verified_password && !entry.has_crc
+                    {
                         return Err(SevenZError::PasswordRequired);
                     }
                     self.emit_warning(
@@ -1202,7 +1200,10 @@ impl<'a> ArchiveContext<'a> {
                         err.warning_code().or(Some(WarningCode::Corrupt)),
                         err.to_string(),
                     );
-                } else if probing_password && !header_encrypted && !verified_password && entry.has_crc
+                } else if probing_password
+                    && !header_encrypted
+                    && !verified_password
+                    && entry.has_crc
                 {
                     verified_password = true;
                 }

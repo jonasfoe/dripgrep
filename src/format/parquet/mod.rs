@@ -22,8 +22,8 @@ use crate::matcher::{ColumnFilter, Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
     ArrowScanOptions, BatchSearchPlan, BatchWherePlan, NestedPlan, WherePlan,
-    search_metadata_for_table, search_record_batch_where_with_plan,
-    search_record_batch_with_plan, search_schema_filtered,
+    search_metadata_for_table, search_record_batch_where_with_plan, search_record_batch_with_plan,
+    search_schema_filtered,
 };
 
 pub(super) struct SharedChunkReader<R>(pub(super) Arc<R>);
@@ -107,7 +107,10 @@ fn single_leaf_scalar_type(dt: &DataType) -> Option<DataType> {
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
         | DataType::LargeListView(f) => single_leaf_scalar_type(f.data_type()),
-        DataType::Struct(_) | DataType::Map(_, _) | DataType::Union(_, _) | DataType::RunEndEncoded(_, _) => None,
+        DataType::Struct(_)
+        | DataType::Map(_, _)
+        | DataType::Union(_, _)
+        | DataType::RunEndEncoded(_, _) => None,
         DataType::Dictionary(_, val_dt) => Some((**val_dt).clone()),
         _ => Some(dt.clone()),
     }
@@ -143,13 +146,7 @@ fn collect_leaves_for_pattern(
             for (idx, (af, pf)) in a_fields.iter().zip(pq_fields.iter()).enumerate() {
                 let leaves = count_pq_leaves(pf);
                 if let Some((_, child_plan)) = children.iter().find(|(ci, _)| *ci == idx) {
-                    collect_leaves_for_pattern(
-                        af.data_type(),
-                        pf,
-                        offset,
-                        child_plan,
-                        out_leaves,
-                    );
+                    collect_leaves_for_pattern(af.data_type(), pf, offset, child_plan, out_leaves);
                 }
                 offset += leaves;
             }
@@ -210,13 +207,7 @@ fn collect_leaves_for_where(
                     }
                 }
                 if !child_plans.is_empty() {
-                    collect_leaves_for_where(
-                        af.data_type(),
-                        pf,
-                        offset,
-                        &child_plans,
-                        out_leaves,
-                    );
+                    collect_leaves_for_where(af.data_type(), pf, offset, &child_plans, out_leaves);
                 }
                 offset += leaves;
             }
@@ -309,8 +300,9 @@ fn build_parquet_projection(
                     0,
                 ));
             }
-            let mut plans_by_col: Vec<Vec<(usize, WherePlan)>> =
-                (0..arrow_schema.fields().len()).map(|_| Vec::new()).collect();
+            let mut plans_by_col: Vec<Vec<(usize, WherePlan)>> = (0..arrow_schema.fields().len())
+                .map(|_| Vec::new())
+                .collect();
 
             for (pred_idx, pred) in preds.iter().enumerate() {
                 let mut pred_matched_any = false;
@@ -392,7 +384,6 @@ fn build_parquet_projection(
     }
 }
 
-
 mod prune;
 use prune::prune_parquet_row_groups;
 
@@ -446,8 +437,14 @@ fn search_parquet_headers(
                 }
             }
             entries.sort_unstable();
-            stats.metadata_matches =
-                search_metadata_for_table(path, table, entries.into_iter(), matcher, remaining, sink);
+            stats.metadata_matches = search_metadata_for_table(
+                path,
+                table,
+                entries.into_iter(),
+                matcher,
+                remaining,
+                sink,
+            );
         }
     }
 }
@@ -989,14 +986,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
                         )
                     });
                     search_record_batch_with_plan(
-                        path,
-                        table,
-                        &batch,
-                        row_offset,
-                        matcher,
-                        plan,
-                        remaining,
-                        sink,
+                        path, table, &batch, row_offset, matcher, plan, remaining, sink,
                     )
                 }
                 SearchQuery::Where(preds) => {
@@ -1010,14 +1000,7 @@ fn scan_parquet_sequential<R: ChunkReader + 'static>(
                         )
                     });
                     search_record_batch_where_with_plan(
-                        path,
-                        table,
-                        &batch,
-                        row_offset,
-                        preds,
-                        plan,
-                        remaining,
-                        sink,
+                        path, table, &batch, row_offset, preds, plan, remaining, sink,
                     )
                 }
             };
@@ -1152,7 +1135,10 @@ mod tests {
                     false,
                 ),
             ])
-            .with_metadata(HashMap::from([("dataset".to_owned(), "mzpeak-demo".to_owned())])),
+            .with_metadata(HashMap::from([(
+                "dataset".to_owned(),
+                "mzpeak-demo".to_owned(),
+            )])),
         );
 
         let props = WriterProperties::builder()

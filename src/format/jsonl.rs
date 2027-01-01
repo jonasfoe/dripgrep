@@ -875,9 +875,7 @@ fn build_json_head_table(
                     if seen.insert(k.clone()) {
                         all_cols.push(k.clone());
                         nested_flags.push(is_nested);
-                    } else if is_nested
-                        && let Some(idx) = all_cols.iter().position(|c| c == k)
-                    {
+                    } else if is_nested && let Some(idx) = all_cols.iter().position(|c| c == k) {
                         nested_flags[idx] = true;
                     }
                 }
@@ -1030,7 +1028,11 @@ pub(crate) fn head_json_reader<R: BufRead>(
             let total = items.len() as u64;
             let sample_target = opts.rows.max(1).min(items.len());
             let has_more = total > opts.rows as u64;
-            (items.into_iter().take(sample_target).collect(), Some(total), has_more)
+            (
+                items.into_iter().take(sample_target).collect(),
+                Some(total),
+                has_more,
+            )
         }
         single => {
             let has_more = opts.rows == 0;
@@ -1038,5 +1040,10 @@ pub(crate) fn head_json_reader<R: BufRead>(
         }
     };
 
-    Ok(build_json_head_table(&records, total_rows, has_more_rows, opts))
+    Ok(build_json_head_table(
+        &records,
+        total_rows,
+        has_more_rows,
+        opts,
+    ))
 }

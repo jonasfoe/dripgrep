@@ -9,7 +9,9 @@ fn nested_parquet_testdata_fixtures_search_schema_and_values() {
         .join("..")
         .join("testdata");
     if !testdata.exists() {
-        eprintln!("skipping nested_parquet_testdata_fixtures_search_schema_and_values: ../testdata not present");
+        eprintln!(
+            "skipping nested_parquet_testdata_fixtures_search_schema_and_values: ../testdata not present"
+        );
         return;
     }
 
@@ -104,10 +106,7 @@ fn nested_parquet_testdata_fixtures_search_schema_and_values() {
         .find(|(col, fp, _)| col == "roll_num" && fp.as_deref() == Some("variance"))
         .expect("roll_num.variance schema match");
     let display = format!("{}.{}", roll_hit.0, roll_hit.1.as_deref().unwrap());
-    assert_eq!(
-        &display[roll_hit.2[0].start..roll_hit.2[0].end],
-        "variance"
-    );
+    assert_eq!(&display[roll_hit.2[0].start..roll_hit.2[0].end], "variance");
 }
 
 #[test]
@@ -165,7 +164,10 @@ fn nested_null_masking_and_file_metadata_search() {
 
     let mut metadata = HashMap::new();
     metadata.insert("author".to_owned(), "bio_team".to_owned());
-    metadata.insert("dataset_note".to_owned(), "contains Berlin sample".to_owned());
+    metadata.insert(
+        "dataset_note".to_owned(),
+        "contains Berlin sample".to_owned(),
+    );
 
     let schema = Arc::new(
         Schema::new(vec![
@@ -229,7 +231,13 @@ fn nested_null_masking_and_file_metadata_search() {
         assert_eq!(
             meta_events
                 .iter()
-                .filter(|ev| matches!(ev, SearchEvent::Match { kind: MatchKind::Metadata { .. }, .. }))
+                .filter(|ev| matches!(
+                    ev,
+                    SearchEvent::Match {
+                        kind: MatchKind::Metadata { .. },
+                        ..
+                    }
+                ))
                 .count(),
             2
         );
@@ -287,7 +295,10 @@ fn nested_null_masking_and_file_metadata_search() {
     }
     assert!(err.is_empty());
     let rendered = String::from_utf8(out).unwrap();
-    assert!(rendered.contains(&format!("{}:[metadata]:author: bio_team", pq_path.display())));
+    assert!(rendered.contains(&format!(
+        "{}:[metadata]:author: bio_team",
+        pq_path.display()
+    )));
     assert!(rendered.contains(&format!("{}:0:address.city: Berlin", pq_path.display())));
     assert!(rendered.contains(&format!("{}:1:tags[].name: BobTag", pq_path.display())));
 }
@@ -365,7 +376,10 @@ fn where_predicates_support_typed_globs_mixed_types_and_same_row_and() {
     write_parquet(&path_c, &batch_c);
 
     // 1. `user_id*:1000` finds Int64 in File A (rows 0, 2) AND Utf8 in File B (row 0), skips 10005 and File C
-    let cfg = SearchConfig::new_where(vec!["user_id*:1000".to_owned()], vec![dir.path().to_path_buf()]);
+    let cfg = SearchConfig::new_where(
+        vec!["user_id*:1000".to_owned()],
+        vec![dir.path().to_path_buf()],
+    );
     let events = collect_events(&cfg);
     let hits: Vec<(PathBuf, u64, String, String)> = events
         .iter()
@@ -382,16 +396,26 @@ fn where_predicates_support_typed_globs_mixed_types_and_same_row_and() {
         })
         .collect();
     assert_eq!(hits.len(), 3);
-    assert!(hits.iter().any(|(p, r, c, v)| p == &path_a && *r == 0 && c == "user_id" && v == "1000"));
-    assert!(hits.iter().any(|(p, r, c, v)| p == &path_a && *r == 2 && c == "user_id" && v == "1000"));
-    assert!(hits.iter().any(|(p, r, c, v)| p == &path_b && *r == 0 && c == "user_id_foreign" && v == "1000"));
+    assert!(
+        hits.iter()
+            .any(|(p, r, c, v)| p == &path_a && *r == 0 && c == "user_id" && v == "1000")
+    );
+    assert!(
+        hits.iter()
+            .any(|(p, r, c, v)| p == &path_a && *r == 2 && c == "user_id" && v == "1000")
+    );
+    assert!(
+        hits.iter()
+            .any(|(p, r, c, v)| p == &path_b && *r == 0 && c == "user_id_foreign" && v == "1000")
+    );
     assert!(events.iter().any(|ev| matches!(
         ev,
         SearchEvent::End { path, stats, .. } if path == &path_c && stats.rows_scanned == 0
     )));
 
     // 2. Nested struct glob `*user_id*:1000` matches `payload.user_id` too
-    let nested_cfg = SearchConfig::new_where(vec!["*user_id*:1000".to_owned()], vec![path_a.clone()]);
+    let nested_cfg =
+        SearchConfig::new_where(vec!["*user_id*:1000".to_owned()], vec![path_a.clone()]);
     let nested_events = collect_events(&nested_cfg);
     assert!(nested_events.iter().any(|ev| matches!(
         ev,
@@ -497,15 +521,22 @@ fn map_brackets_and_nested_struct_values_and_where() {
     ]);
     let val_builder = StructBuilder::new(
         val_fields.clone(),
-        vec![Box::new(StringBuilder::new()), Box::new(StringBuilder::new())],
+        vec![
+            Box::new(StringBuilder::new()),
+            Box::new(StringBuilder::new()),
+        ],
     );
     let mut map_builder = MapBuilder::new(None, StringBuilder::new(), val_builder);
 
     map_builder.keys().append_value("hq");
     {
         let vb = map_builder.values();
-        vb.field_builder::<StringBuilder>(0).unwrap().append_value("Berlin");
-        vb.field_builder::<StringBuilder>(1).unwrap().append_value("secret_raw_html");
+        vb.field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("Berlin");
+        vb.field_builder::<StringBuilder>(1)
+            .unwrap()
+            .append_value("secret_raw_html");
         vb.append(true);
     }
     map_builder.append(true).unwrap();
@@ -513,8 +544,12 @@ fn map_brackets_and_nested_struct_values_and_where() {
     map_builder.keys().append_value("branch");
     {
         let vb = map_builder.values();
-        vb.field_builder::<StringBuilder>(0).unwrap().append_value("Paris");
-        vb.field_builder::<StringBuilder>(1).unwrap().append_value("main_office");
+        vb.field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("Paris");
+        vb.field_builder::<StringBuilder>(1)
+            .unwrap()
+            .append_value("main_office");
         vb.append(true);
     }
     map_builder.append(true).unwrap();
@@ -566,7 +601,10 @@ fn map_brackets_and_nested_struct_values_and_where() {
         col_cfg.columns = vec!["attrs[].value.city".to_owned()];
         let col_evs = collect_events(&col_cfg);
         assert_eq!(
-            col_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            col_evs
+                .iter()
+                .filter(|e| matches!(e, SearchEvent::Match { .. }))
+                .count(),
             1
         );
         assert!(col_evs.iter().any(|ev| matches!(
@@ -697,7 +735,10 @@ fn duckdb_nested_struct_list_array_map_parity() {
     col_cfg.columns = vec!["address.city".to_owned()];
     let col_evs = collect_events(&col_cfg);
     assert_eq!(
-        col_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+        col_evs
+            .iter()
+            .filter(|e| matches!(e, SearchEvent::Match { .. }))
+            .count(),
         1
     );
 
@@ -721,15 +762,18 @@ fn duckdb_nested_struct_list_array_map_parity() {
     );
     let multi_evs = collect_events(&where_multi);
     assert_eq!(
-        multi_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+        multi_evs
+            .iter()
+            .filter(|e| matches!(e, SearchEvent::Match { .. }))
+            .count(),
         2
     );
 }
 
 #[test]
 fn column_path_glob_subtree_and_case_sensitivity() {
-    use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
     use arrow_array::ArrayRef;
+    use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
 
     let dir = tempdir().unwrap();
 
@@ -740,16 +784,29 @@ fn column_path_glob_subtree_and_case_sensitivity() {
     ]);
     let mut addr_builder = StructBuilder::new(
         addr_fields.clone(),
-        vec![Box::new(StringBuilder::new()), Box::new(StringBuilder::new())],
+        vec![
+            Box::new(StringBuilder::new()),
+            Box::new(StringBuilder::new()),
+        ],
     );
-    addr_builder.field_builder::<StringBuilder>(0).unwrap().append_value("Berlin");
-    addr_builder.field_builder::<StringBuilder>(1).unwrap().append_value("Berlin_notes");
+    addr_builder
+        .field_builder::<StringBuilder>(0)
+        .unwrap()
+        .append_value("Berlin");
+    addr_builder
+        .field_builder::<StringBuilder>(1)
+        .unwrap()
+        .append_value("Berlin_notes");
     addr_builder.append(true);
 
     let tag_fields = arrow_schema::Fields::from(vec![Field::new("name", DataType::Utf8, false)]);
     let tag_sb = StructBuilder::new(tag_fields.clone(), vec![Box::new(StringBuilder::new())]);
     let mut tags_builder = ListBuilder::new(tag_sb);
-    tags_builder.values().field_builder::<StringBuilder>(0).unwrap().append_value("BerlinTag");
+    tags_builder
+        .values()
+        .field_builder::<StringBuilder>(0)
+        .unwrap()
+        .append_value("BerlinTag");
     tags_builder.values().append(true);
     tags_builder.append(true);
 
@@ -758,7 +815,11 @@ fn column_path_glob_subtree_and_case_sensitivity() {
         Field::new("address", DataType::Struct(addr_fields), false),
         Field::new(
             "tags",
-            DataType::List(Arc::new(Field::new("item", DataType::Struct(tag_fields), true))),
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(tag_fields),
+                true,
+            ))),
             false,
         ),
         Field::new("Email", DataType::Utf8, false),
@@ -812,7 +873,10 @@ fn column_path_glob_subtree_and_case_sensitivity() {
         sub_cfg.columns = vec!["address".to_owned()];
         let sub_evs = collect_events(&sub_cfg);
         assert_eq!(
-            sub_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            sub_evs
+                .iter()
+                .filter(|e| matches!(e, SearchEvent::Match { .. }))
+                .count(),
             2
         );
 
@@ -822,7 +886,10 @@ fn column_path_glob_subtree_and_case_sensitivity() {
         leaf_cfg.columns = vec!["address.city".to_owned()];
         let leaf_evs = collect_events(&leaf_cfg);
         assert_eq!(
-            leaf_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            leaf_evs
+                .iter()
+                .filter(|e| matches!(e, SearchEvent::Match { .. }))
+                .count(),
             1
         );
         assert!(leaf_evs.iter().any(|ev| matches!(
@@ -839,7 +906,10 @@ fn column_path_glob_subtree_and_case_sensitivity() {
         glob_cfg.columns = vec!["*.city".to_owned(), "tags[].name".to_owned()];
         let glob_evs = collect_events(&glob_cfg);
         assert_eq!(
-            glob_evs.iter().filter(|e| matches!(e, SearchEvent::Match { .. })).count(),
+            glob_evs
+                .iter()
+                .filter(|e| matches!(e, SearchEvent::Match { .. }))
+                .count(),
             2
         );
     }
@@ -947,7 +1017,10 @@ fn max_field_depth_default_warning_and_explicit_overrides() {
         cfg.threads = threads;
         let mut events = Vec::new();
         let summary = search_paths(&cfg, &mut |ev| events.push(ev)).unwrap();
-        assert_eq!(summary.warnings, 1, "expected 1 warning for jsonl j={threads}");
+        assert_eq!(
+            summary.warnings, 1,
+            "expected 1 warning for jsonl j={threads}"
+        );
         assert_eq!(summary.total_matches, 1);
         let warnings: Vec<_> = events
             .iter()
@@ -974,7 +1047,10 @@ fn max_field_depth_default_warning_and_explicit_overrides() {
             .unwrap();
         assert!(out.status.success());
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains("\"code\":\"depth_truncated\""), "got: {stdout}");
+        assert!(
+            stdout.contains("\"code\":\"depth_truncated\""),
+            "got: {stdout}"
+        );
     }
 
     // 2. Depth-6 Parquet & Arrow IPC under default safety cap: finds both shallow + deep_hit, 0 warnings
@@ -1066,7 +1142,8 @@ fn binary_as_utf8_searches_valid_utf8_and_skips_invalid_across_engines() {
     let dir = tempdir().unwrap();
 
     // 1. Parquet with Binary, LargeBinary, FixedSizeBinary(4), and nested Struct<Binary>
-    let inner_fields = arrow_schema::Fields::from(vec![Field::new("blob", DataType::Binary, false)]);
+    let inner_fields =
+        arrow_schema::Fields::from(vec![Field::new("blob", DataType::Binary, false)]);
     let pq_schema = Arc::new(Schema::new(vec![
         Field::new("raw_bin", DataType::Binary, false),
         Field::new("large_bin", DataType::LargeBinary, false),
@@ -1144,11 +1221,8 @@ fn binary_as_utf8_searches_valid_utf8_and_skips_invalid_across_engines() {
     let sqlite_path = dir.path().join("blobs.sqlite");
     {
         let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
-        conn.execute(
-            "CREATE TABLE items (id INTEGER, payload BLOB)",
-            [],
-        )
-        .unwrap();
+        conn.execute("CREATE TABLE items (id INTEGER, payload BLOB)", [])
+            .unwrap();
         conn.execute(
             "INSERT INTO items (id, payload) VALUES (?1, ?2), (?3, ?4)",
             rusqlite::params![
@@ -1163,13 +1237,19 @@ fn binary_as_utf8_searches_valid_utf8_and_skips_invalid_across_engines() {
 
     // 4. Default search and --all-types both skip binary columns
     for all_types in [false, true] {
-        let mut cfg = SearchConfig::new("needle|TAG1", vec![pq_path.clone(), ipc_path.clone(), sqlite_path.clone()]);
+        let mut cfg = SearchConfig::new(
+            "needle|TAG1",
+            vec![pq_path.clone(), ipc_path.clone(), sqlite_path.clone()],
+        );
         cfg.all_types = all_types;
         let evs = collect_events(&cfg);
         assert!(
             !evs.iter().any(|ev| matches!(
                 ev,
-                SearchEvent::Match { kind: MatchKind::Value { .. }, .. }
+                SearchEvent::Match {
+                    kind: MatchKind::Value { .. },
+                    ..
+                }
             )),
             "binary columns should be skipped by default (all_types={all_types}): {evs:?}"
         );
@@ -1195,14 +1275,34 @@ fn binary_as_utf8_searches_valid_utf8_and_skips_invalid_across_engines() {
         .filter(|v| v["type"] == "match" && v["kind"] == "value")
         .collect();
 
-    assert!(matches.iter().any(|m| m["column"] == "raw_bin" && m["value"] == "alpha_needle"));
-    assert!(matches.iter().any(|m| m["column"] == "large_bin" && m["value"] == "large_needle_ok"));
-    assert!(matches.iter().any(|m| m["column"] == "fixed_bin" && m["value"] == "TAG1"));
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["column"] == "raw_bin" && m["value"] == "alpha_needle")
+    );
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["column"] == "large_bin" && m["value"] == "large_needle_ok")
+    );
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["column"] == "fixed_bin" && m["value"] == "TAG1")
+    );
     assert!(matches.iter().any(|m| {
         m["column"] == "nested" && m["field_path"] == "blob" && m["value"] == "nested_needle"
     }));
-    assert!(matches.iter().any(|m| m["column"] == "payload" && m["value"] == "ipc_needle_hit"));
-    assert!(matches.iter().any(|m| m["column"] == "payload" && m["value"] == "sqlite_needle_hit"));
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["column"] == "payload" && m["value"] == "ipc_needle_hit")
+    );
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["column"] == "payload" && m["value"] == "sqlite_needle_hit")
+    );
     assert!(
         !matches
             .iter()
@@ -1398,7 +1498,10 @@ fn parquet_row_group_minmax_bloom_dictionary_pruning_and_fallback() {
     null_pat_cfg.columns = vec!["notes".to_owned()];
     check_rows_scanned(&null_pat_cfg, 10, 17);
     check_rows_scanned(
-        &SearchConfig::new_where(vec!["notes:sparse_note_hit".to_owned()], vec![stats_path.clone()]),
+        &SearchConfig::new_where(
+            vec!["notes:sparse_note_hit".to_owned()],
+            vec![stats_path.clone()],
+        ),
         10,
         17,
     );
@@ -1495,7 +1598,10 @@ fn parquet_row_group_minmax_bloom_dictionary_pruning_and_fallback() {
         w.close().unwrap();
     }
 
-    let fb_evs = collect_events(&SearchConfig::new("fallback_page_needle_target", vec![fb_path]));
+    let fb_evs = collect_events(&SearchConfig::new(
+        "fallback_page_needle_target",
+        vec![fb_path],
+    ));
     assert!(
         fb_evs.iter().any(|ev| matches!(
             ev,
@@ -1653,7 +1759,13 @@ fn duckdb_where_exact_64bit_int_and_mixed_nested_decimal_variant() {
     assert_eq!(
         dec_evs
             .iter()
-            .filter(|ev| matches!(ev, SearchEvent::Match { kind: MatchKind::Value { .. }, .. }))
+            .filter(|ev| matches!(
+                ev,
+                SearchEvent::Match {
+                    kind: MatchKind::Value { .. },
+                    ..
+                }
+            ))
             .count(),
         2,
         "expected nested + decimal matches: {dec_evs:?}"
@@ -1667,7 +1779,13 @@ fn duckdb_where_exact_64bit_int_and_mixed_nested_decimal_variant() {
     assert_eq!(
         var_evs
             .iter()
-            .filter(|ev| matches!(ev, SearchEvent::Match { kind: MatchKind::Value { .. }, .. }))
+            .filter(|ev| matches!(
+                ev,
+                SearchEvent::Match {
+                    kind: MatchKind::Value { .. },
+                    ..
+                }
+            ))
             .count(),
         2,
         "expected nested + variant matches: {var_evs:?}"
@@ -1730,7 +1848,3 @@ fn where_respects_fixed_strings_and_rejects_non_value_scopes() {
         );
     }
 }
-
-
-
-

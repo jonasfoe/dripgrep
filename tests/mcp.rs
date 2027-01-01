@@ -222,9 +222,9 @@ fn mcp_catalog_search_where_and_confinement() {
     // 3. where
     assert_eq!(resps[2]["result"]["isError"], false);
     let where_text = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(where_text.starts_with(
-        "store.sqlite\n  orders:\n    row 0: user_id=101 | status=failed"
-    ));
+    assert!(
+        where_text.starts_with("store.sqlite\n  orders:\n    row 0: user_id=101 | status=failed")
+    );
 
     // 4. absolute outside path rejected
     assert_eq!(resps[3]["result"]["isError"], true);
@@ -297,7 +297,11 @@ fn mcp_cli_subprocess_smoke_test() {
     }
 
     let output = child.wait_with_output().expect("wait for mcp child");
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let lines: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -425,15 +429,21 @@ z_events.csv
         .to_string(),
     ];
     let tbl_resps = send_requests(vec![ws.path().to_path_buf()], &table_reqs);
-    let t_cat = tbl_resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let t_cat = tbl_resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(t_cat.contains("payments"));
     assert!(!t_cat.contains("refunds"));
     assert!(!t_cat.contains("a_alerts.csv"));
-    let t_search = tbl_resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let t_search = tbl_resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(t_search.contains("payments:"));
     assert!(!t_search.contains("refunds"));
     assert!(!t_search.contains("z_events.csv"));
-    let t_where = tbl_resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let t_where = tbl_resps[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert_eq!(
         t_where,
         "m_app.sqlite\n  payments:\n    row 0: status=failed\n[scanned 3 files (2 csv, 1 sqlite)]"
@@ -969,7 +979,11 @@ fn mcp_virtual_archive_member_paths_and_confinement() {
 
     // Build outside archive + symlink escape inside workspace
     let outside_zip = outside.path().join("secret.zip");
-    fs::write(&outside_zip, build_stored_zip(&[("secret.csv", b"k,v\nsecret,1\n")])).unwrap();
+    fs::write(
+        &outside_zip,
+        build_stored_zip(&[("secret.csv", b"k,v\nsecret,1\n")]),
+    )
+    .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_zip, ws.path().join("link_escape.zip")).unwrap();
 
@@ -1043,8 +1057,14 @@ fn mcp_virtual_archive_member_paths_and_confinement() {
     for (idx, resp) in resps.iter().enumerate().take(4) {
         assert_eq!(resp["result"]["isError"], false, "resp {idx}: {resp}");
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("bundle.zip!/target.csv"), "resp {idx}: {text}");
-        assert!(!text.contains("sibling.csv"), "resp {idx} leaked sibling: {text}");
+        assert!(
+            text.contains("bundle.zip!/target.csv"),
+            "resp {idx}: {text}"
+        );
+        assert!(
+            !text.contains("sibling.csv"),
+            "resp {idx} leaked sibling: {text}"
+        );
     }
 
     // 5. nested outer.tar!/inner.zip!/deep.csv
@@ -1057,13 +1077,19 @@ fn mcp_virtual_archive_member_paths_and_confinement() {
     // 6. missing member emits warning
     assert_eq!(resps[5]["result"]["isError"], false);
     let miss_txt = resps[5]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(miss_txt.contains("archive member not found"), "miss: {miss_txt}");
+    assert!(
+        miss_txt.contains("archive member not found"),
+        "miss: {miss_txt}"
+    );
 
     // 7-8. outside absolute and traversal archive paths rejected
     for idx in [6, 7] {
         assert_eq!(resps[idx]["result"]["isError"], true);
         let t = resps[idx]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(t.contains("outside allowed MCP workspace root"), "resp {idx}: {t}");
+        assert!(
+            t.contains("outside allowed MCP workspace root"),
+            "resp {idx}: {t}"
+        );
     }
 
     // 9-10. `..` and empty member segments rejected
@@ -1078,7 +1104,10 @@ fn mcp_virtual_archive_member_paths_and_confinement() {
     {
         assert_eq!(resps[10]["result"]["isError"], true);
         let t = resps[10]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(t.contains("outside allowed MCP workspace root"), "symlink: {t}");
+        assert!(
+            t.contains("outside allowed MCP workspace root"),
+            "symlink: {t}"
+        );
     }
 }
 
@@ -1220,24 +1249,33 @@ fn mcp_output_mode_files_and_count_and_instructions() {
 
     // 1. initialize instructions mention archive!/member and output_mode
     let instr = resps[0]["result"]["instructions"].as_str().unwrap();
-    assert!(instr.contains("archive!/member"), "instructions missing archive!/member: {instr}");
-    assert!(instr.contains("output_mode"), "instructions missing output_mode: {instr}");
+    assert!(
+        instr.contains("archive!/member"),
+        "instructions missing archive!/member: {instr}"
+    );
+    assert!(
+        instr.contains("output_mode"),
+        "instructions missing output_mode: {instr}"
+    );
 
     // 2. tools/list exposes output_mode enum on search and where and schema-less CSV note on catalog
     let tools = resps[1]["result"]["tools"].as_array().unwrap();
-    let catalog_desc = tools
-        .iter()
-        .find(|t| t["name"] == "catalog")
-        .unwrap()["description"]
+    let catalog_desc = tools.iter().find(|t| t["name"] == "catalog").unwrap()["description"]
         .as_str()
         .unwrap();
-    assert!(catalog_desc.contains("utf8"), "catalog desc: {catalog_desc}");
+    assert!(
+        catalog_desc.contains("utf8"),
+        "catalog desc: {catalog_desc}"
+    );
     for name in ["search", "where"] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
         let mode_enum = tool["inputSchema"]["properties"]["output_mode"]["enum"]
             .as_array()
             .unwrap();
-        assert_eq!(mode_enum, &vec![json!("matches"), json!("files"), json!("count")]);
+        assert_eq!(
+            mode_enum,
+            &vec![json!("matches"), json!("files"), json!("count")]
+        );
     }
 
     // 3. search output_mode: "files" returns sorted relative paths + archive!/member, omits miss.csv, includes warning
@@ -1254,7 +1292,10 @@ fn mcp_output_mode_files_and_count_and_instructions() {
     // 4. where output_mode: "files" honors max_total_matches
     assert_eq!(resps[3]["result"]["isError"], false);
     let files_trunc = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(files_trunc.contains("[truncated at 1 files;"), "trunc: {files_trunc}");
+    assert!(
+        files_trunc.contains("[truncated at 1 files;"),
+        "trunc: {files_trunc}"
+    );
 
     // 5. search output_mode: "count" reports full uncapped count (30 > 25) and archive count (2)
     assert_eq!(resps[4]["result"]["isError"], false);
@@ -1263,7 +1304,10 @@ fn mcp_output_mode_files_and_count_and_instructions() {
         count_txt.starts_with("events.parquet: 30\nmany.csv: 30\npack.zip!/inner.csv: 2\n"),
         "count: {count_txt}"
     );
-    assert!(!count_txt.contains(">="), "uncapped count should not mark >=: {count_txt}");
+    assert!(
+        !count_txt.contains(">="),
+        "uncapped count should not mark >=: {count_txt}"
+    );
     assert!(!count_txt.contains("miss.csv"));
     assert!(count_txt.contains("broken.parquet"));
 
@@ -1293,8 +1337,14 @@ fn mcp_output_mode_files_and_count_and_instructions() {
         exact_txt.starts_with("events.parquet: 30\nmany.csv: 30\npack.zip!/inner.csv: 2\n"),
         "exact: {exact_txt}"
     );
-    assert!(!exact_txt.contains(">="), "exact boundary falsely flagged: {exact_txt}");
-    assert!(!exact_txt.contains("counts marked"), "exact boundary emitted footer: {exact_txt}");
+    assert!(
+        !exact_txt.contains(">="),
+        "exact boundary falsely flagged: {exact_txt}"
+    );
+    assert!(
+        !exact_txt.contains("counts marked"),
+        "exact boundary emitted footer: {exact_txt}"
+    );
 
     // 9. matches mode annotates capped file headers and emits footer while leaving small files clean
     assert_eq!(resps[8]["result"]["isError"], false);
@@ -1346,7 +1396,11 @@ fn mcp_advertises_all_formats_enums_neutral_language_and_coverage() {
     fs::write(ws.path().join("legacy.xls"), b"fake xls bytes").unwrap();
 
     // Numeric-only parquet (no text columns)
-    let num_schema = Arc::new(Schema::new(vec![Field::new("code", DataType::Int64, false)]));
+    let num_schema = Arc::new(Schema::new(vec![Field::new(
+        "code",
+        DataType::Int64,
+        false,
+    )]));
     let num_batch = RecordBatch::try_new(
         num_schema,
         vec![Arc::new(Int64Array::from(vec![1001, 1002]))],
@@ -1364,7 +1418,9 @@ fn mcp_advertises_all_formats_enums_neutral_language_and_coverage() {
             header.set_size(data.len() as u64);
             header.set_mode(0o644);
             header.set_cksum();
-            builder.append_data(&mut header, "inner.csv", &data[..]).unwrap();
+            builder
+                .append_data(&mut header, "inner.csv", &data[..])
+                .unwrap();
             builder.finish().unwrap();
         }
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1492,47 +1548,109 @@ fn mcp_advertises_all_formats_enums_neutral_language_and_coverage() {
 
     // 2. Directory walk coverage footer & MCP-native compressed archive hint
     let walk_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(walk_txt.contains("search_zip: true"), "missing search_zip hint: {walk_txt}");
-    assert!(walk_txt.contains("1 json (types:[\"json\"])"), "missing json skip: {walk_txt}");
-    assert!(walk_txt.contains("1 compressed archive (search_zip:true)"), "missing archive skip: {walk_txt}");
-    assert!(walk_txt.contains("1 unsupported (.xls: 1)"), "missing xls unsupported: {walk_txt}");
+    assert!(
+        walk_txt.contains("search_zip: true"),
+        "missing search_zip hint: {walk_txt}"
+    );
+    assert!(
+        walk_txt.contains("1 json (types:[\"json\"])"),
+        "missing json skip: {walk_txt}"
+    );
+    assert!(
+        walk_txt.contains("1 compressed archive (search_zip:true)"),
+        "missing archive skip: {walk_txt}"
+    );
+    assert!(
+        walk_txt.contains("1 unsupported (.xls: 1)"),
+        "missing xls unsupported: {walk_txt}"
+    );
 
     // 3. Explicit .json auto-enables across all 4 tools
-    assert!(resps[2]["result"]["content"][0]["text"].as_str().unwrap().contains("berlin"));
-    assert!(resps[3]["result"]["content"][0]["text"].as_str().unwrap().contains("items.json [json"));
-    assert!(resps[4]["result"]["content"][0]["text"].as_str().unwrap().contains("items.json"));
-    assert!(resps[5]["result"]["content"][0]["text"].as_str().unwrap().contains("id=20"));
+    assert!(
+        resps[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("berlin")
+    );
+    assert!(
+        resps[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("items.json [json")
+    );
+    assert!(
+        resps[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("items.json")
+    );
+    assert!(
+        resps[5]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("id=20")
+    );
 
     // 4. Explicit unsupported .xls warns cleanly without CLI flags
     let xls_txt = resps[6]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(xls_txt.contains("legacy.xls: unsupported file format"), "unexpected xls warning: {xls_txt}");
-    assert!(!xls_txt.contains("--type-list"), "CLI flag leaked into MCP warning: {xls_txt}");
+    assert!(
+        xls_txt.contains("legacy.xls: unsupported file format"),
+        "unexpected xls warning: {xls_txt}"
+    );
+    assert!(
+        !xls_txt.contains("--type-list"),
+        "CLI flag leaked into MCP warning: {xls_txt}"
+    );
 
     // 5. Explicit filtered .csv translates --no-text -> no_text: true
     let filt_txt = resps[7]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(filt_txt.contains("no_text: true"), "missing MCP param hint: {filt_txt}");
-    assert!(!filt_txt.contains("--no-text"), "CLI flag leaked into MCP warning: {filt_txt}");
+    assert!(
+        filt_txt.contains("no_text: true"),
+        "missing MCP param hint: {filt_txt}"
+    );
+    assert!(
+        !filt_txt.contains("--no-text"),
+        "CLI flag leaked into MCP warning: {filt_txt}"
+    );
 
     // 6. Numeric-only parquet 0-match emits all_types hint
     let num_txt = resps[8]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(num_txt.contains("No matches found."));
-    assert!(num_txt.contains("all_types: true"), "missing all_types hint: {num_txt}");
+    assert!(
+        num_txt.contains("all_types: true"),
+        "missing all_types hint: {num_txt}"
+    );
 
     // 7. Truncated catalog marks stopped early
     let trunc_cat = resps[9]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(trunc_cat.contains("stopped early"), "missing stopped early marker: {trunc_cat}");
+    assert!(
+        trunc_cat.contains("stopped early"),
+        "missing stopped early marker: {trunc_cat}"
+    );
 }
 
 #[test]
 fn mcp_supports_glob_hidden_max_depth_and_word_regexp() {
     let ws = tempdir().expect("workspace tempdir");
-    fs::write(ws.path().join("keep.csv"), "id,code,note\n1,US,Region: US\n2,AUSTRALIA,miss\n").unwrap();
+    fs::write(
+        ws.path().join("keep.csv"),
+        "id,code,note\n1,US,Region: US\n2,AUSTRALIA,miss\n",
+    )
+    .unwrap();
     fs::write(ws.path().join("skip.csv"), "id,code,note\n1,US,skipfile\n").unwrap();
     fs::write(ws.path().join(".hidden.csv"), "id,city\n1,oslo\n").unwrap();
     fs::create_dir_all(ws.path().join(".git")).unwrap();
-    fs::write(ws.path().join(".git").join("secret.csv"), "id,city\n1,gitsecret\n").unwrap();
+    fs::write(
+        ws.path().join(".git").join("secret.csv"),
+        "id,city\n1,gitsecret\n",
+    )
+    .unwrap();
     fs::create_dir_all(ws.path().join("a").join("b")).unwrap();
-    fs::write(ws.path().join("a").join("b").join("deep.csv"), "id,city\n1,tokyo\n").unwrap();
+    fs::write(
+        ws.path().join("a").join("b").join("deep.csv"),
+        "id,city\n1,tokyo\n",
+    )
+    .unwrap();
 
     let reqs = vec![
         // 0: glob include + negate
@@ -1596,7 +1714,10 @@ fn mcp_supports_glob_hidden_max_depth_and_word_regexp() {
 
     let h_on = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(h_on.contains(".hidden.csv"), "{h_on}");
-    assert!(!h_on.contains("secret.csv"), ".git/ must remain skipped: {h_on}");
+    assert!(
+        !h_on.contains("secret.csv"),
+        ".git/ must remain skipped: {h_on}"
+    );
 
     let depth_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(depth_txt.contains("No matches found."), "{depth_txt}");
@@ -1668,8 +1789,14 @@ fn mcp_multi_root_round_trip_duplicate_basenames_and_uniform_outside_error() {
     let resps = send_requests(vec![root_a, root_b], &reqs);
 
     let search_txt = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(search_txt.contains("proj-a/data/items.csv"), "got: {search_txt}");
-    assert!(search_txt.contains("proj-b/data/items.csv"), "got: {search_txt}");
+    assert!(
+        search_txt.contains("proj-a/data/items.csv"),
+        "got: {search_txt}"
+    );
+    assert!(
+        search_txt.contains("proj-b/data/items.csv"),
+        "got: {search_txt}"
+    );
 
     let head_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(head_txt.contains("beta_hit"), "got: {head_txt}");
@@ -1678,7 +1805,10 @@ fn mcp_multi_root_round_trip_duplicate_basenames_and_uniform_outside_error() {
     for idx in [2, 3] {
         assert_eq!(resps[idx]["result"]["isError"], true);
         let t = resps[idx]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(t.contains("outside allowed MCP workspace root"), "resp {idx}: {t}");
+        assert!(
+            t.contains("outside allowed MCP workspace root"),
+            "resp {idx}: {t}"
+        );
     }
 
     assert_eq!(resps[4]["result"]["isError"], true);
@@ -1693,7 +1823,10 @@ fn mcp_multi_root_round_trip_duplicate_basenames_and_uniform_outside_error() {
     assert!(props.contains_key("max_depth"));
 
     let instructions = resps[6]["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("workspace-confined"), "got: {instructions}");
+    assert!(
+        instructions.contains("workspace-confined"),
+        "got: {instructions}"
+    );
     assert!(instructions.contains("proj-a/data"), "got: {instructions}");
     assert!(instructions.contains("proj-b/data"), "got: {instructions}");
 }
@@ -1745,24 +1878,44 @@ fn mcp_allow_any_path_permits_explicit_outside_paths_while_defaulting_to_root() 
         .collect();
 
     let instructions = resps[0]["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("any readable filesystem path"), "got: {instructions}");
-    assert!(!instructions.contains("workspace-confined"), "got: {instructions}");
+    assert!(
+        instructions.contains("any readable filesystem path"),
+        "got: {instructions}"
+    );
+    assert!(
+        !instructions.contains("workspace-confined"),
+        "got: {instructions}"
+    );
 
     let tools = resps[1]["result"]["tools"].as_array().unwrap();
     for tool in tools {
         let paths_desc = tool["inputSchema"]["properties"]["paths"]["description"]
             .as_str()
             .unwrap();
-        assert!(paths_desc.contains("any readable path"), "tool {}: {paths_desc}", tool["name"]);
-        assert!(!paths_desc.contains("inside allowed workspace root"), "tool {}: {paths_desc}", tool["name"]);
+        assert!(
+            paths_desc.contains("any readable path"),
+            "tool {}: {paths_desc}",
+            tool["name"]
+        );
+        assert!(
+            !paths_desc.contains("inside allowed workspace root"),
+            "tool {}: {paths_desc}",
+            tool["name"]
+        );
     }
 
     let def_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(def_txt.contains("in_marker"), "default omitted paths should stay at root: {def_txt}");
+    assert!(
+        def_txt.contains("in_marker"),
+        "default omitted paths should stay at root: {def_txt}"
+    );
     assert!(!def_txt.contains("out_marker"));
 
     let ext_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(ext_txt.contains("out_marker"), "explicit outside path should work with allow_any_path: {ext_txt}");
+    assert!(
+        ext_txt.contains("out_marker"),
+        "explicit outside path should work with allow_any_path: {ext_txt}"
+    );
 }
 
 #[test]
@@ -1843,12 +1996,21 @@ fn mcp_defers_pipelined_tools_call_until_roots_list_response() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(msgs.len(), 3, "expected initialize, roots/list, deferred tools/call: {msgs:?}");
+    assert_eq!(
+        msgs.len(),
+        3,
+        "expected initialize, roots/list, deferred tools/call: {msgs:?}"
+    );
     assert_eq!(msgs[0]["id"], 1);
     assert_eq!(msgs[1]["method"], "roots/list");
     assert_eq!(msgs[2]["id"], 2);
     let txt = msgs[2]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(txt.contains("client_marker"), "expected match from dynamic client root: {txt}");
-    assert!(!txt.contains("fallback_marker"), "must not search fallback cwd: {txt}");
+    assert!(
+        txt.contains("client_marker"),
+        "expected match from dynamic client root: {txt}"
+    );
+    assert!(
+        !txt.contains("fallback_marker"),
+        "must not search fallback cwd: {txt}"
+    );
 }
-

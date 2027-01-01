@@ -3,8 +3,8 @@ use std::path::Path;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, DictionaryArray, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
@@ -17,9 +17,8 @@ use crate::matcher::{ColumnFilter, Matcher};
 use crate::model::{MatchKind, MatchSpan, SearchEvent};
 
 use super::{
-    ArrowScanOptions, DictKeyIndex, format_full_column_path, is_binary_type,
-    is_nested_container, is_printable_scalar_type, is_searchable_text_type, join_field_path,
-    scalar_text_at,
+    ArrowScanOptions, DictKeyIndex, format_full_column_path, is_binary_type, is_nested_container,
+    is_printable_scalar_type, is_searchable_text_type, join_field_path, scalar_text_at,
 };
 
 pub fn search_record_batch(
@@ -153,7 +152,9 @@ pub(crate) fn search_record_batch_with_options_filtered(
     }
     let schema = batch.schema();
     let plan = BatchSearchPlan::build(schema.as_ref(), col_filter, scan, depth_truncated);
-    search_record_batch_with_plan(path, table, batch, row_offset, matcher, &plan, remaining, sink)
+    search_record_batch_with_plan(
+        path, table, batch, row_offset, matcher, &plan, remaining, sink,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,7 +579,11 @@ impl<'a> BoundNestedArray<'a> {
                 let bound_children = children
                     .iter()
                     .map(|(child_idx, child_plan)| {
-                        Self::bind(struct_arr.column(*child_idx).as_ref(), child_plan, binary_as_utf8)
+                        Self::bind(
+                            struct_arr.column(*child_idx).as_ref(),
+                            child_plan,
+                            binary_as_utf8,
+                        )
                     })
                     .collect();
                 Self::Struct {
@@ -590,47 +595,67 @@ impl<'a> BoundNestedArray<'a> {
                 let list_arr = array.as_list::<i32>();
                 Self::List {
                     list_arr,
-                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                    inner: Box::new(Self::bind(
+                        list_arr.values().as_ref(),
+                        inner,
+                        binary_as_utf8,
+                    )),
                 }
             }
             NestedPlan::LargeList(inner) => {
                 let list_arr = array.as_list::<i64>();
                 Self::LargeList {
                     list_arr,
-                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                    inner: Box::new(Self::bind(
+                        list_arr.values().as_ref(),
+                        inner,
+                        binary_as_utf8,
+                    )),
                 }
             }
             NestedPlan::FixedSizeList(inner) => {
                 let list_arr = array.as_fixed_size_list();
                 Self::FixedSizeList {
                     list_arr,
-                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                    inner: Box::new(Self::bind(
+                        list_arr.values().as_ref(),
+                        inner,
+                        binary_as_utf8,
+                    )),
                 }
             }
             NestedPlan::ListView(inner) => {
                 let list_arr = array.as_list_view::<i32>();
                 Self::ListView {
                     list_arr,
-                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                    inner: Box::new(Self::bind(
+                        list_arr.values().as_ref(),
+                        inner,
+                        binary_as_utf8,
+                    )),
                 }
             }
             NestedPlan::LargeListView(inner) => {
                 let list_arr = array.as_list_view::<i64>();
                 Self::LargeListView {
                     list_arr,
-                    inner: Box::new(Self::bind(list_arr.values().as_ref(), inner, binary_as_utf8)),
+                    inner: Box::new(Self::bind(
+                        list_arr.values().as_ref(),
+                        inner,
+                        binary_as_utf8,
+                    )),
                 }
             }
             NestedPlan::Map { key, value } => {
                 let map_arr = array.as_map();
                 Self::Map {
                     map_arr,
-                    key: key
-                        .as_deref()
-                        .map(|kp| Box::new(Self::bind(map_arr.keys().as_ref(), kp, binary_as_utf8))),
-                    value: value
-                        .as_deref()
-                        .map(|vp| Box::new(Self::bind(map_arr.values().as_ref(), vp, binary_as_utf8))),
+                    key: key.as_deref().map(|kp| {
+                        Box::new(Self::bind(map_arr.keys().as_ref(), kp, binary_as_utf8))
+                    }),
+                    value: value.as_deref().map(|vp| {
+                        Box::new(Self::bind(map_arr.values().as_ref(), vp, binary_as_utf8))
+                    }),
                 }
             }
         }
@@ -1392,11 +1417,21 @@ mod tests {
                 Box::new(StringBuilder::new()),
             ],
         );
-        sb.field_builder::<Int64Builder>(0).unwrap().append_value(42 + offset);
-        sb.field_builder::<Float64Builder>(1).unwrap().append_value(3.25);
-        sb.field_builder::<BooleanBuilder>(2).unwrap().append_value(true);
-        sb.field_builder::<Date32Builder>(3).unwrap().append_value(19_000);
-        sb.field_builder::<StringBuilder>(4).unwrap().append_value("alpha");
+        sb.field_builder::<Int64Builder>(0)
+            .unwrap()
+            .append_value(42 + offset);
+        sb.field_builder::<Float64Builder>(1)
+            .unwrap()
+            .append_value(3.25);
+        sb.field_builder::<BooleanBuilder>(2)
+            .unwrap()
+            .append_value(true);
+        sb.field_builder::<Date32Builder>(3)
+            .unwrap()
+            .append_value(19_000);
+        sb.field_builder::<StringBuilder>(4)
+            .unwrap()
+            .append_value("alpha");
         sb.append(true);
         sb.field_builder::<Int64Builder>(0).unwrap().append_null();
         sb.field_builder::<Float64Builder>(1).unwrap().append_null();
@@ -1451,7 +1486,11 @@ mod tests {
         let b2 = build_nested_batch(1);
         let col_filter = ColumnFilter::default();
         let scan = ArrowScanOptions::new(true, false, 64);
-        let matcher = Matcher::new("42|3\\.25|true|2022-|alpha|100|101|77|78", crate::MatcherOptions::default()).unwrap();
+        let matcher = Matcher::new(
+            "42|3\\.25|true|2022-|alpha|100|101|77|78",
+            crate::MatcherOptions::default(),
+        )
+        .unwrap();
         let mut trunc1 = false;
         let mut trunc2 = false;
         let plan = BatchSearchPlan::build(b1.schema().as_ref(), &col_filter, scan, &mut trunc1);
@@ -1489,7 +1528,9 @@ mod tests {
         assert_eq!(trunc1, trunc2);
         assert_eq!(n_hoisted, n_unhoisted);
         assert_eq!(hoisted, unhoisted);
-        assert!(n_hoisted >= 10, "expected nested + flat all-types matches, got {n_hoisted}");
+        assert!(
+            n_hoisted >= 10,
+            "expected nested + flat all-types matches, got {n_hoisted}"
+        );
     }
 }
-

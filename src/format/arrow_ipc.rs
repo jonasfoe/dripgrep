@@ -15,8 +15,7 @@ use crate::matcher::{Matcher, SearchQuery};
 use crate::model::{FileStats, SearchEvent};
 use crate::text::{
     BatchSearchPlan, BatchWherePlan, search_metadata, search_record_batch_where_with_plan,
-    search_record_batch_with_plan, search_schema_filtered,
-    select_where_column_indices_filtered,
+    search_record_batch_with_plan, search_schema_filtered, select_where_column_indices_filtered,
 };
 
 #[derive(Clone, Copy)]
@@ -165,12 +164,9 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
     let scan = opts.arrow_scan_options();
 
     let col_indices = match query {
-        SearchQuery::Pattern(_) => select_pattern_column_indices_filtered(
-            &schema,
-            &col_filter,
-            scan,
-            &mut depth_truncated,
-        ),
+        SearchQuery::Pattern(_) => {
+            select_pattern_column_indices_filtered(&schema, &col_filter, scan, &mut depth_truncated)
+        }
         SearchQuery::Where(preds) => match select_where_column_indices_filtered(
             &schema,
             preds,
@@ -222,14 +218,7 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
                     )
                 });
                 search_record_batch_with_plan(
-                    path,
-                    None,
-                    &batch,
-                    row_offset,
-                    matcher,
-                    plan,
-                    remaining,
-                    sink,
+                    path, None, &batch, row_offset, matcher, plan, remaining, sink,
                 )
             }
             SearchQuery::Where(preds) => {
@@ -243,14 +232,7 @@ pub(crate) fn search_arrow_ipc_reader<R: Read + Seek>(
                     )
                 });
                 search_record_batch_where_with_plan(
-                    path,
-                    None,
-                    &batch,
-                    row_offset,
-                    preds,
-                    plan,
-                    remaining,
-                    sink,
+                    path, None, &batch, row_offset, preds, plan, remaining, sink,
                 )
             }
         };

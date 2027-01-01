@@ -1,6 +1,5 @@
 //! Arrow schema, metadata, and UTF-8 text column scanning (flat and nested).
 
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
@@ -8,9 +7,6 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, DictionaryArray};
 use arrow_schema::DataType;
-
-
-
 
 /// Bundled Arrow value/type traversal options threaded through schema planners and batch scanners.
 #[derive(Debug, Clone, Copy)]
@@ -159,14 +155,16 @@ mod pattern;
 mod schema;
 mod where_eval;
 
-pub use pattern::{search_record_batch, search_record_batch_with_options};
 pub(crate) use pattern::{BatchSearchPlan, NestedPlan, search_record_batch_with_plan};
-pub use schema::{search_metadata, search_metadata_for_table, search_schema};
+pub use pattern::{search_record_batch, search_record_batch_with_options};
 pub(crate) use schema::search_schema_filtered;
-pub use where_eval::{predicate_matches_field, search_record_batch_where, select_where_column_indices};
+pub use schema::{search_metadata, search_metadata_for_table, search_schema};
 pub(crate) use where_eval::{
     BatchWherePlan, WherePlan, search_record_batch_where_with_plan,
     select_where_column_indices_filtered,
+};
+pub use where_eval::{
+    predicate_matches_field, search_record_batch_where, select_where_column_indices,
 };
 
 pub(super) trait DictKeyIndex {
@@ -239,11 +237,7 @@ fn dictionary_str_at<'a>(
     }
 }
 
-fn dict_entry_str<K>(
-    dict: &DictionaryArray<K>,
-    idx: usize,
-    binary_as_utf8: bool,
-) -> Option<&str>
+fn dict_entry_str<K>(dict: &DictionaryArray<K>, idx: usize, binary_as_utf8: bool) -> Option<&str>
 where
     K: ArrowDictionaryKeyType,
     K::Native: DictKeyIndex,

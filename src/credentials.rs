@@ -16,13 +16,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use crate::error::DripError;
 
 /// Conservative built-in default passwords tried only when `--try-default-passwords` is enabled.
-pub const DEFAULT_PASSWORDS: &[&str] = &[
-    "VelvetSweatshop",
-    "",
-    "password",
-    "1234",
-    "123456",
-];
+pub const DEFAULT_PASSWORDS: &[&str] = &["VelvetSweatshop", "", "password", "1234", "123456"];
 
 /// Maximum number of candidate passwords attempted per encrypted file/member (KDF stall guard).
 pub const DEFAULT_MAX_PASSWORD_ATTEMPTS: usize = 16;
@@ -118,9 +112,7 @@ fn parse_password_rule(raw: &str) -> Result<ParsedRule, DripError> {
                 return Ok(ParsedRule::GlobalFallback(password));
             }
             let has_archive_sep = norm_glob.contains("!/");
-            let matcher = GlobBuilder::new(&norm_glob)
-                .build()?
-                .compile_matcher();
+            let matcher = GlobBuilder::new(&norm_glob).build()?.compile_matcher();
             return Ok(ParsedRule::Glob {
                 matcher,
                 password,
@@ -255,16 +247,20 @@ impl PasswordStore {
     /// Cache a working password for `archive_path` (at nested `chain`) in memory for the current run.
     pub fn cache_archive_password(&self, archive_path: &Path, chain: &[String], password: &str) {
         if let Ok(mut guard) = self.archive_cache.lock() {
-            guard.insert((archive_path.to_path_buf(), chain.to_vec()), password.to_owned());
+            guard.insert(
+                (archive_path.to_path_buf(), chain.to_vec()),
+                password.to_owned(),
+            );
         }
     }
 
     /// Retrieve a previously cached working password for `archive_path` (at nested `chain`), if any.
     pub fn cached_archive_password(&self, archive_path: &Path, chain: &[String]) -> Option<String> {
-        self.archive_cache
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&(archive_path.to_path_buf(), chain.to_vec())).cloned())
+        self.archive_cache.lock().ok().and_then(|guard| {
+            guard
+                .get(&(archive_path.to_path_buf(), chain.to_vec()))
+                .cloned()
+        })
     }
 
     /// Resolve ordered, deduplicated candidate passwords for `target`, capped by `max_attempts`.

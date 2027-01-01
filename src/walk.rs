@@ -267,10 +267,7 @@ impl Drop for LocalStatsGuard {
 
 fn format_exclusion_reason(fmt: Format, opts: &WalkOptions) -> Option<String> {
     if opts.exclude_types.contains(&fmt) {
-        return Some(format!(
-            "file excluded by -T/--type-not ({})",
-            fmt.id()
-        ));
+        return Some(format!("file excluded by -T/--type-not ({})", fmt.id()));
     }
     if opts.no_text && fmt.is_text_format() {
         return Some("text file excluded by --no-text".to_owned());
@@ -298,7 +295,10 @@ fn io_error_warning(path: &Path, err: &std::io::Error) -> WalkWarning {
     }
 }
 
-fn extract_ignore_error(err: &ignore::Error, fallback: &Path) -> (PathBuf, Option<WarningCode>, String) {
+fn extract_ignore_error(
+    err: &ignore::Error,
+    fallback: &Path,
+) -> (PathBuf, Option<WarningCode>, String) {
     match err {
         ignore::Error::WithPath { path, err: inner } => {
             let (_, code, msg) = extract_ignore_error(inner, path);
@@ -394,7 +394,8 @@ fn classify_target(
                 return Some(DiscoveredItem::Warning(WalkWarning {
                     path: path.to_path_buf(),
                     code: Some(WarningCode::UnsupportedFormat),
-                    message: "unsupported file format (run --type-list to see supported formats)".to_owned(),
+                    message: "unsupported file format (run --type-list to see supported formats)"
+                        .to_owned(),
                 }));
             }
         }
@@ -439,7 +440,9 @@ fn classify_target(
                     return Some(DiscoveredItem::Warning(WalkWarning {
                         path: path.to_path_buf(),
                         code: Some(WarningCode::CompressedArchiveSkipped),
-                        message: "compressed archive skipped; pass -z to search compressed archives".to_owned(),
+                        message:
+                            "compressed archive skipped; pass -z to search compressed archives"
+                                .to_owned(),
                     }));
                 }
                 return Some(DiscoveredItem::Target(DiscoveredTarget {
@@ -540,11 +543,7 @@ pub(crate) fn discover_items_with_stats(
 
     targets.sort_by(|a, b| a.dedup_key().cmp(&b.dedup_key()));
     targets.dedup_by(|a, b| a.dedup_key() == b.dedup_key());
-    warnings.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then_with(|| a.message.cmp(&b.message))
-    });
+    warnings.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.message.cmp(&b.message)));
     warnings.dedup();
 
     let mut out = Vec::with_capacity(targets.len() + warnings.len());
@@ -576,7 +575,8 @@ pub(crate) fn discover_items_streaming_with_stats(
             }
             if root.is_file() {
                 let size_bytes = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
-                if let Some(item) = classify_target(root, opts, true, size_bytes, &mut root_stats.local)
+                if let Some(item) =
+                    classify_target(root, opts, true, size_bytes, &mut root_stats.local)
                     && tx.send(item).is_err()
                 {
                     return;
@@ -601,7 +601,8 @@ pub(crate) fn discover_items_streaming_with_stats(
                                 return;
                             }
                         } else {
-                            let size_bytes = fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
+                            let size_bytes =
+                                fs::metadata(&outer_path).map(|m| m.len()).unwrap_or(0);
                             if tx
                                 .send(DiscoveredItem::Target(DiscoveredTarget {
                                     path: outer_path,
