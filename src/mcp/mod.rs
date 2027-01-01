@@ -656,6 +656,9 @@ pub(super) fn resolve_confined_paths(
     }
     let mut resolved = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
+        if raw.contains('\0') {
+            return Err("paths entries must not contain NUL bytes".to_owned());
+        }
         if raw.trim().is_empty() {
             return Err("paths entries must not be empty".to_owned());
         }

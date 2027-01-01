@@ -366,8 +366,8 @@ fn archive_encrypted_zip_and_nested_encrypted_xlsx() {
 fn archive_guardrails_size_depth_filters_and_no_text() {
     let dir = tempdir().unwrap();
 
-    // 1. Member size limit: compressed big.csv (> 200 bytes) fails MemberTooLarge when max_archive_member_size=100,
-    //    while zero-copy Stored Parquet (> 200 bytes) remains exempt.
+    // 1. Member size limit: both compressed big.csv and zero-copy Stored Parquet (> 100 bytes)
+    //    fail MemberTooLarge when max_archive_member_size=100.
     let size_zip = dir.path().join("size_guard.zip");
     let big_csv = format!("email\n{}\n", "berlin-padding-".repeat(25));
     let two_rg_pq = build_two_rg_parquet_bytes();
@@ -399,8 +399,9 @@ fn archive_guardrails_size_depth_filters_and_no_text() {
     )));
     assert!(size_evs.iter().any(|ev| matches!(
         ev,
-        SearchEvent::Match {
+        SearchEvent::Warning {
             archive_path,
+            code: Some(WarningCode::MemberTooLarge),
             ..
         } if archive_path == &vec!["zero_copy.parquet".to_owned()]
     )));

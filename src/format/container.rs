@@ -219,6 +219,9 @@ impl ChunkReader for FileSlice {
 /// Replaces `\` with `/`, strips leading/trailing `/` and `.` segments, and
 /// returns `None` if empty or if any `..` traversal segment is present.
 pub fn normalize_container_table(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
     let slash_norm = raw.replace('\\', "/");
     let mut parts = Vec::new();
     for seg in slash_norm.split('/') {

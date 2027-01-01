@@ -97,6 +97,11 @@ impl Matcher {
     }
 }
 
+fn is_plain_integer_str(s: &str) -> bool {
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Compiled `column_glob:value` predicate for typed cross-column matching.
 #[derive(Debug, Clone)]
 pub struct FieldPredicate {
@@ -104,6 +109,9 @@ pub struct FieldPredicate {
     raw_value: String,
     value_i64: Option<i64>,
     value_u64: Option<u64>,
+    value_i128: Option<i128>,
+    value_u128: Option<u128>,
+    value_is_int: bool,
     value_f64: Option<f64>,
     value_bool: Option<bool>,
     case_insensitive: bool,
@@ -134,6 +142,9 @@ impl FieldPredicate {
 
         let value_i64 = val.parse::<i64>().ok();
         let value_u64 = val.parse::<u64>().ok();
+        let value_i128 = val.parse::<i128>().ok();
+        let value_u128 = val.parse::<u128>().ok();
+        let value_is_int = is_plain_integer_str(val);
         let value_f64 = val.parse::<f64>().ok().filter(|f| f.is_finite());
         let value_bool = match val.to_ascii_lowercase().as_str() {
             "true" => Some(true),
@@ -160,6 +171,9 @@ impl FieldPredicate {
             raw_value: val.to_owned(),
             value_i64,
             value_u64,
+            value_i128,
+            value_u128,
+            value_is_int,
             value_f64,
             value_bool,
             case_insensitive,
@@ -233,22 +247,26 @@ impl FieldPredicate {
         if trimmed != cell && self.matches_str(trimmed) {
             return true;
         }
-        if let Ok(v) = trimmed.parse::<i64>() {
-            if self.matches_i64(v) {
+        if let Ok(v) = trimmed.parse::<i128>() {
+            if self.matches_i128(v) {
                 return true;
             }
-        } else if let Ok(v) = trimmed.parse::<u64>() {
-            if self.matches_u64(v) {
+        } else if let Ok(v) = trimmed.parse::<u128>() {
+            if self.matches_u128(v) {
                 return true;
             }
-        } else if let Some(target) = self.value_f64
-            && trimmed
-                .parse::<f64>()
-                .ok()
-                .filter(|f| f.is_finite())
-                .is_some_and(|v| v == target)
+        } else if !is_plain_integer_str(trimmed)
+            && let Some(target) = self.value_f64
+            && let Ok(v) = trimmed.parse::<f64>()
+            && v.is_finite()
+            && v == target
         {
-            return true;
+            if self.value_i128.is_none() && self.value_u128.is_none() && !self.value_is_int {
+                return true;
+            }
+            if v.fract() == 0.0 && v.abs() <= (1u64 << 53) as f64 {
+                return true;
+            }
         }
         if let Some(target) = self.value_bool {
             if target && trimmed.eq_ignore_ascii_case("true") {
@@ -313,6 +331,44 @@ impl FieldPredicate {
         if self.value_i64.is_none()
             && self.value_u64.is_none()
             && v.unsigned_abs() <= (1u64 << 53)
+            && let Some(f) = self.value_f64
+        {
+            return f == v as f64;
+        }
+        false
+    }
+
+    fn matches_i128(&self, v: i128) -> bool {
+        if self.value_i128 == Some(v) {
+            return true;
+        }
+        if v >= 0 && self.value_u128 == Some(v as u128) {
+            return true;
+        }
+        if self.value_i128.is_none()
+            && self.value_u128.is_none()
+            && !self.value_is_int
+            && v.unsigned_abs() <= (1u128 << 53)
+            && let Some(f) = self.value_f64
+        {
+            return f == v as f64;
+        }
+        false
+    }
+
+    fn matches_u128(&self, v: u128) -> bool {
+        if self.value_u128 == Some(v) {
+            return true;
+        }
+        if let Ok(iv) = i128::try_from(v)
+            && self.value_i128 == Some(iv)
+        {
+            return true;
+        }
+        if self.value_i128.is_none()
+            && self.value_u128.is_none()
+            && !self.value_is_int
+            && v <= (1u128 << 53)
             && let Some(f) = self.value_f64
         {
             return f == v as f64;

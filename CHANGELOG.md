@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Archive member size cap enforcement and manifest errors:** Enforced `--max-archive-member-size` uniformly across zero-copy `Stored` ZIP, uncompressed TAR, and nested archive members (no longer exempting oversized Parquet, Arrow IPC, or Excel entries), and reported `member_too_large` / read errors from `.mzpeak` and `.tacozip` JSON manifests instead of dropping them silently.
+- **HDF5 datatype formatting, categorical head cap, and cyclic group bound:** Widened HDF5 bit-width formatting for `FixedPoint` and `FloatingPoint` types to 64-bit arithmetic to avoid overflow on large byte sizes, enforced the 1M-element safety cap on categorical `categories` datasets in `--head` / MCP `head`, and capped total visited HDF5 groups at 4,096 (with a `depth_truncated` warning) to prevent exponential hangs on cyclic hard links.
+- **NUL byte rejection in virtual and container paths:** Rejected embedded NUL bytes in archive member paths, HDF5/container table paths, and MCP `paths` arguments before filesystem or virtual `!/` resolution.
+- **MCP 64 KiB output budget and wide-table truncation:** Truncated oversized warning paths and messages, reserved warnings and footer space inside the 64 KiB MCP response limit across all tools, and avoided emitting orphan headers when the first line of a wide multi-byte table in `head` or `catalog` exceeds the budget.
+- **Exact `--where` numeric matching:** Prevented finite `f64` values larger than `f32::MAX` from overflowing to `±Infinity` and falsely matching infinite `Float32` cells, and added exact `i128`/`u128` comparison (without lossy `f64` fallback) when matching text and `Decimal128`/`Decimal256` cells.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

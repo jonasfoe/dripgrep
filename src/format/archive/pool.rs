@@ -339,7 +339,12 @@ pub(crate) fn index_random_access_archive(
                                 emit: &mut |ev| immediate_events.push(ev),
                             },
                         };
-                        let _ = ctx.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored);
+                        if let Err(err) =
+                            ctx.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored)
+                            && !cancel.load(Ordering::Relaxed)
+                        {
+                            ctx.emit_member_error(child_path.clone(), Format::Json, err);
+                        }
                         if target_split.is_some() {
                             break;
                         }
@@ -693,6 +698,30 @@ pub(crate) fn execute_archive_task(
             member_name,
             range,
         } => {
+            if archive_opts.max_member_size > 0 && range.len > archive_opts.max_member_size {
+                if cancel.load(Ordering::Relaxed) {
+                    return ArchiveTaskResult::Completed(Vec::new());
+                }
+                let err = DripError::MemberTooLarge(format!(
+                    "archive member exceeded max size limit ({} bytes)",
+                    archive_opts.max_member_size
+                ));
+                if let Some(fmt) = Format::from_member_name(member_name) {
+                    return ArchiveTaskResult::Completed(vec![make_member_fatal(
+                        &pool.outer_path,
+                        child_path.clone(),
+                        fmt,
+                        err,
+                    )]);
+                }
+                return ArchiveTaskResult::Completed(vec![make_archive_warning(
+                    &pool.outer_path,
+                    child_path.clone(),
+                    Some(WarningCode::MemberTooLarge),
+                    err.to_string(),
+                )]);
+            }
+
             if Format::from_member_name(member_name) == Some(Format::Parquet)
                 && accept_member_format(Format::Parquet, walk_opts)
             {
@@ -788,6 +817,21 @@ pub(crate) fn execute_archive_task(
             range,
             target_member,
         } => {
+            if archive_opts.max_member_size > 0 && range.len > archive_opts.max_member_size {
+                if cancel.load(Ordering::Relaxed) {
+                    return ArchiveTaskResult::Completed(Vec::new());
+                }
+                return ArchiveTaskResult::Completed(vec![make_archive_warning(
+                    &pool.outer_path,
+                    child_path.clone(),
+                    Some(WarningCode::MemberTooLarge),
+                    format!(
+                        "archive member exceeded max size limit ({} bytes)",
+                        archive_opts.max_member_size
+                    ),
+                )]);
+            }
+
             let mut batches = Vec::new();
             let mut ctx = ArchiveContext {
                 outer_path: &pool.outer_path,

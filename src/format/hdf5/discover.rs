@@ -9,6 +9,7 @@ use crate::format::container::normalize_container_table;
 use super::decode::format_dtype;
 
 pub(super) const MAX_HDF5_DEPTH: usize = 32;
+pub(super) const MAX_HDF5_GROUPS: usize = 4_096;
 
 #[derive(Default)]
 pub(super) struct DiscoveredHdf5 {
@@ -19,6 +20,8 @@ pub(super) struct DiscoveredHdf5 {
     pub(super) dataframes: Vec<Hdf5DataFrame>,
     pub(super) standalones: Vec<Hdf5Standalone>,
     pub(super) depth_truncated: bool,
+    pub(super) group_limit_truncated: bool,
+    groups_visited: usize,
 }
 
 pub(super) struct Hdf5DataFrame {
@@ -57,6 +60,11 @@ pub(super) fn discover_group(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
+    if out.groups_visited >= MAX_HDF5_GROUPS {
+        out.group_limit_truncated = true;
+        return Ok(());
+    }
+    out.groups_visited += 1;
 
     let table_name = if raw_path.is_empty() {
         None
@@ -132,6 +140,10 @@ pub(super) fn discover_group(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
+        if out.groups_visited >= MAX_HDF5_GROUPS {
+            out.group_limit_truncated = true;
+            break;
+        }
         let child_raw = join_hdf5_path(raw_path, sub_name);
         if normalize_container_table(&child_raw).is_none() {
             continue;
@@ -180,6 +192,10 @@ fn build_dataframe(
     for sub_name in child_groups {
         if sub_name == "__categories" || cancel.load(Ordering::Relaxed) {
             continue;
+        }
+        if out.groups_visited >= MAX_HDF5_GROUPS {
+            out.group_limit_truncated = true;
+            break;
         }
         let child_raw = join_hdf5_path(df_table, sub_name);
         if normalize_container_table(&child_raw).is_none() {

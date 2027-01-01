@@ -79,7 +79,20 @@ impl<'a> ArchiveContext<'a> {
         };
         let mut buf = Vec::new();
         let mut bounded = BoundedReader::new(reader, cap, self.cancel);
-        bounded.read_to_end(&mut buf)?;
+        if let Err(err) = bounded.read_to_end(&mut buf) {
+            if !self.cancel.load(Ordering::Relaxed) {
+                emit_member_result(
+                    self.outer_path,
+                    child_path.to_vec(),
+                    Format::Json,
+                    Err(DripError::Io(err)),
+                    Vec::new(),
+                    cap,
+                    *emit,
+                );
+            }
+            return Ok(());
+        }
 
         let mut events = Vec::new();
         let mut stats = FileStats::default();
@@ -188,6 +201,18 @@ impl<'a> ArchiveContext<'a> {
         };
 
         if !accept_member_format(fmt, self.walk_opts) {
+            return Ok(());
+        }
+
+        if self.archive_opts.max_member_size > 0 && range.len > self.archive_opts.max_member_size {
+            self.emit_member_error(
+                child_path,
+                fmt,
+                DripError::MemberTooLarge(format!(
+                    "archive member exceeded max size limit ({} bytes)",
+                    self.archive_opts.max_member_size
+                )),
+            );
             return Ok(());
         }
 

@@ -1040,7 +1040,7 @@ fn scan_where_scalar_array(
             }
         }
         DataType::Float32 => {
-            let Some(target) = pred.value_f64().map(|v| v as f32) else {
+            let Some(target) = pred.value_f64().map(|v| v as f32).filter(|t| t.is_finite()) else {
                 return;
             };
             let arr = array.as_primitive::<Float32Type>();
@@ -1282,7 +1282,7 @@ fn match_where_scalar_at(
             let v = array.as_primitive::<Float32Type>().value(idx);
             pred.value_f64()
                 .map(|t| t as f32)
-                .filter(|t| *t == v)
+                .filter(|t| t.is_finite() && *t == v)
                 .map(|_| v.to_string())
         }
         DataType::Float64 => {

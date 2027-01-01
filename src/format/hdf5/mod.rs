@@ -28,7 +28,7 @@ use decode::{
 };
 use discover::{
     DataFrameColSource, DataFrameColumn, DiscoveredHdf5, Hdf5DataFrame, Hdf5Standalone,
-    MAX_HDF5_DEPTH, discover_group,
+    MAX_HDF5_DEPTH, MAX_HDF5_GROUPS, discover_group,
 };
 
 pub fn search_hdf5_cancellable(
@@ -104,6 +104,17 @@ fn search_hdf5_file(
             code: Some(WarningCode::DepthTruncated),
             message: format!(
                 "skipped HDF5 groups nested deeper than max group depth ({MAX_HDF5_DEPTH})"
+            ),
+        });
+    }
+
+    if discovered.group_limit_truncated {
+        sink(SearchEvent::Warning {
+            path: path.to_path_buf(),
+            archive_path: archive_path.to_vec(),
+            code: Some(WarningCode::DepthTruncated),
+            message: format!(
+                "skipped remaining HDF5 groups after reaching max visited group limit ({MAX_HDF5_GROUPS})"
             ),
         });
     }
@@ -1312,10 +1323,16 @@ fn head_hdf5_file(
                     .shape()
                     .ok()
                     .is_some_and(|s| shape_element_count(&s) <= MAX_MATRIX_ELEMENTS),
-                DataFrameColSource::Categorical { codes, .. } => codes
-                    .shape()
-                    .ok()
-                    .is_some_and(|s| shape_element_count(&s) <= MAX_MATRIX_ELEMENTS),
+                DataFrameColSource::Categorical { categories, codes } => {
+                    categories
+                        .shape()
+                        .ok()
+                        .is_some_and(|s| shape_element_count(&s) <= MAX_MATRIX_ELEMENTS)
+                        && codes
+                            .shape()
+                            .ok()
+                            .is_some_and(|s| shape_element_count(&s) <= MAX_MATRIX_ELEMENTS)
+                }
             };
             let vals = if shape_ok && opts.rows > 0 {
                 read_df_column_cells(col).unwrap_or_default()

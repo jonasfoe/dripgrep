@@ -12,6 +12,8 @@ pub(super) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub(super) const MAX_CELL_CHARS: usize = 500;
 const MAX_HEAD_CELL_CHARS: usize = 200;
 const MAX_WARNINGS_SHOWN: usize = 10;
+const MAX_WARNING_PATH_CHARS: usize = 200;
+const MAX_WARNING_MSG_CHARS: usize = 300;
 pub(super) const MAX_WARNINGS_COLLECTED: usize = 1000;
 const TABLE_FILTER_EMPTY_HINT: &str = " (Note: `tables` only matches internal tables/sheets/groups in multi-table containers like DuckDB, SQLite, Excel, and HDF5 — omit `tables` for single-table files like CSV, Parquet, Arrow, or JSONL.)";
 const NON_TEXT_EMPTY_HINT: &str = " (Note: non-text scalar columns are skipped by default; pass all_types: true or use the where tool for numeric/boolean/date values.)";
@@ -58,7 +60,11 @@ fn format_mcp_warning(w: &CollectedWarning) -> String {
         }
         _ => w.message.clone(),
     };
-    format!("{}: {msg}", w.display_path)
+    format!(
+        "{}: {}",
+        truncate_chars(&w.display_path, MAX_WARNING_PATH_CHARS),
+        truncate_chars(&msg, MAX_WARNING_MSG_CHARS)
+    )
 }
 
 pub(super) fn format_coverage_footer(discovery: &DiscoveryStats, stopped_early: bool) -> String {
@@ -152,20 +158,37 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn truncate_bytes_utf8(s: &str, max_bytes: usize, prefer_newline: bool) -> String {
+    truncate_bytes_utf8_after_headers(s, max_bytes, prefer_newline.then_some(0))
+}
+
+fn truncate_bytes_utf8_after_headers(
+    s: &str,
+    max_bytes: usize,
+    header_lines: Option<usize>,
+) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }
-    if prefer_newline {
+    if let Some(skip_headers) = header_lines {
         let mut limit = max_bytes;
         while limit > 0 && !s.is_char_boundary(limit) {
             limit -= 1;
         }
+        // Only snap to a newline if the prefix contains at least one content line
+        // beyond the leading header line(s), avoiding orphan headers when the first
+        // content line exceeds `max_bytes`.
         if let Some(pos) = s[..limit].rfind('\n') {
-            return s[..=pos].to_owned();
+            let completed_lines = s[..=pos].bytes().filter(|&b| b == b'\n').count();
+            if completed_lines > skip_headers {
+                return s[..=pos].to_owned();
+            }
         }
     }
     let suffix = "…\n";
-    let budget = max_bytes.saturating_sub(suffix.len());
+    if max_bytes < suffix.len() {
+        return String::new();
+    }
+    let budget = max_bytes - suffix.len();
     let mut end = budget;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
@@ -244,6 +267,17 @@ pub(super) fn render_catalog_response(
         pa.cmp(&pb)
     });
 
+    let warnings_footer = format_warnings_footer(warnings, total_warnings);
+    let coverage_reserve = format_coverage_footer(discovery, true).len() + 1;
+    let reason_reserve = format!(
+        "[truncated at {max_bytes} bytes after {} files; narrow with paths, types, columns, tables_only, or max_columns_per_table]\n",
+        entries.len()
+    )
+    .len()
+        + 1;
+    let body_budget =
+        max_bytes.saturating_sub(warnings_footer.len() + coverage_reserve + reason_reserve);
+
     let mut out = String::new();
     let mut files_emitted = 0usize;
     let mut truncated_reason: Option<String> = None;
@@ -261,14 +295,18 @@ pub(super) fn render_catalog_response(
         let entry_str = String::from_utf8_lossy(&entry_buf);
         let sep = if out.is_empty() { "" } else { "\n" };
 
-        if !out.is_empty() && out.len() + sep.len() + entry_str.len() > max_bytes {
+        if !out.is_empty() && out.len() + sep.len() + entry_str.len() > body_budget {
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {files_emitted} files; narrow with paths, types, columns, tables_only, or max_columns_per_table]"
             ));
             break;
         }
-        if out.is_empty() && entry_str.len() > max_bytes {
-            out.push_str(&truncate_bytes_utf8(&entry_str, max_bytes, true));
+        if out.is_empty() && entry_str.len() > body_budget {
+            out.push_str(&truncate_bytes_utf8_after_headers(
+                &entry_str,
+                body_budget,
+                Some(1),
+            ));
             files_emitted = 1;
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {files_emitted} files; narrow with paths, types, columns, tables_only, or max_columns_per_table]"
@@ -306,7 +344,7 @@ pub(super) fn render_catalog_response(
         out.push_str(&reason);
         out.push('\n');
     }
-    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.push_str(&warnings_footer);
     append_coverage_footer(
         &mut out,
         discovery,
@@ -331,6 +369,17 @@ pub(super) fn render_head_response(
         let pb = format_event_path(&b.path, &b.archive_path);
         pa.cmp(&pb)
     });
+
+    let warnings_footer = format_warnings_footer(warnings, total_warnings);
+    let coverage_reserve = format_coverage_footer(discovery, true).len() + 1;
+    let total_tables: usize = entries.iter().map(|e| e.tables.len()).sum();
+    let reason_reserve = format!(
+        "[truncated at {max_bytes} bytes after {total_tables} tables; narrow with paths, tables, columns, limit, or max_columns]\n"
+    )
+    .len()
+        + 1;
+    let body_budget =
+        max_bytes.saturating_sub(warnings_footer.len() + coverage_reserve + reason_reserve);
 
     let mut out = String::new();
     let mut tables_emitted = 0usize;
@@ -399,14 +448,19 @@ pub(super) fn render_head_response(
                 }
             }
 
-            if !out.is_empty() && out.len() + chunk.len() > max_bytes {
+            if !out.is_empty() && out.len() + chunk.len() > body_budget {
                 truncated_reason = Some(format!(
                     "[truncated at {max_bytes} bytes after {tables_emitted} tables; narrow with paths, tables, columns, limit, or max_columns]"
                 ));
                 break 'outer;
             }
-            if out.is_empty() && chunk.len() > max_bytes {
-                out.push_str(&truncate_bytes_utf8(&chunk, max_bytes, true));
+            if out.is_empty() && chunk.len() > body_budget {
+                let header_lines = if single_unnamed { 1 } else { 2 };
+                out.push_str(&truncate_bytes_utf8_after_headers(
+                    &chunk,
+                    body_budget,
+                    Some(header_lines),
+                ));
                 tables_emitted = 1;
                 truncated_reason = Some(format!(
                     "[truncated at {max_bytes} bytes after {tables_emitted} tables; narrow with paths, tables, columns, limit, or max_columns]"
@@ -439,7 +493,7 @@ pub(super) fn render_head_response(
         out.push_str(&reason);
         out.push('\n');
     }
-    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.push_str(&warnings_footer);
     append_coverage_footer(&mut out, discovery, truncated_by_tables);
     out.trim_end().to_owned()
 }
@@ -493,6 +547,26 @@ pub(super) fn render_search_response(
     discovery: &DiscoveryStats,
 ) -> String {
     matches.sort_by(|a, b| match_sort_key(a).cmp(&match_sort_key(b)));
+
+    let warnings_footer = format_warnings_footer(warnings, total_warnings);
+    let coverage_reserve = format_coverage_footer(discovery, true).len() + 1;
+    let capped_note_reserve = match per_file_cap {
+        Some(cap) if !capped_files.is_empty() => format!(
+            "[{} files hit max_matches_per_file={cap}; raise max_matches_per_file or use output_mode=\"count\" for exact totals]\n",
+            capped_files.len()
+        )
+        .len(),
+        _ => 0,
+    };
+    let reason_reserve = format!(
+        "[truncated at {max_bytes} bytes after {} matches; narrow with paths, columns, types, or max_matches_per_file]\n",
+        matches.len()
+    )
+    .len()
+        + 1;
+    let body_budget = max_bytes.saturating_sub(
+        warnings_footer.len() + coverage_reserve + capped_note_reserve + reason_reserve,
+    );
 
     let mut out = String::new();
     let mut current_file: Option<&str> = None;
@@ -609,14 +683,14 @@ pub(super) fn render_search_response(
             }
         };
 
-        if !out.is_empty() && out.len() + chunk.len() > max_bytes {
+        if !out.is_empty() && out.len() + chunk.len() > body_budget {
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {matches_emitted} matches; narrow with paths, columns, types, or max_matches_per_file]"
             ));
             break;
         }
-        if out.is_empty() && chunk.len() > max_bytes {
-            out.push_str(&truncate_bytes_utf8(&chunk, max_bytes, false));
+        if out.is_empty() && chunk.len() > body_budget {
+            out.push_str(&truncate_bytes_utf8(&chunk, body_budget, false));
             matches_emitted += group_count;
             if is_capped_header {
                 capped_files_emitted += 1;
@@ -674,7 +748,7 @@ pub(super) fn render_search_response(
         out.push_str(&reason);
         out.push('\n');
     }
-    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.push_str(&warnings_footer);
     append_coverage_footer(&mut out, discovery, truncated_by_count);
     out.trim_end().to_owned()
 }
@@ -695,6 +769,17 @@ pub(super) fn render_files_response(
     files.sort();
     files.dedup();
 
+    let warnings_footer = format_warnings_footer(warnings, total_warnings);
+    let coverage_reserve = format_coverage_footer(discovery, true).len() + 1;
+    let reason_reserve = format!(
+        "[truncated at {max_bytes} bytes after {} files; narrow with paths, columns, or types]\n",
+        files.len()
+    )
+    .len()
+        + 1;
+    let body_budget =
+        max_bytes.saturating_sub(warnings_footer.len() + coverage_reserve + reason_reserve);
+
     let mut out = String::new();
     let mut emitted = 0usize;
     let mut truncated_reason: Option<String> = None;
@@ -702,14 +787,14 @@ pub(super) fn render_files_response(
     for path in files {
         let mut line = path;
         line.push('\n');
-        if !out.is_empty() && out.len() + line.len() > max_bytes {
+        if !out.is_empty() && out.len() + line.len() > body_budget {
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
             ));
             break;
         }
-        if out.is_empty() && line.len() > max_bytes {
-            out.push_str(&truncate_bytes_utf8(&line, max_bytes, false));
+        if out.is_empty() && line.len() > body_budget {
+            out.push_str(&truncate_bytes_utf8(&line, body_budget, false));
             emitted = 1;
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
@@ -741,7 +826,7 @@ pub(super) fn render_files_response(
         out.push_str(&reason);
         out.push('\n');
     }
-    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.push_str(&warnings_footer);
     append_coverage_footer(&mut out, discovery, truncated_by_count);
     out.trim_end().to_owned()
 }
@@ -762,6 +847,25 @@ pub(super) fn render_count_response(
 ) -> String {
     counts.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let warnings_footer = format_warnings_footer(warnings, total_warnings);
+    let coverage_reserve = format_coverage_footer(discovery, true).len() + 1;
+    let capped_note_reserve = match per_file_cap {
+        Some(cap) if counts.iter().any(|c| c.2) => format!(
+            "[counts marked '>=' hit max_matches_per_file={cap}; omit max_matches_per_file for exact counts]\n"
+        )
+        .len(),
+        _ => 0,
+    };
+    let reason_reserve = format!(
+        "[truncated at {max_bytes} bytes after {} files; narrow with paths, columns, or types]\n",
+        counts.len()
+    )
+    .len()
+        + 1;
+    let body_budget = max_bytes.saturating_sub(
+        warnings_footer.len() + coverage_reserve + capped_note_reserve + reason_reserve,
+    );
+
     let mut out = String::new();
     let mut emitted = 0usize;
     let mut any_capped = false;
@@ -773,14 +877,14 @@ pub(super) fn render_count_response(
         } else {
             format!("{path}: {count}\n")
         };
-        if !out.is_empty() && out.len() + line.len() > max_bytes {
+        if !out.is_empty() && out.len() + line.len() > body_budget {
             truncated_reason = Some(format!(
                 "[truncated at {max_bytes} bytes after {emitted} files; narrow with paths, columns, or types]"
             ));
             break;
         }
-        if out.is_empty() && line.len() > max_bytes {
-            out.push_str(&truncate_bytes_utf8(&line, max_bytes, false));
+        if out.is_empty() && line.len() > body_budget {
+            out.push_str(&truncate_bytes_utf8(&line, body_budget, false));
             emitted = 1;
             if capped {
                 any_capped = true;
@@ -827,7 +931,7 @@ pub(super) fn render_count_response(
         out.push_str(&reason);
         out.push('\n');
     }
-    out.push_str(&format_warnings_footer(warnings, total_warnings));
+    out.push_str(&warnings_footer);
     append_coverage_footer(&mut out, discovery, truncated_by_count);
     out.trim_end().to_owned()
 }
@@ -989,12 +1093,12 @@ z.csv
 
         let empty_caps = std::collections::HashSet::new();
         let empty_disc = DiscoveryStats::default();
-        // Fits "a.csv\n  row 0: k=v1\n" (20 bytes) but not b.sqlite's header+row.
+        // Fits "a.csv\n  row 0: k=v1\n" (20 bytes) plus banner/coverage reserve, but not b.sqlite's header+row.
         let rendered = render_search_response(
             matches,
             200,
             false,
-            30,
+            160,
             None,
             &empty_caps,
             &[],
@@ -1004,12 +1108,13 @@ z.csv
             false,
             &empty_disc,
         );
+        assert!(rendered.len() <= 160);
         assert!(rendered.starts_with("a.csv\n  row 0: k=v1\n"));
         assert!(!rendered.contains("b.sqlite"));
         assert!(!rendered.contains("orders:"));
-        assert!(rendered.contains("[truncated at 30 bytes after 1 matches;"));
+        assert!(rendered.contains("[truncated at 160 bytes after 1 matches;"));
 
-        // Even first entry larger than max_bytes still truncates cleanly without panicking.
+        // Even first entry larger than body budget still truncates cleanly without panicking.
         let single = vec![CollectedMatch {
             seq: 0,
             display_path: "long_file_name.parquet".to_owned(),
@@ -1026,7 +1131,7 @@ z.csv
             single,
             200,
             false,
-            24,
+            148,
             None,
             &empty_caps,
             &[],
@@ -1036,9 +1141,10 @@ z.csv
             false,
             &empty_disc,
         );
+        assert!(trunc_first.len() <= 148);
         let body = trunc_first.split("\n[truncated").next().unwrap();
         assert!(body.len() <= 24);
-        assert!(trunc_first.contains("[truncated at 24 bytes after 1 matches;"));
+        assert!(trunc_first.contains("[truncated at 148 bytes after 1 matches;"));
     }
 
     #[test]
@@ -1117,12 +1223,13 @@ z.csv
             .unwrap();
         assert!(users_pos < orders_pos);
 
-        // First entry alone exceeds max_bytes -> line-aligned truncation.
+        // First entry alone exceeds body budget -> UTF-8 char-boundary truncation without orphan header.
         let trunc =
-            render_catalog_response(entries, 200, false, false, 40, &[], 0, false, &empty_disc);
+            render_catalog_response(entries, 200, false, false, 180, &[], 0, false, &empty_disc);
+        assert!(trunc.len() <= 180);
         assert!(trunc.starts_with("a.sqlite [sqlite,"));
         assert!(!trunc.contains("z.csv"));
-        assert!(trunc.contains("[truncated at 40 bytes after 1 files;"));
+        assert!(trunc.contains("[truncated at 180 bytes after 1 files;"));
     }
 
     #[test]
@@ -1249,10 +1356,11 @@ z.csv (first 2+ rows; +2 more cols)
 [scanned 0 files]";
         assert_eq!(rendered, expected);
 
-        let trunc = render_head_response(entries, 10, false, 65, &[], 0, false, &empty_disc);
+        let trunc = render_head_response(entries, 10, false, 195, &[], 0, false, &empty_disc);
+        assert!(trunc.len() <= 195);
         assert!(trunc.starts_with("a.sqlite\n  orders"));
         assert!(!trunc.contains("z.csv"));
-        assert!(trunc.contains("[truncated at 65 bytes after 1 tables;"));
+        assert!(trunc.contains("[truncated at 195 bytes after 1 tables;"));
     }
 
     #[test]
@@ -1388,7 +1496,7 @@ z.csv (first 2+ rows; +2 more cols)
             files,
             10,
             false,
-            22,
+            136,
             &[],
             0,
             false,
@@ -1396,9 +1504,10 @@ z.csv (first 2+ rows; +2 more cols)
             false,
             &empty_disc,
         );
+        assert!(files_trunc.len() <= 136);
         assert!(files_trunc.starts_with("a.zip!/inner.parquet\n"));
         assert!(!files_trunc.contains("z.csv"));
-        assert!(files_trunc.contains("[truncated at 22 bytes after 1 files;"));
+        assert!(files_trunc.contains("[truncated at 136 bytes after 1 files;"));
 
         let files_empty_hint = render_files_response(
             vec![],
@@ -1441,7 +1550,7 @@ z.csv (first 2+ rows; +2 more cols)
             counts,
             10,
             false,
-            26,
+            140,
             None,
             &[],
             0,
@@ -1450,9 +1559,10 @@ z.csv (first 2+ rows; +2 more cols)
             false,
             &empty_disc,
         );
+        assert!(counts_trunc.len() <= 140);
         assert!(counts_trunc.starts_with("a.zip!/inner.parquet: 42\n"));
         assert!(!counts_trunc.contains("z.csv"));
-        assert!(counts_trunc.contains("[truncated at 26 bytes after 1 files;"));
+        assert!(counts_trunc.contains("[truncated at 140 bytes after 1 files;"));
 
         let counts_empty_hint = render_count_response(
             vec![],
@@ -1506,7 +1616,7 @@ z.csv (first 2+ rows; +2 more cols)
             dropped_capped,
             200,
             false,
-            12,
+            210,
             Some(10),
             &[],
             0,
@@ -1515,6 +1625,7 @@ z.csv (first 2+ rows; +2 more cols)
             false,
             &empty_disc,
         );
+        assert!(rendered_dropped.len() <= 210);
         assert!(!rendered_dropped.contains(">="));
         assert!(!rendered_dropped.contains("counts marked"));
 

@@ -477,9 +477,9 @@ pub(super) fn format_datatype(dt: &Datatype) -> String {
     match dt {
         Datatype::FixedPoint(fp) => {
             let sign = if fp.layout().signed() { "int" } else { "uint" };
-            format!("{sign}{}", fp.size().get() * 8)
+            format!("{sign}{}", u64::from(fp.size().get()) * 8)
         }
-        Datatype::FloatingPoint(fp) => format!("float{}", fp.size().get() * 8),
+        Datatype::FloatingPoint(fp) => format!("float{}", u64::from(fp.size().get()) * 8),
         Datatype::String { .. } | Datatype::VariableLength(VariableLengthType::String(_)) => {
             "string".to_owned()
         }

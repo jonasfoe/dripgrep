@@ -216,6 +216,14 @@ impl<'a> ArchiveContext<'a> {
         target_member: Option<&[String]>,
     ) -> Result<(), DripError> {
         if let Some(range) = raw_range {
+            if self.archive_opts.max_member_size > 0
+                && range.len > self.archive_opts.max_member_size
+            {
+                return Err(DripError::MemberTooLarge(format!(
+                    "archive member exceeded max size limit ({} bytes)",
+                    self.archive_opts.max_member_size
+                )));
+            }
             match nested_kind {
                 ArchiveKind::Zip | ArchiveKind::MzPeak | ArchiveKind::TacoZip => {
                     let cursor = FileSliceCursor::open(self.outer_path, range)?;
@@ -451,7 +459,12 @@ impl<'a> ArchiveContext<'a> {
                     continue;
                 }
                 if !encrypted && let Ok(mut zf) = archive.by_index(i) {
-                    let _ = self.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored);
+                    if let Err(err) =
+                        self.search_mzpeak_manifest_stream(&child_path, &mut zf, !is_stored)
+                        && !self.cancel.load(Ordering::Relaxed)
+                    {
+                        self.emit_member_error(child_path.clone(), Format::Json, err);
+                    }
                     if target_split.is_some() {
                         break;
                     }

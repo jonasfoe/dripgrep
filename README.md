@@ -252,7 +252,7 @@ If you installed via Cargo or `cargo-binstall`, replace `"command": "uvx", "args
 | `--type-list` | Print all supported format types and extensions (combine with `--json` for machine output) |
 | `-z`, `--search-zip` | Search inside compressed archives (`Deflate`/`Zstd`/encrypted `.zip`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, `.7z`; uncompressed `.tar`/`Stored` `.zip`/`.mzpeak`/`.tacozip` and single-file `.gz`/`.zst` streams are searched by default) |
 | `--no-archives` | Disable all archive container traversal (including default uncompressed `.tar`/`.zip`/`.mzpeak`/`.tacozip` and explicit archive paths; single-file `.gz`/`.zst` streams still run) |
-| `--max-archive-member-size <SIZE>` | Maximum decompressed/extracted bytes per archive member (`512M` default, `0` = unlimited; zero-copy `Stored` Parquet/Arrow/XLSX exempt) |
+| `--max-archive-member-size <SIZE>` | Maximum decompressed/extracted or zero-copy member bytes per archive member (`512M` default, `0` = unlimited) |
 | `--max-archive-depth <N>` | Maximum nested archive recursion depth (`1` default; inner `.gz`/`.zst` on a data file does not consume archive depth) |
 | `--password <RULE>` | Password rule (`<GLOB>:<PASSWORD>` or fallback `<PASSWORD>`, repeatable; prefer `--password-file` for real secrets) |
 | `--password-file <FILE>` | File with one password rule per line (`#` comments and blank lines ignored; repeatable; also via `DRIPGREP_PASSWORD_FILE` / `DRIPGREP_PASSWORDS`) |
